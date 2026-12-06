@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -365,4 +366,5 @@ private fun iconForSection(kind: SectionKind): ImageVector = when (kind) {
     SectionKind.API_KEYS -> Icons.Rounded.Key
     SectionKind.USAGE -> Icons.Rounded.DataUsage
     SectionKind.DOCS -> Icons.AutoMirrored.Rounded.MenuBook
+    SectionKind.ARENA_WEB -> Icons.Rounded.Public
 }

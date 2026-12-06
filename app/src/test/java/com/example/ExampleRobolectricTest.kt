@@ -2,12 +2,23 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.ChatHistoryImporter
+import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
+import com.example.model.ChatRole
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
+import com.example.model.ThinkingLevel
+import androidx.compose.ui.graphics.Color
 import com.example.ui.StudioViewModel
+import com.example.ui.components.LatexMathRenderer
+import com.example.ui.components.MarkdownBlock
+import com.example.ui.components.MessageSegment
+import com.example.ui.components.buildInlineMarkdown
 import com.example.ui.components.extractHtmlBuildArtifact
+import com.example.ui.components.parseMarkdownBlocks
+import com.example.ui.components.parseMessageSegments
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,11 +36,11 @@ class ExampleRobolectricTest {
     fun `read app name from context`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("Studio Dock", appName)
+        assertEquals("AI Studio", appName)
     }
 
     @Test
-    fun `openUrl switches to web studio mode and normalizes host`() {
+    fun `openUrl switches to web studio or arena mode and normalizes host`() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
 
@@ -42,16 +53,24 @@ class ExampleRobolectricTest {
         assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
         assertEquals("https://aistudio.google.com/apikey", vm.uiState.value.currentUrl)
         assertFalse(vm.uiState.value.isTopBarExpanded)
+
+        vm.openUrl("arena.ai")
+        assertEquals(StudioWorkspaceMode.ARENA_WEB, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("https://arena.ai", vm.uiState.value.currentUrl)
     }
 
     @Test
-    fun `switchWorkspaceMode toggles between gemini app and web studio`() {
+    fun `switchWorkspaceMode toggles between gemini app, web studio, and arena web`() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
 
         vm.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, StudioCatalog.BUILD_APPS_URL)
         assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
         assertEquals(StudioCatalog.BUILD_APPS_URL, vm.uiState.value.currentUrl)
+
+        vm.switchWorkspaceMode(StudioWorkspaceMode.ARENA_WEB)
+        assertEquals(StudioWorkspaceMode.ARENA_WEB, vm.uiState.value.activeWorkspaceMode)
+        assertEquals(StudioCatalog.ARENA_URL, vm.uiState.value.currentUrl)
 
         vm.switchWorkspaceMode(StudioWorkspaceMode.GEMINI_APP)
         assertEquals(StudioWorkspaceMode.GEMINI_APP, vm.uiState.value.activeWorkspaceMode)
@@ -73,9 +92,9 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `catalog has no arena references and exposes gemini 4 and 3_8 live models`() {
-        assertFalse(StudioCatalog.sections.any { it.url.contains("arena", ignoreCase = true) })
-        assertFalse(StudioCatalog.templates.any { it.id.contains("arena", ignoreCase = true) })
+    fun `catalog restores arena web sections and exposes gemini 4 and 3_8 live models`() {
+        assertTrue(StudioCatalog.sections.any { it.id == "arena_web" && it.url == StudioCatalog.ARENA_URL })
+        assertTrue(StudioCatalog.sections.any { it.id == "arena_platform" && it.url == StudioCatalog.ARENA_PLATFORM_URL })
         assertTrue(StudioCatalog.geminiModels.isNotEmpty())
         assertEquals("gemini-4-hydrogen", StudioCatalog.geminiModels.first().id)
 
@@ -134,5 +153,204 @@ class ExampleRobolectricTest {
         val clientContent = clientRoot.getJSONObject("clientContent")
         assertTrue(clientContent.getBoolean("turnComplete"))
         assertEquals(1, clientContent.getJSONArray("turns").length())
+    }
+
+    @Test
+    fun `latex renderer formats roots arrows inequalities and fractions without raw syntax`() {
+        val rootEq = LatexMathRenderer.toPlainText("x_1 = -\\sqrt{3}")
+        assertEquals("x1 = −√3", rootEq)
+
+        val arrowEq = LatexMathRenderer.toPlainText("x^2 = 0 \\Rightarrow x = 0")
+        assertEquals("x2 = 0 ⇒ x = 0", arrowEq)
+
+        val geq = LatexMathRenderer.toPlainText("x^2 \\ge 0")
+        assertEquals("x2 ≥ 0", geq)
+
+        val btnHint = LatexMathRenderer.toPlainText("\\div/\\sqrt{}")
+        assertEquals("÷/√", btnHint)
+
+        val frac = LatexMathRenderer.toPlainText("\\frac{x+1}{2}")
+        assertEquals("(x+1)/2", frac)
+    }
+
+    @Test
+    fun `inline markdown renders italic wrapping math and keeps currency intact`() {
+        val italicWithMath = buildInlineMarkdown(
+            text = "*(Используйте $\\div/\\sqrt{}$ внутри поля.)*",
+            inlineCodeBg = Color.Gray,
+            accentColor = Color.Blue
+        )
+        assertFalse(italicWithMath.text.contains("*"))
+        assertFalse(italicWithMath.text.contains("$"))
+        assertTrue(italicWithMath.text.contains("÷/√"))
+
+        val currency = buildInlineMarkdown(
+            text = "Цена $5 и $10",
+            inlineCodeBg = Color.Gray,
+            accentColor = Color.Blue
+        )
+        assertEquals("Цена $5 и $10", currency.text)
+    }
+
+    @Test
+    fun `parseMessageSegments and parseMarkdownBlocks extract display math divider and table`() {
+        val sample = listOf(
+            "Условие:",
+            "\$\$x^4 + 64x^2 = 0\$\$",
+            "---",
+            "| x | y |",
+            "| --- | --- |",
+            "| 0 | 0 |"
+        ).joinToString("\n")
+
+        val segments = parseMessageSegments(sample)
+        assertTrue(segments.any { it is MessageSegment.DisplayMath && it.latex == "x^4 + 64x^2 = 0" })
+
+        val tailMarkdown = (segments.last() as MessageSegment.MarkdownText).text
+        val blocks = parseMarkdownBlocks(tailMarkdown)
+        assertTrue(blocks.any { it is MarkdownBlock.Divider })
+        assertTrue(blocks.any { it is MarkdownBlock.Table && it.headers == listOf("x", "y") })
+    }
+
+    @Test
+    fun `chatHistoryImporter parses AI Studio JSON, transcripts, and plain stories`() {
+        val aiStudioJson = """
+            {
+              "systemInstruction": {"parts": [{"text": "Будь краток"}]},
+              "chunkedPrompt": {
+                "chunks": [
+                  {"text": "Привет, расскажи историю", "role": "user"},
+                  {"text": "Думаю...", "role": "model", "isThought": true},
+                  {"text": "Однажды в городе алгоритмов...", "role": "model"}
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsedStudio = ChatHistoryImporter.parse(aiStudioJson)
+        assertNotNull(parsedStudio)
+        assertEquals(2, parsedStudio!!.session.messages.size)
+        assertEquals(ChatRole.USER, parsedStudio.session.messages[0].role)
+        assertEquals(ChatRole.MODEL, parsedStudio.session.messages[1].role)
+        assertEquals("Будь краток", parsedStudio.systemInstruction)
+
+        val transcript = """
+            User: Привет
+            Gemini: Здравствуй! Чем помочь?
+        """.trimIndent()
+        val parsedTranscript = ChatHistoryImporter.parse(transcript)
+        assertNotNull(parsedTranscript)
+        assertEquals(2, parsedTranscript!!.session.messages.size)
+
+        val storyText = "Давным-давно на далёкой планете жил инженер-исследователь."
+        val parsedStory = ChatHistoryImporter.parse(storyText, preferredTitle = "Моя история")
+        assertNotNull(parsedStory)
+        assertEquals("Моя история", parsedStory!!.session.title)
+        assertEquals(1, parsedStory.session.messages.size)
+        assertEquals(ChatRole.USER, parsedStory.session.messages[0].role)
+    }
+
+    @Test
+    fun `viewModel imports story into history and supports switching and deleting sessions`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        val session = vm.importStoryOrHistory(
+            rawContent = "User: Начнём квест\nModel: Вы стоите у ворот замка.",
+            preferredTitle = "Фэнтези история"
+        )
+        assertNotNull(session)
+        assertEquals(2, vm.uiState.value.chatMessages.size)
+        assertTrue(vm.uiState.value.chatSessions.any { it.id == session!!.id })
+
+        vm.startNewChat(enableBuildMode = true)
+        assertTrue(vm.uiState.value.chatMessages.isEmpty())
+        assertTrue(vm.uiState.value.isBuildMode)
+
+        vm.selectChatSession(session!!.id)
+        assertEquals(2, vm.uiState.value.chatMessages.size)
+        assertFalse(vm.uiState.value.isBuildMode)
+
+        val encoded = ChatHistoryRepository.encodeSessionsJson(vm.uiState.value.chatSessions)
+        val decoded = ChatHistoryRepository.decodeSessionsJson(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals("Фэнтези история", decoded.first().title)
+
+        vm.deleteChatSession(session.id)
+        assertTrue(vm.uiState.value.chatSessions.none { it.id == session.id })
+        assertTrue(vm.uiState.value.chatMessages.isEmpty())
+    }
+
+    @Test
+    fun `thinkingLevel enum exposes low medium high xhigh and defaults from unknown to high`() {
+        assertEquals(
+            listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH),
+            ThinkingLevel.entries
+        )
+        assertEquals(ThinkingLevel.LOW, ThinkingLevel.fromApiValue("low"))
+        assertEquals(ThinkingLevel.MEDIUM, ThinkingLevel.fromApiValue("MEDIUM"))
+        assertEquals(ThinkingLevel.HIGH, ThinkingLevel.fromApiValue("HIGH"))
+        assertEquals(ThinkingLevel.XHIGH, ThinkingLevel.fromApiValue("xhigh"))
+        assertEquals(ThinkingLevel.HIGH, ThinkingLevel.fromApiValue("unknown_value"))
+        assertEquals(ThinkingLevel.HIGH, ThinkingLevel.fromApiValue(null))
+    }
+
+    @Test
+    fun `geminiApiClient writes thinkingConfig into generationConfig and clamps xhigh on 3_8`() {
+        for (level in ThinkingLevel.entries) {
+            val payload = GeminiApiClient.buildRequestPayload(
+                history = emptyList(),
+                latestUserText = "Реши задачу",
+                latestAttachment = null,
+                systemInstruction = "",
+                thinkingLevel = level
+            )
+            val thinkingConfig = payload
+                .getJSONObject("generationConfig")
+                .getJSONObject("thinkingConfig")
+            assertEquals(level.apiValue, thinkingConfig.getString("thinkingLevel"))
+        }
+
+        assertEquals(
+            ThinkingLevel.XHIGH,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", ThinkingLevel.XHIGH)
+        )
+        assertEquals(
+            ThinkingLevel.XHIGH,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-neon", ThinkingLevel.XHIGH)
+        )
+        assertEquals(
+            ThinkingLevel.XHIGH,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-carbon", ThinkingLevel.XHIGH)
+        )
+        assertEquals(
+            ThinkingLevel.HIGH,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", ThinkingLevel.XHIGH)
+        )
+        assertEquals(
+            ThinkingLevel.HIGH,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-live-extended-thinking", ThinkingLevel.XHIGH)
+        )
+        assertEquals(
+            ThinkingLevel.LOW,
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", ThinkingLevel.LOW)
+        )
+    }
+
+    @Test
+    fun `viewModel updates thinkingLevel preference across all levels`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        vm.setThinkingLevel(ThinkingLevel.LOW)
+        assertEquals(ThinkingLevel.LOW, vm.uiState.value.preferences.thinkingLevel)
+
+        vm.setThinkingLevel(ThinkingLevel.XHIGH)
+        assertEquals(ThinkingLevel.XHIGH, vm.uiState.value.preferences.thinkingLevel)
+
+        vm.setThinkingLevel(ThinkingLevel.MEDIUM)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.preferences.thinkingLevel)
+
+        vm.setThinkingLevel(ThinkingLevel.HIGH)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.preferences.thinkingLevel)
     }
 }

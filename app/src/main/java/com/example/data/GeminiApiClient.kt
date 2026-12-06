@@ -8,6 +8,7 @@ import com.example.model.ChatAttachment
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.StudioCatalog
+import com.example.model.ThinkingLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
@@ -62,9 +63,11 @@ object GeminiApiClient {
         history: List<ChatMessage>,
         latestUserText: String,
         latestAttachment: ChatAttachment?,
-        systemInstruction: String
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH
     ): Flow<GeminiStreamEvent> {
         val modelOption = StudioCatalog.modelById(modelId)
+        val effectiveLevel = resolveEffectiveThinkingLevel(modelOption.id, thinkingLevel)
         return if (modelOption.isLive || modelId.contains("live", ignoreCase = true)) {
             streamLiveWebSocket(
                 apiKey = apiKey,
@@ -72,7 +75,8 @@ object GeminiApiClient {
                 history = history,
                 latestUserText = latestUserText,
                 latestAttachment = latestAttachment,
-                systemInstruction = systemInstruction
+                systemInstruction = systemInstruction,
+                thinkingLevel = effectiveLevel
             )
         } else {
             streamSseGenerateContent(
@@ -81,8 +85,21 @@ object GeminiApiClient {
                 history = history,
                 latestUserText = latestUserText,
                 latestAttachment = latestAttachment,
-                systemInstruction = systemInstruction
+                systemInstruction = systemInstruction,
+                thinkingLevel = effectiveLevel
             )
+        }
+    }
+
+    internal fun resolveEffectiveThinkingLevel(
+        modelId: String,
+        requested: ThinkingLevel
+    ): ThinkingLevel {
+        val modelOption = StudioCatalog.modelById(modelId)
+        return if (requested == ThinkingLevel.XHIGH && !modelOption.supportsXHighThinking) {
+            ThinkingLevel.HIGH
+        } else {
+            requested
         }
     }
 
@@ -92,7 +109,8 @@ object GeminiApiClient {
         history: List<ChatMessage>,
         latestUserText: String,
         latestAttachment: ChatAttachment?,
-        systemInstruction: String
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel
     ): Flow<GeminiStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -105,7 +123,8 @@ object GeminiApiClient {
             history = history,
             latestUserText = latestUserText,
             latestAttachment = latestAttachment,
-            systemInstruction = systemInstruction
+            systemInstruction = systemInstruction,
+            thinkingLevel = thinkingLevel
         )
 
         var connection: HttpURLConnection? = null
@@ -185,7 +204,8 @@ object GeminiApiClient {
         history: List<ChatMessage>,
         latestUserText: String,
         latestAttachment: ChatAttachment?,
-        systemInstruction: String
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel
     ): Flow<GeminiStreamEvent> = callbackFlow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -204,7 +224,8 @@ object GeminiApiClient {
 
         val setupJson = buildLiveSetupPayload(
             modelId = modelId,
-            systemInstruction = systemInstruction
+            systemInstruction = systemInstruction,
+            thinkingLevel = thinkingLevel.apiValue.lowercase()
         ).toString()
 
         val clientContentJson = buildLiveClientContentPayload(
@@ -421,7 +442,8 @@ object GeminiApiClient {
         history: List<ChatMessage>,
         latestUserText: String,
         latestAttachment: ChatAttachment?,
-        systemInstruction: String
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH
     ): JSONObject {
         val contents = buildConversationContents(
             history = history,
@@ -429,7 +451,15 @@ object GeminiApiClient {
             latestAttachment = latestAttachment
         )
 
-        val root = JSONObject().put("contents", contents)
+        val root = JSONObject()
+            .put("contents", contents)
+            .put(
+                "generationConfig",
+                JSONObject().put(
+                    "thinkingConfig",
+                    JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
+                )
+            )
         if (systemInstruction.isNotBlank()) {
             root.put(
                 "systemInstruction",

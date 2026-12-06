@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Studio Dock</string>
+    <string name="app_name">AI Studio</string>
 
     <!-- Navigation Tabs -->
     <string name="nav_studio">Gemini</string>
@@ -66,6 +66,29 @@
     <string name="system_instruction_placeholder">Например: Отвечай кратко, на русском языке…</string>
     <string name="action_insert_modules_instruction">Вставить инструкцию AI-модулей</string>
 
+    <!-- AI Studio Edge Drawer & History Import -->
+    <string name="drawer_mode_chat">Чат</string>
+    <string name="drawer_mode_build">Build</string>
+    <string name="drawer_build_apps_web">Build Apps (Web)</string>
+    <string name="drawer_import_history">Импорт истории</string>
+    <string name="drawer_history_header">История</string>
+    <string name="drawer_history_empty">Здесь появятся ваши чаты и импортированные истории</string>
+    <string name="drawer_delete_chat">Удалить чат</string>
+    <string name="drawer_section_modes">AI Studio</string>
+    <string name="drawer_section_workspace">Инструменты</string>
+    <string name="import_dialog_title">Импорт истории в Gemini</string>
+    <string name="import_dialog_desc">Загрузите переписку или текст истории из файла (.json, .txt, .md), вставьте вручную или заберите из открытой вкладки AI Studio Web.</string>
+    <string name="import_from_file">Из файла (.json / .txt / .md)</string>
+    <string name="import_from_web_studio">Импортировать из Web AI Studio</string>
+    <string name="import_title_label">Название (необязательно)</string>
+    <string name="import_title_placeholder">Например: Разбор романа или Старый чат</string>
+    <string name="import_content_label">JSON экспорта или текст истории</string>
+    <string name="import_content_placeholder">Вставьте JSON из Google AI Studio / ChatGPT, диалог (User: ... Model: ...) или текст истории…</string>
+    <string name="action_import">Импортировать</string>
+    <string name="msg_import_success">Импортировано: %1$s (%2$d сообщ.)</string>
+    <string name="msg_import_error">Не удалось распознать историю — проверьте текст или файл</string>
+    <string name="msg_import_web_empty">Сначала откройте переписку в Web AI Studio</string>
+
     <!-- Find in Page -->
     <string name="find_placeholder">Найти на странице…</string>
     <string name="cd_find_prev">Предыдущее совпадение</string>
@@ -79,8 +102,8 @@
     <string name="action_open_browser">Открыть в браузере</string>
 
     <!-- Sections Screen -->
-    <string name="sections_header">Разделы Google AI Studio</string>
-    <string name="sections_subheader">Быстрый переход к ключам API, веб-конструктору Build, библиотеке и документации</string>
+    <string name="sections_header">Разделы AI Studio и Arena AI</string>
+    <string name="sections_subheader">Быстрый переход к ключам API, веб-конструктору Build, Arena AI, библиотеке и документации</string>
     <string name="custom_url_title">Открыть произвольную ссылку</string>
     <string name="custom_url_placeholder">aistudio.google.com/...</string>
     <string name="action_open">Открыть</string>
@@ -122,6 +145,8 @@
     <string name="setting_api_key_title">Gemini API-ключ</string>
     <string name="setting_api_key_missing">Не задан — нажмите, чтобы ввести или создать ключ</string>
     <string name="setting_gemini_model_title">Модель Gemini по умолчанию</string>
+    <string name="setting_thinking_level_title">Глубина мышления (Thinking Level)</string>
+    <string name="thinking_xhigh_note">Только Gemini 4 (для 3.8 будет High)</string>
     <string name="setting_default_platform">Стартовый режим</string>
     <string name="setting_desktop_title">Режим ПК (Desktop User-Agent)</string>
     <string name="setting_desktop_desc">Открывает полную веб-версию AI Studio с расширенными панелями</string>

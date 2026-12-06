@@ -85,7 +85,7 @@ fun StudioApp(
 
     fun copyToClipboard(text: String, toastMessage: String = context.getString(R.string.msg_copied)) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Studio Dock", text))
+        clipboard.setPrimaryClip(ClipData.newPlainText("AI Studio", text))
         showMessage(toastMessage)
     }
 
@@ -131,7 +131,7 @@ fun StudioApp(
         uiState.isFindBarOpen ||
         (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
         uiState.activeTab != StudioTab.STUDIO ||
-        (uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO && uiState.canGoBack)
+        (uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack)
 
     BackHandler(enabled = handleBack) {
         when {
@@ -139,7 +139,7 @@ fun StudioApp(
             uiState.isFindBarOpen -> viewModel.closeFindBar()
             uiState.activeTab != StudioTab.STUDIO -> viewModel.selectTab(StudioTab.STUDIO)
             uiState.isTopBarExpanded -> viewModel.setTopBarExpanded(false)
-            uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO && uiState.canGoBack ->
+            uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack ->
                 viewModel.webViewController.goBack()
         }
     }
@@ -213,8 +213,8 @@ fun StudioApp(
                 .imePadding()
         ) {
             if (uiState.isInitialized) {
-                // Keep WebView mounted cleanly when in Web Studio mode (or once opened)
-                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                // Keep WebView alive once opened so Web AI Studio & import work seamlessly
+                if (uiState.hasOpenedWebStudio || uiState.activeWorkspaceMode.isWebWorkspace) {
                     StudioWebViewPane(
                         initialUrl = uiState.initialUrl,
                         currentUrl = uiState.currentUrl,
@@ -235,13 +235,17 @@ fun StudioApp(
                     )
                 }
 
-                // Gemini App mode (native API-key chat & Build preview)
+                // Gemini App mode (native API-key chat, edge drawer history, & Build preview)
                 if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
                     GeminiChatScreen(
                         apiKey = uiState.preferences.geminiApiKey,
                         selectedModelId = uiState.preferences.selectedModelId,
+                        thinkingLevel = uiState.preferences.thinkingLevel,
                         customSystemInstruction = uiState.preferences.customSystemInstruction,
                         messages = uiState.chatMessages,
+                        chatSessions = uiState.chatSessions,
+                        activeChatId = uiState.activeChatId,
+                        hasOpenedWebStudio = uiState.hasOpenedWebStudio,
                         composerText = uiState.composerText,
                         pendingAttachment = uiState.pendingAttachment,
                         isStreaming = uiState.isStreaming,
@@ -250,9 +254,10 @@ fun StudioApp(
                         onComposerChange = viewModel::updateComposerText,
                         onSendMessage = viewModel::sendGeminiMessage,
                         onStopStreaming = viewModel::stopStreaming,
-                        onNewChat = viewModel::startNewChat,
+                        onNewChat = { viewModel.startNewChat() },
                         onRegenerateLast = viewModel::regenerateLastResponse,
                         onSelectModel = viewModel::setSelectedModelId,
+                        onSelectThinkingLevel = viewModel::setThinkingLevel,
                         onSaveApiKey = { key ->
                             viewModel.setGeminiApiKey(key)
                             showMessage(
@@ -264,9 +269,33 @@ fun StudioApp(
                         onToggleBuildMode = viewModel::setBuildMode,
                         onSelectAttachment = viewModel::setPendingAttachment,
                         onApplyStarterPrompt = viewModel::applyStarterPrompt,
-                        onToggleMenu = viewModel::toggleTopBarExpanded,
+                        onSelectSession = viewModel::selectChatSession,
+                        onDeleteSession = viewModel::deleteChatSession,
+                        onImportHistoryRaw = viewModel::importStoryOrHistory,
+                        onImportFromWebStudio = {
+                            viewModel.importFromWebStudio { imported ->
+                                if (imported != null) {
+                                    showMessage(
+                                        context.getString(
+                                            R.string.msg_import_success,
+                                            imported.title,
+                                            imported.messages.size
+                                        )
+                                    )
+                                } else {
+                                    showMessage(context.getString(R.string.msg_import_web_empty))
+                                }
+                            }
+                        },
+                        onNavigateTab = viewModel::selectTab,
                         onSwitchToWebStudio = { url ->
                             viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
+                        },
+                        onOpenArenaWeb = {
+                            viewModel.switchWorkspaceMode(
+                                StudioWorkspaceMode.ARENA_WEB,
+                                StudioCatalog.ARENA_URL
+                            )
                         },
                         onCopyText = { text -> copyToClipboard(text) },
                         onExportDocument = ::saveAndOpenDocument,
@@ -335,6 +364,7 @@ fun StudioApp(
                                 )
                             },
                             onSelectModelId = viewModel::setSelectedModelId,
+                            onSelectThinkingLevel = viewModel::setThinkingLevel,
                             onOpenGetApiKeyPage = {
                                 viewModel.openUrl(StudioCatalog.API_KEY_URL)
                             },
@@ -354,7 +384,9 @@ fun StudioApp(
                             onOpenFindInPage = viewModel::openFindBar,
                             onEnterZenMode = { viewModel.setZenMode(true) },
                             onScrollToTop = {
-                                viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO)
+                                if (!uiState.activeWorkspaceMode.isWebWorkspace) {
+                                    viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO)
+                                }
                                 viewModel.webViewController.scrollToTop()
                             },
                             onOpenDownloads = {
@@ -387,9 +419,18 @@ fun StudioApp(
                                 showMessage(context.getString(R.string.msg_cache_cleared))
                             },
                             onClearCookies = {
-                                val startUrl = StudioCatalog.sectionById(uiState.preferences.startSectionId).url
-                                viewModel.webViewController.clearCookiesAndReload(startUrl)
-                                viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, startUrl)
+                                val targetMode = if (uiState.activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) {
+                                    StudioWorkspaceMode.ARENA_WEB
+                                } else {
+                                    StudioWorkspaceMode.WEB_STUDIO
+                                }
+                                val resetUrl = if (targetMode == StudioWorkspaceMode.ARENA_WEB) {
+                                    StudioCatalog.ARENA_URL
+                                } else {
+                                    StudioCatalog.sectionById(uiState.preferences.startSectionId).url
+                                }
+                                viewModel.webViewController.clearCookiesAndReload(resetUrl)
+                                viewModel.switchWorkspaceMode(targetMode, resetUrl)
                                 showMessage(context.getString(R.string.msg_cookies_cleared))
                             }
                         )

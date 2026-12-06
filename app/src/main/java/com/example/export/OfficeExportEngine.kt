@@ -301,7 +301,7 @@ object OfficeExportEngine {
         val sb = StringBuilder()
         sb.append("BEGIN:VCALENDAR\r\n")
         sb.append("VERSION:2.0\r\n")
-        sb.append("PRODID:-//Studio Dock//AI Calendar Agent//RU\r\n")
+        sb.append("PRODID:-//AI Studio//AI Calendar Agent//RU\r\n")
         sb.append("X-WR-CALNAME:${icsEscape(calTitle)}\r\n")
 
         val nowStamp = formatIcsTimestamp(System.currentTimeMillis())
@@ -789,9 +789,9 @@ object OfficeExportEngine {
 
     private fun buildPptxThemeXml(bgHex: String, fgHex: String, accentHex: String): String = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="StudioDockTheme">
+        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="AIStudioTheme">
           <a:themeElements>
-            <a:clrScheme name="StudioDock">
+            <a:clrScheme name="AIStudio">
               <a:dk1><a:srgbClr val="$bgHex"/></a:dk1>
               <a:lt1><a:srgbClr val="$fgHex"/></a:lt1>
               <a:dk2><a:srgbClr val="1E293B"/></a:dk2>
@@ -805,7 +805,7 @@ object OfficeExportEngine {
               <a:hlink><a:srgbClr val="$accentHex"/></a:hlink>
               <a:folHlink><a:srgbClr val="818CF8"/></a:folHlink>
             </a:clrScheme>
-            <a:fontScheme name="StudioDockFonts">
+            <a:fontScheme name="AIStudioFonts">
               <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
               <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
             </a:fontScheme>
@@ -848,7 +848,7 @@ object OfficeExportEngine {
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
           <dc:title>${xmlEscape(title)}</dc:title>
-          <dc:creator>Studio Dock</dc:creator>
+          <dc:creator>AI Studio</dc:creator>
           <cp:revision>1</cp:revision>
         </cp:coreProperties>
     """.trimIndent()
@@ -856,7 +856,7 @@ object OfficeExportEngine {
     private fun buildPptxDocPropsAppXml(slideCount: Int, notesCount: Int): String = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
-          <Application>Studio Dock</Application>
+          <Application>AI Studio</Application>
           <PresentationFormat>On-screen Show (16:9)</PresentationFormat>
           <Slides>$slideCount</Slides>
           <Notes>$notesCount</Notes>

@@ -6,17 +6,21 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -26,12 +30,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -42,6 +52,16 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 sealed interface MessageSegment {
     data class MarkdownText(val text: String) : MessageSegment
     data class CodeBlock(val language: String, val code: String) : MessageSegment
+    data class DisplayMath(val latex: String) : MessageSegment
+}
+
+sealed interface MarkdownBlock {
+    data class Heading(val level: Int, val text: String) : MarkdownBlock
+    data object Divider : MarkdownBlock
+    data class Blockquote(val text: String) : MarkdownBlock
+    data class ListItem(val marker: String, val indentLevel: Int, val text: String) : MarkdownBlock
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
+    data class Paragraph(val text: String) : MarkdownBlock
 }
 
 data class DetectedExportModule(
@@ -56,8 +76,8 @@ fun parseMessageSegments(raw: String): List<MessageSegment> {
     var cursor = 0
     for (match in fenceRegex.findAll(raw)) {
         if (match.range.first > cursor) {
-            val before = raw.substring(cursor, match.range.first).trim()
-            if (before.isNotEmpty()) segments += MessageSegment.MarkdownText(before)
+            val before = raw.substring(cursor, match.range.first)
+            appendNonCodeSegments(before, segments)
         }
         val lang = match.groupValues[1].trim().ifEmpty { "code" }
         val code = match.groupValues[2].trimEnd()
@@ -65,10 +85,36 @@ fun parseMessageSegments(raw: String): List<MessageSegment> {
         cursor = match.range.last + 1
     }
     if (cursor < raw.length) {
-        val tail = raw.substring(cursor).trim()
-        if (tail.isNotEmpty()) segments += MessageSegment.MarkdownText(tail)
+        appendNonCodeSegments(raw.substring(cursor), segments)
     }
     return segments
+}
+
+private fun appendNonCodeSegments(rawText: String, out: MutableList<MessageSegment>) {
+    val trimmed = rawText.trim()
+    if (trimmed.isEmpty()) return
+
+    // Match standalone block-level $$...$$ or \[...\] on its own line(s)
+    val displayMathRegex = Regex(
+        "(?m)(?:^|\\n)[ \\t]*(?:\\$\\$([\\s\\S]+?)\\$\\$|\\\\\\[([\\s\\S]+?)\\\\\\])[ \\t]*(?=\\n|\$)"
+    )
+
+    var cursor = 0
+    for (match in displayMathRegex.findAll(rawText)) {
+        if (match.range.first > cursor) {
+            val textPart = rawText.substring(cursor, match.range.first).trim()
+            if (textPart.isNotEmpty()) out += MessageSegment.MarkdownText(textPart)
+        }
+        val latex = (match.groupValues[1].ifEmpty { match.groupValues[2] }).trim()
+        if (latex.isNotEmpty()) {
+            out += MessageSegment.DisplayMath(latex)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < rawText.length) {
+        val tail = rawText.substring(cursor).trim()
+        if (tail.isNotEmpty()) out += MessageSegment.MarkdownText(tail)
+    }
 }
 
 fun extractHtmlBuildArtifact(raw: String): String? {
@@ -114,6 +160,124 @@ fun detectExportableModules(raw: String): List<DetectedExportModule> {
     return modules
 }
 
+internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
+    val lines = raw.lines()
+    val blocks = mutableListOf<MarkdownBlock>()
+    var i = 0
+
+    while (i < lines.size) {
+        val rawLine = lines[i]
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) {
+            i++
+            continue
+        }
+
+        // Horizontal rule: ---, ***, ___
+        if (isHorizontalRule(trimmed)) {
+            blocks += MarkdownBlock.Divider
+            i++
+            continue
+        }
+
+        // Heading: # ... ####
+        val headingMatch = Regex("^(#{1,4})\\s+(.+)$").find(trimmed)
+        if (headingMatch != null) {
+            blocks += MarkdownBlock.Heading(
+                level = headingMatch.groupValues[1].length,
+                text = headingMatch.groupValues[2].trim()
+            )
+            i++
+            continue
+        }
+
+        // Markdown Table: header line + |---|---| separator line
+        if (i + 1 < lines.size && isTableRow(trimmed) && isTableSeparator(lines[i + 1].trim())) {
+            val headers = splitTableCells(trimmed)
+            i += 2
+            val rows = mutableListOf<List<String>>()
+            while (i < lines.size && isTableRow(lines[i].trim())) {
+                rows += splitTableCells(lines[i].trim())
+                i++
+            }
+            blocks += MarkdownBlock.Table(headers = headers, rows = rows)
+            continue
+        }
+
+        // Blockquote: > ...
+        if (trimmed.startsWith(">")) {
+            val quoteLines = mutableListOf<String>()
+            while (i < lines.size && lines[i].trim().startsWith(">")) {
+                quoteLines += lines[i].trim().removePrefix(">").trimStart()
+                i++
+            }
+            blocks += MarkdownBlock.Blockquote(quoteLines.joinToString("\n"))
+            continue
+        }
+
+        // Unordered list: -, *, •
+        val ulMatch = Regex("^([ \\t]*)(?:[-*•])\\s+(.+)$").find(rawLine)
+        if (ulMatch != null) {
+            val spaces = ulMatch.groupValues[1].replace("\t", "  ").length
+            val indentLevel = (spaces / 2).coerceIn(0, 3)
+            val bullet = if (indentLevel == 0) "•" else "◦"
+            blocks += MarkdownBlock.ListItem(
+                marker = bullet,
+                indentLevel = indentLevel,
+                text = ulMatch.groupValues[2].trim()
+            )
+            i++
+            continue
+        }
+
+        // Ordered list: 1. or 1)
+        val olMatch = Regex("^([ \\t]*)(\\d+[.)])\\s+(.+)$").find(rawLine)
+        if (olMatch != null) {
+            val spaces = olMatch.groupValues[1].replace("\t", "  ").length
+            val indentLevel = (spaces / 2).coerceIn(0, 3)
+            blocks += MarkdownBlock.ListItem(
+                marker = olMatch.groupValues[2],
+                indentLevel = indentLevel,
+                text = olMatch.groupValues[3].trim()
+            )
+            i++
+            continue
+        }
+
+        // Regular paragraph line
+        blocks += MarkdownBlock.Paragraph(trimmed)
+        i++
+    }
+
+    return blocks
+}
+
+private fun isHorizontalRule(line: String): Boolean {
+    val compact = line.replace(" ", "")
+    if (compact.length < 3) return false
+    val first = compact[0]
+    return (first == '-' || first == '*' || first == '_') && compact.all { it == first }
+}
+
+private fun isTableRow(line: String): Boolean =
+    line.contains('|') && line.trim().let { it.startsWith("|") || it.count { c -> c == '|' } >= 2 }
+
+private fun isTableSeparator(line: String): Boolean {
+    if (!line.contains('|')) return false
+    val cells = splitTableCells(line)
+    return cells.isNotEmpty() && cells.all { cell ->
+        val c = cell.trim().removePrefix(":").removeSuffix(":")
+        c.length >= 2 && c.all { it == '-' }
+    }
+}
+
+private fun splitTableCells(line: String): List<String> {
+    var s = line.trim()
+    if (s.startsWith("|")) s = s.drop(1)
+    if (s.endsWith("|")) s = s.dropLast(1)
+    return s.split('|').map { it.trim() }
+}
+
 @Composable
 fun GeminiFormattedResponse(
     text: String,
@@ -125,6 +289,8 @@ fun GeminiFormattedResponse(
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val accentColor = MaterialTheme.colorScheme.primary
+    val textColor = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val mathColor = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
 
     SelectionContainer(modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -132,44 +298,59 @@ fun GeminiFormattedResponse(
                 Text(
                     text = text,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    color = textColor
                 )
             } else {
                 segments.forEach { segment ->
                     when (segment) {
                         is MessageSegment.MarkdownText -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                segment.text.lines().forEach { line ->
-                                    val trimmed = line.trimEnd()
-                                    if (trimmed.isBlank()) {
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                    } else {
-                                        val isHeading = trimmed.startsWith("#")
-                                        val cleanLine = when {
-                                            trimmed.startsWith("### ") -> trimmed.removePrefix("### ")
-                                            trimmed.startsWith("## ") -> trimmed.removePrefix("## ")
-                                            trimmed.startsWith("# ") -> trimmed.removePrefix("# ")
-                                            trimmed.startsWith("- ") -> "• ${trimmed.removePrefix("- ")}"
-                                            trimmed.startsWith("* ") -> "• ${trimmed.removePrefix("* ")}"
-                                            else -> trimmed
-                                        }
-                                        val styled = remember(cleanLine, inlineCodeBg, accentColor) {
-                                            buildInlineMarkdown(cleanLine, inlineCodeBg, accentColor)
-                                        }
-                                        Text(
-                                            text = styled,
-                                            style = if (isHeading) {
-                                                MaterialTheme.typography.titleMedium
-                                            } else {
-                                                MaterialTheme.typography.bodyLarge.copy(lineHeight = 23.sp)
-                                            },
-                                            color = if (isError) {
-                                                MaterialTheme.colorScheme.error
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            }
-                                        )
-                                    }
+                            val blocks = remember(segment.text) { parseMarkdownBlocks(segment.text) }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                blocks.forEach { block ->
+                                    MarkdownBlockView(
+                                        block = block,
+                                        textColor = textColor,
+                                        inlineCodeBg = inlineCodeBg,
+                                        accentColor = accentColor,
+                                        mathColor = mathColor
+                                    )
+                                }
+                            }
+                        }
+
+                        is MessageSegment.DisplayMath -> {
+                            val formattedMath = remember(segment.latex, mathColor) {
+                                LatexMathRenderer.toAnnotatedString(
+                                    rawLatex = segment.latex,
+                                    baseFontSize = 17.sp,
+                                    mathColor = mathColor
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    Text(
+                                        text = formattedMath,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = 17.sp,
+                                            lineHeight = 26.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        color = mathColor
+                                    )
                                 }
                             }
                         }
@@ -231,33 +412,317 @@ fun GeminiFormattedResponse(
     }
 }
 
-private fun buildInlineMarkdown(
+@Composable
+private fun MarkdownBlockView(
+    block: MarkdownBlock,
+    textColor: Color,
+    inlineCodeBg: Color,
+    accentColor: Color,
+    mathColor: Color
+) {
+    when (block) {
+        is MarkdownBlock.Divider -> {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 4.dp),
+                thickness = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+        }
+
+        is MarkdownBlock.Heading -> {
+            val style = when (block.level) {
+                1 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+            }
+            val styled = remember(block.text, inlineCodeBg, accentColor, mathColor, style.fontSize) {
+                buildInlineMarkdown(
+                    text = block.text,
+                    inlineCodeBg = inlineCodeBg,
+                    accentColor = accentColor,
+                    mathColor = mathColor,
+                    baseFontSize = style.fontSize
+                )
+            }
+            Text(
+                text = styled,
+                style = style,
+                color = textColor,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        is MarkdownBlock.Blockquote -> {
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
+                buildInlineMarkdown(
+                    text = block.text,
+                    inlineCodeBg = inlineCodeBg,
+                    accentColor = accentColor,
+                    mathColor = mathColor,
+                    baseFontSize = baseStyle.fontSize
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .background(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .padding(end = 12.dp, top = 8.dp, bottom = 8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .fillMaxHeight()
+                        .background(
+                            color = accentColor,
+                            shape = RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp)
+                        )
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = styled,
+                    style = baseStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MarkdownBlock.ListItem -> {
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
+                buildInlineMarkdown(
+                    text = block.text,
+                    inlineCodeBg = inlineCodeBg,
+                    accentColor = accentColor,
+                    mathColor = mathColor,
+                    baseFontSize = baseStyle.fontSize
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (block.indentLevel * 14).dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = block.marker,
+                    style = baseStyle.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (block.marker == "•" || block.marker == "◦") accentColor else textColor
+                )
+                Text(
+                    text = styled,
+                    style = baseStyle,
+                    color = textColor,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        is MarkdownBlock.Table -> {
+            val cellStyle: TextStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp)
+            val colCount = maxOf(
+                block.headers.size,
+                block.rows.maxOfOrNull { it.size } ?: 0
+            ).coerceAtLeast(1)
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .padding(vertical = 8.dp, horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        for (c in 0 until colCount) {
+                            val headerText = block.headers.getOrElse(c) { "" }
+                            val styled = remember(headerText, inlineCodeBg, accentColor, mathColor) {
+                                buildInlineMarkdown(
+                                    text = headerText,
+                                    inlineCodeBg = inlineCodeBg,
+                                    accentColor = accentColor,
+                                    mathColor = mathColor,
+                                    baseFontSize = cellStyle.fontSize
+                                )
+                            }
+                            Text(
+                                text = styled,
+                                style = cellStyle.copy(fontWeight = FontWeight.Bold),
+                                color = textColor,
+                                modifier = Modifier.width(140.dp)
+                            )
+                        }
+                    }
+                    block.rows.forEachIndexed { rIdx, row ->
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .background(
+                                    if (rIdx % 2 == 1) {
+                                        MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.35f)
+                                    } else {
+                                        Color.Transparent
+                                    }
+                                )
+                                .padding(vertical = 8.dp, horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            for (c in 0 until colCount) {
+                                val cellText = row.getOrElse(c) { "" }
+                                val styled = remember(cellText, inlineCodeBg, accentColor, mathColor) {
+                                    buildInlineMarkdown(
+                                        text = cellText,
+                                        inlineCodeBg = inlineCodeBg,
+                                        accentColor = accentColor,
+                                        mathColor = mathColor,
+                                        baseFontSize = cellStyle.fontSize
+                                    )
+                                }
+                                Text(
+                                    text = styled,
+                                    style = cellStyle,
+                                    color = textColor,
+                                    textAlign = TextAlign.Start,
+                                    modifier = Modifier.width(140.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        is MarkdownBlock.Paragraph -> {
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
+                buildInlineMarkdown(
+                    text = block.text,
+                    inlineCodeBg = inlineCodeBg,
+                    accentColor = accentColor,
+                    mathColor = mathColor,
+                    baseFontSize = baseStyle.fontSize
+                )
+            }
+            Text(
+                text = styled,
+                style = baseStyle,
+                color = textColor
+            )
+        }
+    }
+}
+
+internal fun buildInlineMarkdown(
     text: String,
-    inlineCodeBg: androidx.compose.ui.graphics.Color,
-    accentColor: androidx.compose.ui.graphics.Color
+    inlineCodeBg: Color,
+    accentColor: Color,
+    mathColor: Color = Color.Unspecified,
+    baseFontSize: TextUnit = 16.sp
 ): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(
+        text = text,
+        builder = this,
+        inlineCodeBg = inlineCodeBg,
+        accentColor = accentColor,
+        mathColor = mathColor,
+        baseFontSize = baseFontSize
+    )
+}
+
+private fun appendInlineMarkdown(
+    text: String,
+    builder: AnnotatedString.Builder,
+    inlineCodeBg: Color,
+    accentColor: Color,
+    mathColor: Color,
+    baseFontSize: TextUnit
+) {
     var i = 0
     while (i < text.length) {
         when {
-            text.startsWith("**", i) -> {
-                val end = text.indexOf("**", i + 2)
+            // Inline LaTeX display math $$...$$ inside a paragraph
+            text.startsWith("$$", i) -> {
+                val end = text.indexOf("$$", i + 2)
                 if (end > i + 2) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(text.substring(i + 2, end))
-                    }
+                    val expr = text.substring(i + 2, end)
+                    builder.append(LatexMathRenderer.toAnnotatedString(expr, baseFontSize, mathColor))
                     i = end + 2
                 } else {
-                    append(text[i])
+                    builder.append("$$")
+                    i += 2
+                }
+            }
+
+            // Inline LaTeX \[...\] or \(...\)
+            text.startsWith("\\(", i) -> {
+                val end = text.indexOf("\\)", i + 2)
+                if (end > i + 2) {
+                    val expr = text.substring(i + 2, end)
+                    builder.append(LatexMathRenderer.toAnnotatedString(expr, baseFontSize, mathColor))
+                    i = end + 2
+                } else {
+                    builder.append("\\(")
+                    i += 2
+                }
+            }
+
+            text.startsWith("\\[", i) -> {
+                val end = text.indexOf("\\]", i + 2)
+                if (end > i + 2) {
+                    val expr = text.substring(i + 2, end)
+                    builder.append(LatexMathRenderer.toAnnotatedString(expr, baseFontSize, mathColor))
+                    i = end + 2
+                } else {
+                    builder.append("\\[")
+                    i += 2
+                }
+            }
+
+            // Inline LaTeX $...$
+            text[i] == '$' -> {
+                val end = findClosingInlineDollar(text, i)
+                if (end != null) {
+                    val expr = text.substring(i + 1, end)
+                    builder.append(LatexMathRenderer.toAnnotatedString(expr, baseFontSize, mathColor))
+                    i = end + 1
+                } else {
+                    builder.append('$')
                     i++
                 }
             }
+
+            // Escaped punctuation: \$, \*, \_, \`, \~
+            text[i] == '\\' && i + 1 < text.length && text[i + 1] in charArrayOf('$', '*', '_', '`', '~', '\\') -> {
+                builder.append(text[i + 1])
+                i += 2
+            }
+
+            // Inline code `...`
             text[i] == '`' -> {
                 val end = text.indexOf('`', i + 1)
                 if (end > i + 1) {
-                    withStyle(
+                    builder.withStyle(
                         SpanStyle(
                             fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 13.sp,
+                            fontSize = (baseFontSize.value * 0.85f).sp,
                             background = inlineCodeBg,
                             color = accentColor
                         )
@@ -266,14 +731,242 @@ private fun buildInlineMarkdown(
                     }
                     i = end + 1
                 } else {
-                    append(text[i])
+                    builder.append('`')
                     i++
                 }
             }
+
+            // Bold italic ***...***
+            text.startsWith("***", i) -> {
+                val end = text.indexOf("***", i + 3)
+                if (end > i + 3) {
+                    builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 3, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 3
+                } else {
+                    builder.append("***")
+                    i += 3
+                }
+            }
+
+            // Bold **...**
+            text.startsWith("**", i) -> {
+                val end = text.indexOf("**", i + 2)
+                if (end > i + 2) {
+                    builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 2, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 2
+                } else {
+                    builder.append("**")
+                    i += 2
+                }
+            }
+
+            // Bold __...__
+            text.startsWith("__", i) -> {
+                val end = text.indexOf("__", i + 2)
+                if (end > i + 2) {
+                    builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 2, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 2
+                } else {
+                    builder.append("__")
+                    i += 2
+                }
+            }
+
+            // Strikethrough ~~...~~
+            text.startsWith("~~", i) -> {
+                val end = text.indexOf("~~", i + 2)
+                if (end > i + 2) {
+                    builder.withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 2, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 2
+                } else {
+                    builder.append("~~")
+                    i += 2
+                }
+            }
+
+            // Italic *...*
+            text[i] == '*' && !text.startsWith("**", i) &&
+                i + 1 < text.length && !text[i + 1].isWhitespace() -> {
+                val end = findClosingSingleMarker(text, i + 1, '*')
+                if (end != null) {
+                    builder.withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 1, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 1
+                } else {
+                    builder.append('*')
+                    i++
+                }
+            }
+
+            // Italic _..._ (avoid breaking snake_case words)
+            text[i] == '_' && !text.startsWith("__", i) &&
+                (i == 0 || !text[i - 1].isLetterOrDigit()) &&
+                i + 1 < text.length && !text[i + 1].isWhitespace() -> {
+                val end = findClosingSingleMarker(text, i + 1, '_')
+                val boundaryOk = end != null && (end + 1 >= text.length || !text[end + 1].isLetterOrDigit())
+                if (end != null && boundaryOk) {
+                    builder.withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        appendInlineMarkdown(
+                            text.substring(i + 1, end),
+                            this,
+                            inlineCodeBg,
+                            accentColor,
+                            mathColor,
+                            baseFontSize
+                        )
+                    }
+                    i = end + 1
+                } else {
+                    builder.append('_')
+                    i++
+                }
+            }
+
+            // Markdown link [label](url)
+            text[i] == '[' -> {
+                val closeBracket = text.indexOf(']', i + 1)
+                if (closeBracket > i + 1 && closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {
+                    val closeParen = text.indexOf(')', closeBracket + 2)
+                    if (closeParen > closeBracket + 2) {
+                        val label = text.substring(i + 1, closeBracket)
+                        builder.withStyle(
+                            SpanStyle(
+                                color = accentColor,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        ) {
+                            appendInlineMarkdown(
+                                label,
+                                this,
+                                inlineCodeBg,
+                                accentColor,
+                                mathColor,
+                                baseFontSize
+                            )
+                        }
+                        i = closeParen + 1
+                    } else {
+                        builder.append('[')
+                        i++
+                    }
+                } else {
+                    builder.append('[')
+                    i++
+                }
+            }
+
             else -> {
-                append(text[i])
+                builder.append(text[i])
                 i++
             }
         }
     }
+}
+
+private fun findClosingInlineDollar(text: String, openIndex: Int): Int? {
+    if (openIndex > 0 && text[openIndex - 1] == '\\') return null
+    if (openIndex + 1 >= text.length) return null
+    if (text[openIndex + 1] == '$' || text[openIndex + 1].isWhitespace()) return null
+
+    var i = openIndex + 1
+    while (i < text.length) {
+        val c = text[i]
+        if (c == '\n' || c == '\r') return null
+        if (c == '\\') {
+            i += 2
+            continue
+        }
+        if (c == '$') {
+            if (i + 1 < text.length && text[i + 1] == '$') return null
+            if (i + 1 < text.length && text[i + 1].isDigit()) return null
+            val inner = text.substring(openIndex + 1, i)
+            if (inner.isEmpty()) return null
+            val looksLikeCurrency = inner.first().isDigit() &&
+                inner.any { it.isWhitespace() } &&
+                inner.none { it in charArrayOf('\\', '^', '_', '=', '+', '-', '*', '/', '<', '>', '(', ')', '{', '}') }
+            return if (looksLikeCurrency) null else i
+        }
+        i++
+    }
+    return null
+}
+
+private fun findClosingSingleMarker(text: String, startIndex: Int, marker: Char): Int? {
+    var i = startIndex
+    while (i < text.length) {
+        val c = text[i]
+        if (c == '\n' || c == '\r') return null
+        if (c == '\\') {
+            i += 2
+            continue
+        }
+        // Skip over inline $...$ or `...` so underscores/asterisks inside math/code don't close italic early
+        if (c == '$' && marker != '$') {
+            val mathEnd = findClosingInlineDollar(text, i)
+            if (mathEnd != null) {
+                i = mathEnd + 1
+                continue
+            }
+        }
+        if (c == '`') {
+            val codeEnd = text.indexOf('`', i + 1)
+            if (codeEnd > i) {
+                i = codeEnd + 1
+                continue
+            }
+        }
+        if (c == marker) {
+            val isDouble = (i + 1 < text.length && text[i + 1] == marker) ||
+                (i > 0 && text[i - 1] == marker && i - 1 >= startIndex)
+            if (!isDouble && i > startIndex && !text[i - 1].isWhitespace()) {
+                return i
+            }
+        }
+        i++
+    }
+    return null
 }

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Studio Dock"
+rootProject.name = "AI Studio"
 
 include(":app")

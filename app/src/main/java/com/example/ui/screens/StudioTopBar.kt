@@ -146,7 +146,10 @@ fun StudioTopBar(
     }
 
     val host = runCatching { Uri.parse(currentUrl).host }.getOrNull().orEmpty()
-        .ifBlank { "aistudio.google.com" }
+        .ifBlank {
+            if (activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) "arena.ai"
+            else "aistudio.google.com"
+        }
     val expandDesc = stringResource(R.string.cd_expand_bar)
 
     Surface(
@@ -345,7 +348,7 @@ fun StudioTopBar(
                                     }
                                 }
 
-                                if (activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                                if (activeWorkspaceMode.isWebWorkspace) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         IconButton(
                                             onClick = onBack,
@@ -462,7 +465,7 @@ fun StudioTopBar(
                                 }
                             }
 
-                            if (activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                            if (activeWorkspaceMode.isWebWorkspace) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -491,7 +494,7 @@ fun StudioTopBar(
             }
 
             AnimatedVisibility(
-                visible = isExpanded && isFindBarOpen && activeTab == StudioTab.STUDIO && activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO,
+                visible = isExpanded && isFindBarOpen && activeTab == StudioTab.STUDIO && activeWorkspaceMode.isWebWorkspace,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
@@ -570,7 +573,7 @@ fun StudioTopBar(
                 }
             }
 
-            if (activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO && isLoading && loadProgress in 1..99) {
+            if (activeWorkspaceMode.isWebWorkspace && isLoading && loadProgress in 1..99) {
                 LinearProgressIndicator(
                     progress = { loadProgress / 100f },
                     modifier = Modifier

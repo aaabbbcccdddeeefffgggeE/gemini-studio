@@ -3,6 +3,8 @@ package com.example.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ChatHistoryImporter
+import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
 import com.example.data.GeminiStreamEvent
 import com.example.data.SettingsRepository
@@ -11,9 +13,11 @@ import com.example.model.AppThemeMode
 import com.example.model.ChatAttachment
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
+import com.example.model.ChatSession
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
+import com.example.model.ThinkingLevel
 import com.example.model.VisitedPage
 import com.example.ui.webview.StudioWebViewController
 import kotlinx.coroutines.Job
@@ -47,6 +51,9 @@ data class StudioUiState(
     val promptDraft: String = "",
     val recentPages: List<VisitedPage> = emptyList(),
     val chatMessages: List<ChatMessage> = emptyList(),
+    val chatSessions: List<ChatSession> = emptyList(),
+    val activeChatId: String = UUID.randomUUID().toString(),
+    val hasOpenedWebStudio: Boolean = false,
     val composerText: String = "",
     val pendingAttachment: ChatAttachment? = null,
     val isStreaming: Boolean = false,
@@ -57,6 +64,7 @@ data class StudioUiState(
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepository = SettingsRepository(application.applicationContext)
+    private val chatHistoryRepository = ChatHistoryRepository(application.applicationContext)
     val webViewController = StudioWebViewController()
 
     private var activeStreamJob: Job? = null
@@ -68,12 +76,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch {
             val initialPrefs = settingsRepository.preferencesFlow.first()
-            val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            val savedSessions = chatHistoryRepository.loadSessions()
+            val startUrl = if (initialPrefs.defaultWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) {
+                StudioCatalog.ARENA_URL
+            } else {
+                StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            }
 
             _uiState.update {
                 it.copy(
                     preferences = initialPrefs,
                     activeWorkspaceMode = initialPrefs.defaultWorkspaceMode,
+                    hasOpenedWebStudio = initialPrefs.defaultWorkspaceMode.isWebWorkspace,
+                    chatSessions = savedSessions,
                     initialUrl = startUrl,
                     currentUrl = startUrl,
                     pageTitle = initialPrefs.defaultWorkspaceMode.label,
@@ -105,28 +120,45 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun switchWorkspaceMode(mode: StudioWorkspaceMode, targetUrl: String? = null) {
         val normalizedTarget = targetUrl?.let(::normalizeUrl)
-        _uiState.update {
-            it.copy(
+        var urlToLoad: String? = null
+        _uiState.update { state ->
+            val resolvedUrl = when {
+                normalizedTarget != null -> normalizedTarget
+                mode == StudioWorkspaceMode.ARENA_WEB &&
+                    !isArenaHostUrl(state.currentUrl) -> StudioCatalog.ARENA_URL
+                mode == StudioWorkspaceMode.WEB_STUDIO &&
+                    isArenaHostUrl(state.currentUrl) -> StudioCatalog.sectionById(state.preferences.startSectionId).url
+                else -> state.currentUrl
+            }
+            if (mode.isWebWorkspace && (normalizedTarget != null || resolvedUrl != state.currentUrl)) {
+                urlToLoad = resolvedUrl
+            }
+            state.copy(
                 activeWorkspaceMode = mode,
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false,
-                currentUrl = normalizedTarget ?: it.currentUrl,
+                hasOpenedWebStudio = state.hasOpenedWebStudio || mode.isWebWorkspace,
+                currentUrl = resolvedUrl,
                 hasError = false,
                 errorDescription = null
             )
         }
-        if (mode == StudioWorkspaceMode.WEB_STUDIO && normalizedTarget != null) {
-            webViewController.loadUrl(normalizedTarget)
-        }
+        urlToLoad?.let { webViewController.loadUrl(it) }
     }
 
     fun openUrl(url: String) {
         val normalized = normalizeUrl(url)
+        val targetMode = if (isArenaHostUrl(normalized)) {
+            StudioWorkspaceMode.ARENA_WEB
+        } else {
+            StudioWorkspaceMode.WEB_STUDIO
+        }
         _uiState.update {
             it.copy(
-                activeWorkspaceMode = StudioWorkspaceMode.WEB_STUDIO,
+                activeWorkspaceMode = targetMode,
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false,
+                hasOpenedWebStudio = true,
                 currentUrl = normalized,
                 hasError = false,
                 errorDescription = null
@@ -159,16 +191,112 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startNewChat() {
+    fun startNewChat(enableBuildMode: Boolean? = null) {
         activeStreamJob?.cancel()
         lastUserAttachment = null
         _uiState.update {
             it.copy(
+                activeChatId = UUID.randomUUID().toString(),
                 chatMessages = emptyList(),
                 composerText = "",
                 pendingAttachment = null,
-                isStreaming = false
+                isStreaming = false,
+                isBuildMode = enableBuildMode ?: it.isBuildMode
             )
+        }
+    }
+
+    fun selectChatSession(sessionId: String) {
+        val target = _uiState.value.chatSessions.firstOrNull { it.id == sessionId } ?: return
+        activeStreamJob?.cancel()
+        lastUserAttachment = null
+        _uiState.update {
+            it.copy(
+                activeChatId = target.id,
+                chatMessages = target.messages,
+                composerText = "",
+                pendingAttachment = null,
+                isStreaming = false,
+                isBuildMode = target.isBuildMode,
+                activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
+                activeTab = StudioTab.STUDIO,
+                isTopBarExpanded = false
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.setSelectedModelId(target.modelId)
+        }
+    }
+
+    fun deleteChatSession(sessionId: String) {
+        var nextSessions: List<ChatSession> = emptyList()
+        _uiState.update { state ->
+            val filtered = state.chatSessions.filterNot { it.id == sessionId }
+            nextSessions = filtered
+            if (state.activeChatId == sessionId) {
+                state.copy(
+                    chatSessions = filtered,
+                    activeChatId = UUID.randomUUID().toString(),
+                    chatMessages = emptyList(),
+                    isStreaming = false
+                )
+            } else {
+                state.copy(chatSessions = filtered)
+            }
+        }
+        viewModelScope.launch {
+            chatHistoryRepository.saveSessions(nextSessions)
+        }
+    }
+
+    fun importStoryOrHistory(rawContent: String, preferredTitle: String? = null): ChatSession? {
+        val currentModel = _uiState.value.preferences.selectedModelId
+        val imported = ChatHistoryImporter.parse(
+            rawContent = rawContent,
+            preferredTitle = preferredTitle,
+            fallbackModelId = currentModel
+        ) ?: return null
+
+        activeStreamJob?.cancel()
+        lastUserAttachment = null
+
+        val session = imported.session
+        var updatedSessions: List<ChatSession> = emptyList()
+        _uiState.update { state ->
+            updatedSessions = (listOf(session) + state.chatSessions.filterNot { it.id == session.id })
+                .sortedByDescending { it.updatedAtMillis }
+            state.copy(
+                activeChatId = session.id,
+                chatMessages = session.messages,
+                chatSessions = updatedSessions,
+                isBuildMode = session.isBuildMode,
+                isStreaming = false,
+                composerText = "",
+                pendingAttachment = null,
+                activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
+                activeTab = StudioTab.STUDIO,
+                isTopBarExpanded = false
+            )
+        }
+        viewModelScope.launch {
+            chatHistoryRepository.saveSessions(updatedSessions)
+            if (!imported.systemInstruction.isNullOrBlank()) {
+                settingsRepository.setCustomSystemInstruction(imported.systemInstruction)
+            }
+        }
+        return session
+    }
+
+    fun importFromWebStudio(onComplete: (imported: ChatSession?) -> Unit) {
+        if (!webViewController.hasAttachedWebView()) {
+            onComplete(null)
+            return
+        }
+        webViewController.extractPageConversation { title, payload ->
+            val session = if (!payload.isNullOrBlank()) {
+                importStoryOrHistory(rawContent = payload, preferredTitle = title)
+            } else null
+            onComplete(session)
         }
     }
 
@@ -181,6 +309,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(chatMessages = updated, isStreaming = false)
         }
+        persistActiveSession()
     }
 
     fun sendGeminiMessage() {
@@ -289,7 +418,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 history = history,
                 latestUserText = userText,
                 latestAttachment = attachment,
-                systemInstruction = combinedSystemInstruction
+                systemInstruction = combinedSystemInstruction,
+                thinkingLevel = prefs.thinkingLevel
             ).collect { event ->
                 when (event) {
                     is GeminiStreamEvent.Delta -> {
@@ -319,6 +449,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             current.copy(chatMessages = updated, isStreaming = false)
                         }
+                        persistActiveSession()
                     }
                     is GeminiStreamEvent.Completed -> {
                         _uiState.update { current ->
@@ -331,8 +462,38 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             current.copy(chatMessages = updated, isStreaming = false)
                         }
+                        persistActiveSession()
                     }
                 }
+            }
+        }
+    }
+
+    private fun persistActiveSession() {
+        var sessionsToSave: List<ChatSession> = emptyList()
+        _uiState.update { state ->
+            val cleanMessages = state.chatMessages.map { it.copy(isStreaming = false) }
+            if (cleanMessages.isEmpty()) return@update state
+
+            val existing = state.chatSessions.firstOrNull { it.id == state.activeChatId }
+            val title = existing?.title?.takeIf { it.isNotBlank() }
+                ?: ChatHistoryImporter.deriveSessionTitle(cleanMessages)
+
+            val updatedSession = ChatSession(
+                id = state.activeChatId,
+                title = title,
+                modelId = state.preferences.selectedModelId,
+                isBuildMode = state.isBuildMode || cleanMessages.any { it.isBuildMode },
+                updatedAtMillis = System.currentTimeMillis(),
+                messages = cleanMessages
+            )
+            sessionsToSave = (listOf(updatedSession) + state.chatSessions.filterNot { it.id == state.activeChatId })
+                .sortedByDescending { it.updatedAtMillis }
+            state.copy(chatSessions = sessionsToSave)
+        }
+        if (sessionsToSave.isNotEmpty()) {
+            viewModelScope.launch {
+                chatHistoryRepository.saveSessions(sessionsToSave)
             }
         }
     }
@@ -343,6 +504,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setSelectedModelId(modelId: String) {
         viewModelScope.launch { settingsRepository.setSelectedModelId(modelId) }
+    }
+
+    fun setThinkingLevel(level: ThinkingLevel) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(thinkingLevel = level)) }
+        viewModelScope.launch { settingsRepository.setThinkingLevel(level) }
     }
 
     fun setCustomSystemInstruction(instruction: String) {
@@ -407,7 +573,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 activeTab = StudioTab.STUDIO,
-                activeWorkspaceMode = StudioWorkspaceMode.WEB_STUDIO,
+                activeWorkspaceMode = if (it.activeWorkspaceMode.isWebWorkspace) {
+                    it.activeWorkspaceMode
+                } else {
+                    StudioWorkspaceMode.WEB_STUDIO
+                },
                 isTopBarExpanded = true,
                 isFindBarOpen = true
             )
@@ -545,6 +715,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 errorDescription = description
             )
         }
+    }
+
+    private fun isArenaHostUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("://arena.ai") ||
+            lower.contains(".arena.ai") ||
+            lower.contains("lmarena.ai")
     }
 
     private fun normalizeUrl(raw: String): String {

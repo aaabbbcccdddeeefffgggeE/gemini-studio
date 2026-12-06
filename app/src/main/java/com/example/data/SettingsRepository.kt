@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
 import com.example.model.StudioWorkspaceMode
+import com.example.model.ThinkingLevel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -28,6 +29,7 @@ data class StudioPreferences(
     val agentModulesEnabled: Boolean = true,
     val geminiApiKey: String = "",
     val selectedModelId: String = StudioCatalog.geminiModels.first().id,
+    val thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH,
     val customSystemInstruction: String = ""
 )
 
@@ -43,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val AGENT_MODULES_ENABLED = booleanPreferencesKey("agent_modules_enabled")
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
+        val THINKING_LEVEL = stringPreferencesKey("thinking_level")
         val CUSTOM_SYSTEM_INSTRUCTION = stringPreferencesKey("custom_system_instruction")
     }
 
@@ -66,6 +69,7 @@ class SettingsRepository(private val context: Context) {
             agentModulesEnabled = prefs[Keys.AGENT_MODULES_ENABLED] ?: true,
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
             selectedModelId = resolvedModel,
+            thinkingLevel = ThinkingLevel.fromApiValue(prefs[Keys.THINKING_LEVEL]),
             customSystemInstruction = prefs[Keys.CUSTOM_SYSTEM_INSTRUCTION] ?: ""
         )
     }
@@ -104,6 +108,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSelectedModelId(modelId: String) {
         context.studioDataStore.edit { it[Keys.SELECTED_MODEL_ID] = modelId }
+    }
+
+    suspend fun setThinkingLevel(level: ThinkingLevel) {
+        context.studioDataStore.edit { it[Keys.THINKING_LEVEL] = level.apiValue }
     }
 
     suspend fun setCustomSystemInstruction(instruction: String) {

@@ -9,7 +9,11 @@ enum class StudioTab {
 
 enum class StudioWorkspaceMode(val id: String, val label: String) {
     GEMINI_APP("gemini_app", "Gemini"),
-    WEB_STUDIO("web_studio", "Web Studio");
+    WEB_STUDIO("web_studio", "Web Studio"),
+    ARENA_WEB("arena_web", "Arena AI");
+
+    val isWebWorkspace: Boolean
+        get() = this != GEMINI_APP
 
     companion object {
         fun fromId(id: String?): StudioWorkspaceMode =
@@ -35,7 +39,8 @@ enum class SectionKind {
     LIVE,
     API_KEYS,
     USAGE,
-    DOCS
+    DOCS,
+    ARENA_WEB
 }
 
 enum class ChatRole {
@@ -43,12 +48,30 @@ enum class ChatRole {
     MODEL
 }
 
+enum class ThinkingLevel(
+    val apiValue: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    LOW("LOW", "Low", "Low", "Быстрый ответ с минимумом рассуждений"),
+    MEDIUM("MEDIUM", "Medium", "Med", "Баланс скорости и глубины анализа"),
+    HIGH("HIGH", "High", "High", "Глубокое рассуждение (по умолчанию)"),
+    XHIGH("XHIGH", "XHigh", "XHigh", "Максимальная глубина Gemini 4 для сложнейших задач");
+
+    companion object {
+        fun fromApiValue(value: String?): ThinkingLevel =
+            entries.firstOrNull { it.apiValue.equals(value, ignoreCase = true) } ?: HIGH
+    }
+}
+
 data class GeminiModelOption(
     val id: String,
     val label: String,
     val badge: String,
     val description: String,
-    val isLive: Boolean = false
+    val isLive: Boolean = false,
+    val supportsXHighThinking: Boolean = false
 )
 
 data class ChatAttachment(
@@ -67,6 +90,15 @@ data class ChatMessage(
     val isStreaming: Boolean = false,
     val isError: Boolean = false,
     val isBuildMode: Boolean = false
+)
+
+data class ChatSession(
+    val id: String,
+    val title: String,
+    val modelId: String = StudioCatalog.geminiModels.first().id,
+    val isBuildMode: Boolean = false,
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val messages: List<ChatMessage> = emptyList()
 )
 
 data class GeminiStarterPrompt(
@@ -119,38 +151,45 @@ object StudioCatalog {
     const val BASE_URL = "https://aistudio.google.com/"
     const val API_KEY_URL = "https://aistudio.google.com/apikey"
     const val BUILD_APPS_URL = "https://aistudio.google.com/apps"
+    const val ARENA_URL = "https://arena.ai/"
+    const val ARENA_PLATFORM_URL = "https://platform.arena.ai"
 
     val geminiModels: List<GeminiModelOption> = listOf(
         GeminiModelOption(
             id = "gemini-4-hydrogen",
             label = "4 Hydrogen",
             badge = "Free · Gemini 4",
-            description = "Быстрая модель Gemini 4 для кода, чата и Build — доступна на бесплатном уровне"
+            description = "Быстрая модель Gemini 4 для кода, чата и Build — доступна на бесплатном уровне",
+            supportsXHighThinking = true
         ),
         GeminiModelOption(
             id = "gemini-3.8-live-extended-thinking",
             label = "3.8 Live Thinking",
             badge = "Live · Extended",
             description = "Live API (WebSocket) с фоновым глубоким мышлением, озвучкой и текстом",
-            isLive = true
+            isLive = true,
+            supportsXHighThinking = false
         ),
         GeminiModelOption(
             id = "gemini-3.8-flash",
             label = "3.8 Flash",
             badge = "3.8 · Быстрая",
-            description = "Высокоэффективная мультимодальная модель Gemini 3.8 с мышлением"
+            description = "Высокоэффективная мультимодальная модель Gemini 3.8 с мышлением",
+            supportsXHighThinking = false
         ),
         GeminiModelOption(
             id = "gemini-4-neon",
             label = "4 Neon",
             badge = "Paid · Frontier",
-            description = "Мощная модель Gemini 4 для сложной инженерии (требует платный тариф)"
+            description = "Мощная модель Gemini 4 для сложной инженерии (требует платный тариф)",
+            supportsXHighThinking = true
         ),
         GeminiModelOption(
             id = "gemini-4-carbon",
             label = "4 Carbon",
             badge = "Paid · Flagship",
-            description = "Флагман Gemini 4 для глубочайшего анализа и архитектуры (платный тариф)"
+            description = "Флагман Gemini 4 для глубочайшего анализа и архитектуры (платный тариф)",
+            supportsXHighThinking = true
         )
     )
 
@@ -209,6 +248,22 @@ object StudioCatalog {
             url = "https://aistudio.google.com/prompts/new_chat",
             badge = "Web",
             kind = SectionKind.NEW_CHAT
+        ),
+        StudioSection(
+            id = "arena_web",
+            title = "Arena AI (Web)",
+            subtitle = "Веб-интерфейс arena.ai для сравнения моделей, чата и рейтинга",
+            url = ARENA_URL,
+            badge = "Arena",
+            kind = SectionKind.ARENA_WEB
+        ),
+        StudioSection(
+            id = "arena_platform",
+            title = "Arena Platform (API Keys)",
+            subtitle = "Панель platform.arena.ai для получения API-ключа Arena",
+            url = ARENA_PLATFORM_URL,
+            badge = "Arena API",
+            kind = SectionKind.API_KEYS
         ),
         StudioSection(
             id = "library",

@@ -74,6 +74,7 @@ import com.example.data.StudioPreferences
 import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
 import com.example.model.StudioWorkspaceMode
+import com.example.model.ThinkingLevel
 import com.example.ui.components.ApiKeySetupDialog
 import kotlin.math.roundToInt
 
@@ -82,6 +83,7 @@ fun ToolsScreen(
     preferences: StudioPreferences,
     onSaveApiKey: (String) -> Unit,
     onSelectModelId: (String) -> Unit,
+    onSelectThinkingLevel: (ThinkingLevel) -> Unit,
     onOpenGetApiKeyPage: () -> Unit,
     onDefaultWorkspaceModeChange: (StudioWorkspaceMode) -> Unit,
     onDesktopModeChange: (Boolean) -> Unit,
@@ -239,6 +241,22 @@ fun ToolsScreen(
                                 )
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = stringResource(R.string.setting_thinking_level_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(ThinkingLevel.entries, key = { it.apiValue }) { level ->
+                                FilterChip(
+                                    selected = preferences.thinkingLevel == level,
+                                    onClick = { onSelectThinkingLevel(level) },
+                                    label = { Text(level.label) }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -255,13 +273,12 @@ fun ToolsScreen(
                             text = stringResource(R.string.setting_default_platform),
                             style = MaterialTheme.typography.titleSmall
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            StudioWorkspaceMode.entries.forEach { mode ->
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(StudioWorkspaceMode.entries, key = { it.id }) { mode ->
                                 FilterChip(
                                     selected = preferences.defaultWorkspaceMode == mode,
                                     onClick = { onDefaultWorkspaceModeChange(mode) },
-                                    label = { Text(mode.label) },
-                                    modifier = Modifier.weight(1f)
+                                    label = { Text(mode.label) }
                                 )
                             }
                         }

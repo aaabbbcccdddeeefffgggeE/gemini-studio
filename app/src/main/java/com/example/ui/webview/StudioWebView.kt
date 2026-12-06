@@ -1945,6 +1945,8 @@ private fun looksLikeDownloadRequest(uri: Uri): Boolean {
 private fun isInternalWorkspaceHost(host: String): Boolean {
     if (host.isBlank()) return false
     val allowedSuffixes = listOf(
+        "arena.ai",
+        "lmarena.ai",
         "aistudio.google.com",
         "makersuite.google.com",
         "ai.google.dev",
@@ -1960,7 +1962,8 @@ private fun isInternalWorkspaceHost(host: String): Boolean {
         "firebasestorage.googleapis.com",
         "google.com",
         "github.com",
-        "discord.com"
+        "discord.com",
+        "challenges.cloudflare.com"
     )
     return allowedSuffixes.any { suffix ->
         host == suffix || host.endsWith(".$suffix")
@@ -1997,7 +2000,7 @@ private fun enqueueSystemDownload(
                 addRequestHeader("Referer", referer)
             }
             setTitle(fileName)
-            setDescription("Studio Dock")
+            setDescription("AI Studio")
             setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
         }
@@ -2031,7 +2034,7 @@ private fun queryWikipediaThumbnailUrl(wikiHost: String, query: String): String?
             instanceFollowRedirects = true
             connectTimeout = 9000
             readTimeout = 9000
-            setRequestProperty("User-Agent", "StudioDockAgent/1.0 (Android WebView)")
+            setRequestProperty("User-Agent", "AIStudioAgent/1.0 (Android WebView)")
             setRequestProperty("Accept", "application/json")
         }
         try {
@@ -2064,7 +2067,7 @@ private fun downloadImageAsDataUrl(imageUrl: String): String {
             instanceFollowRedirects = true
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "StudioDockAgent/1.0 (Android WebView)")
+            setRequestProperty("User-Agent", "AIStudioAgent/1.0 (Android WebView)")
         }
         try {
             if (conn.responseCode !in 200..299) return@runCatching ""

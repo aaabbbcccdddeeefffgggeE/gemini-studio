@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,12 +46,13 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -60,6 +61,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -67,11 +69,13 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,21 +93,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.export.ExportedDocument
-import com.example.export.OfficeExportEngine
 import com.example.model.ChatAttachment
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
+import com.example.model.ChatSession
 import com.example.model.StudioCatalog
+import com.example.model.StudioTab
+import com.example.model.ThinkingLevel
 import com.example.ui.components.ApiKeySetupDialog
 import com.example.ui.components.BuildPreviewDialog
+import com.example.ui.components.GeminiEdgeDrawerSheet
 import com.example.ui.components.GeminiFormattedResponse
 import com.example.ui.components.GeminiTwoStarsIcon
+import com.example.ui.components.ImportHistoryDialog
 import com.example.ui.components.SystemInstructionDialog
 import com.example.ui.components.detectExportableModules
 import com.example.ui.components.extractHtmlBuildArtifact
@@ -111,13 +118,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GeminiChatScreen(
     apiKey: String,
     selectedModelId: String,
+    thinkingLevel: ThinkingLevel,
     customSystemInstruction: String,
     messages: List<ChatMessage>,
+    chatSessions: List<ChatSession>,
+    activeChatId: String,
+    hasOpenedWebStudio: Boolean,
     composerText: String,
     pendingAttachment: ChatAttachment?,
     isStreaming: Boolean,
@@ -129,13 +139,19 @@ fun GeminiChatScreen(
     onNewChat: () -> Unit,
     onRegenerateLast: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectThinkingLevel: (ThinkingLevel) -> Unit,
     onSaveApiKey: (String) -> Unit,
     onSaveSystemInstruction: (String) -> Unit,
     onToggleBuildMode: (Boolean) -> Unit,
     onSelectAttachment: (ChatAttachment?) -> Unit,
     onApplyStarterPrompt: (prompt: String, enableBuild: Boolean) -> Unit,
-    onToggleMenu: () -> Unit,
+    onSelectSession: (String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> ChatSession?,
+    onImportFromWebStudio: () -> Unit,
+    onNavigateTab: (StudioTab) -> Unit,
     onSwitchToWebStudio: (url: String?) -> Unit,
+    onOpenArenaWeb: () -> Unit,
     onCopyText: (String) -> Unit,
     onExportDocument: (ExportedDocument) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -144,15 +160,29 @@ fun GeminiChatScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
     var showModelMenu by remember { mutableStateOf(false) }
+    var showThinkingMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showSystemDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
 
     val selectedModel = remember(selectedModelId) { StudioCatalog.modelById(selectedModelId) }
+    val effectiveThinkingLabel = remember(thinkingLevel, selectedModel) {
+        if (thinkingLevel == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
+            ThinkingLevel.HIGH.label
+        } else {
+            thinkingLevel.label
+        }
+    }
     val hasApiKey = apiKey.isNotBlank()
+
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
 
     // Zero-permission Photo Picker per Google Play policy
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -192,6 +222,33 @@ fun GeminiChatScreen(
         }
     }
 
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        drawerContent = {
+            GeminiEdgeDrawerSheet(
+                sessions = chatSessions,
+                activeChatId = activeChatId,
+                isBuildMode = isBuildMode,
+                thinkingLevel = thinkingLevel,
+                supportsXHighThinking = selectedModel.supportsXHighThinking,
+                hasApiKey = hasApiKey,
+                hasCustomSystemInstruction = customSystemInstruction.isNotBlank(),
+                onCloseDrawer = { scope.launch { drawerState.close() } },
+                onNewChat = onNewChat,
+                onSelectChatMode = { build -> onToggleBuildMode(build) },
+                onSelectThinkingLevel = onSelectThinkingLevel,
+                onOpenImportHistory = { showImportDialog = true },
+                onSelectSession = onSelectSession,
+                onDeleteSession = onDeleteSession,
+                onOpenApiKeyDialog = { showApiKeyDialog = true },
+                onOpenSystemDialog = { showSystemDialog = true },
+                onOpenBuildAppsWeb = { onSwitchToWebStudio(StudioCatalog.BUILD_APPS_URL) },
+                onOpenArenaWeb = onOpenArenaWeb,
+                onNavigateTab = onNavigateTab
+            )
+        }
+    ) {
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -211,7 +268,7 @@ fun GeminiChatScreen(
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 IconButton(
-                    onClick = onToggleMenu,
+                    onClick = { scope.launch { drawerState.open() } },
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("gemini_menu_button")
@@ -386,7 +443,7 @@ fun GeminiChatScreen(
                     hasApiKey = hasApiKey,
                     onSaveInlineKey = onSaveApiKey,
                     onOpenGetKeyPage = { onSwitchToWebStudio(StudioCatalog.API_KEY_URL) },
-                    onOpenBuildWeb = { onSwitchToWebStudio(StudioCatalog.BUILD_APPS_URL) },
+                    onOpenImportHistory = { showImportDialog = true },
                     onSelectStarter = onApplyStarterPrompt,
                     onOpenApiKeyDialog = { showApiKeyDialog = true },
                     modifier = Modifier
@@ -592,18 +649,77 @@ fun GeminiChatScreen(
                                 modifier = Modifier.testTag("gemini_build_mode_chip")
                             )
 
-                            AssistChip(
-                                onClick = { onSwitchToWebStudio(null) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Language,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                },
-                                label = { Text("Web") },
-                                modifier = Modifier.testTag("gemini_switch_web_chip")
-                            )
+                            Box {
+                                AssistChip(
+                                    onClick = { showThinkingMenu = true },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Psychology,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    label = { Text(effectiveThinkingLabel) },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("gemini_thinking_level_chip")
+                                )
+                                DropdownMenu(
+                                    expanded = showThinkingMenu,
+                                    onDismissRequest = { showThinkingMenu = false }
+                                ) {
+                                    ThinkingLevel.entries.forEach { level ->
+                                        val isCurrent = level == thinkingLevel
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = level.label,
+                                                            style = MaterialTheme.typography.titleSmall
+                                                        )
+                                                        if (level == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
+                                                            Text(
+                                                                text = stringResource(R.string.thinking_xhigh_note),
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = level.subtitle,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            trailingIcon = if (isCurrent) {
+                                                {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CheckCircle,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            } else null,
+                                            onClick = {
+                                                onSelectThinkingLevel(level)
+                                                showThinkingMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
 
                             IconButton(
                                 onClick = { showSystemDialog = true },
@@ -666,6 +782,7 @@ fun GeminiChatScreen(
             }
         }
     }
+    }
 
     if (showApiKeyDialog) {
         ApiKeySetupDialog(
@@ -681,6 +798,29 @@ fun GeminiChatScreen(
             currentInstruction = customSystemInstruction,
             onSave = onSaveSystemInstruction,
             onDismiss = { showSystemDialog = false }
+        )
+    }
+
+    if (showImportDialog) {
+        ImportHistoryDialog(
+            hasOpenedWebStudio = hasOpenedWebStudio,
+            onImportRaw = { raw, title ->
+                val imported = onImportHistoryRaw(raw, title)
+                if (imported != null) {
+                    onShowMessage(
+                        context.getString(
+                            R.string.msg_import_success,
+                            imported.title,
+                            imported.messages.size
+                        )
+                    )
+                    true
+                } else {
+                    false
+                }
+            },
+            onImportFromWebStudio = onImportFromWebStudio,
+            onDismiss = { showImportDialog = false }
         )
     }
 
@@ -706,7 +846,7 @@ private fun GeminiWelcomeView(
     hasApiKey: Boolean,
     onSaveInlineKey: (String) -> Unit,
     onOpenGetKeyPage: () -> Unit,
-    onOpenBuildWeb: () -> Unit,
+    onOpenImportHistory: () -> Unit,
     onSelectStarter: (prompt: String, enableBuild: Boolean) -> Unit,
     onOpenApiKeyDialog: () -> Unit,
     modifier: Modifier = Modifier
@@ -928,11 +1068,19 @@ private fun GeminiWelcomeView(
                         )
                     }
                     OutlinedButton(
-                        onClick = onOpenBuildWeb,
-                        modifier = Modifier.weight(1f)
+                        onClick = onOpenImportHistory,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("welcome_import_history_button")
                     ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = stringResource(R.string.build_variant_web),
+                            text = stringResource(R.string.drawer_import_history),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
