@@ -165,30 +165,112 @@ class StudioWebViewController {
         }
         val script = """
             (function() {
-                var pageTitle = document.title || '';
+                var pageTitle = (document.title || '').trim();
                 var turns = [];
-                var turnEls = document.querySelectorAll('ms-chat-turn, [data-turn-role], .chat-turn-container, [data-message-author-role]');
-                if (turnEls && turnEls.length > 0) {
-                    for (var i = 0; i < turnEls.length; i++) {
-                        var el = turnEls[i];
-                        var rawRole = (el.getAttribute('data-turn-role') || el.getAttribute('data-message-author-role') || el.className || '').toLowerCase();
-                        var isUser = rawRole.indexOf('user') !== -1 || !!el.querySelector('[data-turn-role="user"], .user-prompt-container');
-                        var isModel = rawRole.indexOf('model') !== -1 || rawRole.indexOf('assistant') !== -1 || !!el.querySelector('[data-turn-role="model"], .model-prompt-container');
-                        var role = isModel && !isUser ? 'model' : (isUser ? 'user' : (i % 2 === 0 ? 'user' : 'model'));
-                        var text = (el.innerText || '').trim();
-                        if (text.length > 0) {
-                            turns.push({ role: role, text: text });
+
+                function cleanText(el) {
+                    if (!el) return '';
+                    var clone = el.cloneNode(true);
+                    var noise = clone.querySelectorAll(
+                        'button, mat-icon, [role="button"], .turn-actions, .actions-container, ' +
+                        '.turn-footer, ms-thought-chunk, .thought-container, .thinking-panel, ' +
+                        'mat-expansion-panel-header, .mat-mdc-button-touch-target, svg, script, style'
+                    );
+                    for (var n = 0; n < noise.length; n++) {
+                        if (noise[n] && noise[n].parentNode) {
+                            noise[n].parentNode.removeChild(noise[n]);
                         }
                     }
-                }
-                if (turns.length === 0) {
-                    var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();
-                    if (bodyText.length > 0) {
-                        return JSON.stringify({ title: pageTitle, text: bodyText.slice(0, 40000) });
+                    var contentBlocks = clone.querySelectorAll(
+                        '.turn-content, .user-prompt-container, .model-prompt-container, ' +
+                        'ms-text-chunk, ms-cmark-node, .markdown-body, .prose'
+                    );
+                    if (contentBlocks && contentBlocks.length > 0) {
+                        var parts = [];
+                        for (var c = 0; c < contentBlocks.length; c++) {
+                            var blk = contentBlocks[c];
+                            var parentMatched = blk.parentElement && blk.parentElement.closest(
+                                '.turn-content, .user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose'
+                            );
+                            if (parentMatched) continue;
+                            var txt = (blk.innerText || blk.textContent || '').trim();
+                            if (txt.length > 0) parts.push(txt);
+                        }
+                        if (parts.length > 0) {
+                            return parts.join('\n\n').trim();
+                        }
                     }
-                    return JSON.stringify({ title: pageTitle, text: '' });
+                    return (clone.innerText || clone.textContent || '').trim();
                 }
-                return JSON.stringify({ title: pageTitle, messages: turns });
+
+                function detectRole(el, index) {
+                    var roleAttr = (
+                        el.getAttribute('data-turn-role') ||
+                        el.getAttribute('data-message-author-role') ||
+                        el.getAttribute('data-role') ||
+                        ''
+                    ).toLowerCase();
+                    if (roleAttr.indexOf('model') !== -1 || roleAttr.indexOf('assistant') !== -1) return 'model';
+                    if (roleAttr.indexOf('user') !== -1 || roleAttr.indexOf('human') !== -1) return 'user';
+
+                    if (el.querySelector('[data-turn-role="model"], [data-message-author-role="assistant"], .model-prompt-container')) return 'model';
+                    if (el.querySelector('[data-turn-role="user"], [data-message-author-role="user"], .user-prompt-container')) return 'user';
+
+                    var cls = (el.className || '').toString().toLowerCase();
+                    if (cls.indexOf('model') !== -1 || cls.indexOf('assistant') !== -1 || cls.indexOf('bot') !== -1) return 'model';
+                    if (cls.indexOf('user') !== -1 || cls.indexOf('human') !== -1) return 'user';
+                    return index % 2 === 0 ? 'user' : 'model';
+                }
+
+                function pushTurn(el, index) {
+                    var text = cleanText(el);
+                    if (!text || text.length === 0) return;
+                    text = text.replace(/^(User|Model|Gemini|Assistant)\s*\n+/i, '').trim();
+                    if (!text) return;
+                    turns.push({ role: detectRole(el, index), text: text });
+                }
+
+                // 1. Google AI Studio primary turn elements (top-level only)
+                var aiTurns = document.querySelectorAll('ms-chat-turn');
+                if (aiTurns && aiTurns.length > 0) {
+                    for (var i = 0; i < aiTurns.length; i++) {
+                        pushTurn(aiTurns[i], i);
+                    }
+                }
+
+                // 2. Role-tagged containers (AI Studio / Arena / ChatGPT-style) without nested duplicates
+                if (turns.length === 0) {
+                    var roleSelector = '[data-turn-role], [data-message-author-role], .chat-turn-container, [data-testid*="message"]';
+                    var candidates = document.querySelectorAll(roleSelector);
+                    for (var j = 0; j < candidates.length; j++) {
+                        var el = candidates[j];
+                        if (el.parentElement && el.parentElement.closest(roleSelector)) continue;
+                        pushTurn(el, turns.length);
+                    }
+                }
+
+                // 3. System instruction if visible in AI Studio
+                var sysText = '';
+                var sysEl = document.querySelector('textarea[aria-label*="system" i], textarea[placeholder*="system" i]');
+                if (sysEl && sysEl.value) {
+                    sysText = sysEl.value.trim();
+                }
+
+                if (turns.length === 0) {
+                    // Only capture user's active prompt editor if they wrote something; never dump full page UI chrome
+                    var promptEl = document.querySelector('textarea[aria-label*="prompt" i], textarea[placeholder*="Type something" i], textarea[placeholder*="Ask" i]');
+                    var draftVal = promptEl && promptEl.value ? promptEl.value.trim() : '';
+                    if (draftVal.length > 0) {
+                        turns.push({ role: 'user', text: draftVal });
+                    }
+                }
+
+                if (turns.length === 0) {
+                    return JSON.stringify({ title: pageTitle, messages: [] });
+                }
+                var out = { title: pageTitle, messages: turns };
+                if (sysText.length > 0) out.systemInstruction = sysText;
+                return JSON.stringify(out);
             })();
         """.trimIndent()
         webView.evaluateJavascript(script) { raw ->
@@ -200,10 +282,11 @@ class StudioWebViewController {
                 val unquoted = org.json.JSONTokener(raw).nextValue() as? String ?: raw
                 val obj = JSONObject(unquoted)
                 val title = obj.optString("title").takeIf { it.isNotBlank() }
-                if (obj.has("messages")) {
+                val msgs = obj.optJSONArray("messages")
+                if (msgs != null && msgs.length() > 0) {
                     title to unquoted
                 } else {
-                    title to obj.optString("text").takeIf { it.isNotBlank() }
+                    title to null
                 }
             }.getOrNull()
             onResult(parsedResult?.first, parsedResult?.second)

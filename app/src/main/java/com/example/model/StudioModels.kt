@@ -9,7 +9,7 @@ enum class StudioTab {
 
 enum class StudioWorkspaceMode(val id: String, val label: String) {
     GEMINI_APP("gemini_app", "Gemini"),
-    WEB_STUDIO("web_studio", "Web Studio"),
+    WEB_STUDIO("web_studio", "AI Studio"),
     ARENA_WEB("arena_web", "Arena AI");
 
     val isWebWorkspace: Boolean
@@ -198,11 +198,10 @@ object StudioCatalog {
 
     val starterPrompts: List<GeminiStarterPrompt> = listOf(
         GeminiStarterPrompt(
-            id = "starter_build",
-            title = "Собрать мини-приложение",
-            subtitle = "Трекер привычек с графиком в Build-превью",
-            prompt = "Создай современное интерактивное одностраничное веб-приложение — трекер ежедневных привычек с тёмной темой, добавлением привычек, отметками на неделю и сохранением в localStorage.",
-            isBuild = true
+            id = "starter_plan",
+            title = "Разобрать задачу по шагам",
+            subtitle = "Структурированный план, риски и решение",
+            prompt = "Разбери задачу по шагам, предложи оптимальную архитектуру и отметь потенциальные подводные камни для мобильного офлайн-первого приложения."
         ),
         GeminiStarterPrompt(
             id = "starter_code",
@@ -240,22 +239,6 @@ object StudioCatalog {
             url = BUILD_APPS_URL,
             badge = "Build",
             kind = SectionKind.BUILD_APPS
-        ),
-        StudioSection(
-            id = "new_chat",
-            title = "Веб-чат AI Studio",
-            subtitle = "Полная веб-версия рабочей области aistudio.google.com",
-            url = "https://aistudio.google.com/prompts/new_chat",
-            badge = "Web",
-            kind = SectionKind.NEW_CHAT
-        ),
-        StudioSection(
-            id = "arena_web",
-            title = "Arena AI (Web)",
-            subtitle = "Веб-интерфейс arena.ai для сравнения моделей, чата и рейтинга",
-            url = ARENA_URL,
-            badge = "Arena",
-            kind = SectionKind.ARENA_WEB
         ),
         StudioSection(
             id = "arena_platform",
@@ -302,7 +285,15 @@ object StudioCatalog {
     val sections: List<StudioSection> = aiStudioSections
 
     fun sectionById(id: String?): StudioSection =
-        sections.firstOrNull { it.id == id } ?: sections.first { it.id == "new_chat" }
+        sections.firstOrNull { it.id == id }
+            ?: StudioSection(
+                id = "new_chat",
+                title = "AI Studio",
+                subtitle = "Рабочая область Google AI Studio",
+                url = "https://aistudio.google.com/prompts/new_chat",
+                badge = "Web",
+                kind = SectionKind.NEW_CHAT
+            )
 
     val wrappers: List<PromptWrapper> = listOf(
         PromptWrapper("context", "<context>", "<context>\n", "\n</context>"),

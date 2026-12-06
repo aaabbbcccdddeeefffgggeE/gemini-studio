@@ -85,7 +85,6 @@ fun ToolsScreen(
     onSelectModelId: (String) -> Unit,
     onSelectThinkingLevel: (ThinkingLevel) -> Unit,
     onOpenGetApiKeyPage: () -> Unit,
-    onDefaultWorkspaceModeChange: (StudioWorkspaceMode) -> Unit,
     onDesktopModeChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
     onTextZoomChange: (Int) -> Unit,
@@ -263,29 +262,6 @@ fun ToolsScreen(
 
             item {
                 SectionGroupCard(title = stringResource(R.string.group_workspace)) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_default_platform),
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(StudioWorkspaceMode.entries, key = { it.id }) { mode ->
-                                FilterChip(
-                                    selected = preferences.defaultWorkspaceMode == mode,
-                                    onClick = { onDefaultWorkspaceModeChange(mode) },
-                                    label = { Text(mode.label) }
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
                     SwitchSettingRow(
                         icon = Icons.Rounded.Computer,
                         title = stringResource(R.string.setting_desktop_title),

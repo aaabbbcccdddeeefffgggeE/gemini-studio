@@ -15,108 +15,289 @@ data class ImportedChatResult(
 
 /**
  * Parses exported conversations or stories from:
- * - Google AI Studio JSON (`chunkedPrompt.chunks`, `contents`)
- * - ChatGPT / OpenAI / Gemini generic JSON (`messages`, `mapping`, array of turns)
- * - Plain-text or Markdown transcripts (`User:` / `Model:` / `Gemini:` / `Вы:`)
+ * - Google AI Studio JSON (`chunkedPrompt.chunks`, `contents`, `runSettings`, Drive prompt files)
+ * - Multi-conversation JSON exports (ChatGPT `conversations.json`, `chats`, `sessions`, arrays)
+ * - Google Takeout / Gemini Apps Activity JSON
+ * - Generic OpenAI / Gemini JSON (`messages`, `turns`, `history`, `mapping`)
+ * - Plain-text or Markdown transcripts (`User:` / `Model:`, or standalone role lines)
  * - Raw plain-text story or prompt notes (imported as the starting turn)
  */
 object ChatHistoryImporter {
+
+    private val genericPageTitles = setOf(
+        "google ai studio",
+        "ai studio",
+        "arena",
+        "arena ai",
+        "lmarena",
+        "gemini"
+    )
+
+    private val uiNoiseLines = setOf(
+        "more_vert",
+        "content_copy",
+        "thumb_up",
+        "thumb_down",
+        "edit",
+        "delete",
+        "refresh",
+        "autorenew",
+        "expand_more",
+        "expand_less"
+    )
 
     fun parse(
         rawContent: String,
         preferredTitle: String? = null,
         fallbackModelId: String = StudioCatalog.geminiModels.first().id
-    ): ImportedChatResult? {
-        val trimmed = rawContent.trim()
-        if (trimmed.isEmpty()) return null
+    ): ImportedChatResult? = parseAll(
+        rawContent = rawContent,
+        preferredTitle = preferredTitle,
+        fallbackModelId = fallbackModelId
+    ).firstOrNull()
 
+    fun parseAll(
+        rawContent: String,
+        preferredTitle: String? = null,
+        fallbackModelId: String = StudioCatalog.geminiModels.first().id
+    ): List<ImportedChatResult> {
+        val trimmed = rawContent.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) return emptyList()
+
+        val cleanPreferredTitle = sanitizeTitle(preferredTitle)
+
+        // Never fall back to plain-text story mode for JSON payloads;
+        // an unrecognized/empty JSON file should fail cleanly rather than dumping raw JSON as a prompt.
         if (trimmed.startsWith("{")) {
-            parseJsonObject(trimmed, preferredTitle, fallbackModelId)?.let { return it }
-        } else if (trimmed.startsWith("[")) {
-            parseJsonArray(trimmed, preferredTitle, fallbackModelId)?.let { return it }
+            return parseJsonObjectAll(trimmed, cleanPreferredTitle, fallbackModelId)
+        }
+        if (trimmed.startsWith("[")) {
+            return parseJsonArrayAll(trimmed, cleanPreferredTitle, fallbackModelId)
         }
 
-        return parseTranscriptOrStory(trimmed, preferredTitle, fallbackModelId)
+        return listOfNotNull(parseTranscriptOrStory(trimmed, cleanPreferredTitle, fallbackModelId))
     }
 
-    private fun parseJsonObject(
+    private fun parseJsonObjectAll(
         rawJson: String,
         preferredTitle: String?,
         fallbackModelId: String
-    ): ImportedChatResult? {
-        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+    ): List<ImportedChatResult> {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        return extractFromJsonObject(obj, preferredTitle, fallbackModelId, depth = 0)
+    }
+
+    private fun extractFromJsonObject(
+        obj: JSONObject,
+        preferredTitle: String?,
+        fallbackModelId: String,
+        depth: Int
+    ): List<ImportedChatResult> {
+        if (depth > 5) return emptyList()
 
         val systemInstruction = extractSystemInstruction(obj)
-        val jsonTitle = obj.optString("title").takeIf { it.isNotBlank() }
-            ?: obj.optString("name").takeIf { it.isNotBlank() }
+        val jsonTitle = sanitizeTitle(
+            obj.optString("title").takeIf { it.isNotBlank() }
+                ?: obj.optString("name").takeIf { it.isNotBlank() }
+        )
+        val resolvedTitle = preferredTitle ?: jsonTitle
+        val modelId = extractModelId(obj) ?: fallbackModelId
 
-        // 1. Google AI Studio format: chunkedPrompt.chunks
-        val chunkedPrompt = obj.optJSONObject("chunkedPrompt")
-        val chunks = chunkedPrompt?.optJSONArray("chunks")
-        if (chunks != null && chunks.length() > 0) {
-            val msgs = parseChunksArray(chunks)
-            if (msgs.isNotEmpty()) {
-                return buildResult(msgs, preferredTitle ?: jsonTitle, fallbackModelId, systemInstruction)
+        // 0. Multi-session wrappers (`conversations`, `chats`, `sessions`, `threads`)
+        val multiKeys = listOf("conversations", "chats", "sessions", "threads")
+        for (key in multiKeys) {
+            val arr = obj.optJSONArray(key)
+            if (arr != null && arr.length() > 0) {
+                val collected = extractFromJsonArray(arr, preferredTitle, modelId, depth + 1)
+                if (collected.isNotEmpty()) return collected
             }
         }
 
-        // 2. Gemini API / AI Studio contents array
+        // 1. Google AI Studio format: chunkedPrompt.chunks (+ pendingInputs)
+        val chunkedPrompt = obj.optJSONObject("chunkedPrompt")
+        if (chunkedPrompt != null) {
+            val chunks = chunkedPrompt.optJSONArray("chunks")
+            val pending = chunkedPrompt.optJSONArray("pendingInputs")
+            val msgs = mutableListOf<ChatMessage>()
+            if (chunks != null && chunks.length() > 0) {
+                msgs += parseChunksArray(chunks)
+            }
+            if (pending != null && pending.length() > 0) {
+                msgs += parseChunksArray(pending)
+            }
+            if (msgs.isNotEmpty()) {
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+            }
+        }
+
+        // 2. Direct chunks array at root
+        val rootChunks = obj.optJSONArray("chunks")
+        if (rootChunks != null && rootChunks.length() > 0) {
+            val msgs = parseChunksArray(rootChunks)
+            if (msgs.isNotEmpty()) {
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+            }
+        }
+
+        // 3. Gemini API / AI Studio contents array
         val contents = obj.optJSONArray("contents")
         if (contents != null && contents.length() > 0) {
             val msgs = parseTurnArray(contents)
             if (msgs.isNotEmpty()) {
-                return buildResult(msgs, preferredTitle ?: jsonTitle, fallbackModelId, systemInstruction)
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
             }
         }
 
-        // 3. Generic messages / turns / history array
+        // 4. Generic messages / turns / history array
         val genericArr = obj.optJSONArray("messages")
             ?: obj.optJSONArray("turns")
             ?: obj.optJSONArray("history")
         if (genericArr != null && genericArr.length() > 0) {
             val msgs = parseTurnArray(genericArr)
             if (msgs.isNotEmpty()) {
-                return buildResult(msgs, preferredTitle ?: jsonTitle, fallbackModelId, systemInstruction)
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
             }
         }
 
-        // 4. ChatGPT mapping object
+        // 5. ChatGPT mapping object
         val mapping = obj.optJSONObject("mapping")
         if (mapping != null) {
             val msgs = parseChatGptMapping(mapping)
             if (msgs.isNotEmpty()) {
-                return buildResult(msgs, preferredTitle ?: jsonTitle, fallbackModelId, systemInstruction)
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
             }
         }
 
-        return null
+        // 6. Prompt + response pair JSON
+        val promptText = obj.optString("prompt").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+            ?: obj.optString("input").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+        val responseText = obj.optString("response").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+            ?: obj.optString("output").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+        if (promptText != null || responseText != null) {
+            val now = System.currentTimeMillis()
+            val pairMsgs = buildList {
+                if (promptText != null) {
+                    add(ChatMessage(UUID.randomUUID().toString(), ChatRole.USER, promptText, now))
+                }
+                if (responseText != null) {
+                    add(ChatMessage(UUID.randomUUID().toString(), ChatRole.MODEL, responseText, now + 1))
+                }
+            }
+            if (pairMsgs.isNotEmpty()) {
+                return listOf(buildResult(pairMsgs, resolvedTitle, modelId, systemInstruction))
+            }
+        }
+
+        // 7. Nested container fallback (e.g. {"data": {...}} or {"payload": {...}})
+        val nestedKeys = listOf("data", "payload", "conversation", "chat", "prompt")
+        for (key in nestedKeys) {
+            val childObj = obj.optJSONObject(key)
+            if (childObj != null) {
+                val nested = extractFromJsonObject(childObj, resolvedTitle, modelId, depth + 1)
+                if (nested.isNotEmpty()) return nested
+            }
+        }
+
+        return emptyList()
     }
 
-    private fun parseJsonArray(
+    private fun parseJsonArrayAll(
         rawJson: String,
         preferredTitle: String?,
         fallbackModelId: String
-    ): ImportedChatResult? {
-        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return null
-        if (arr.length() == 0) return null
+    ): List<ImportedChatResult> {
+        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return emptyList()
+        return extractFromJsonArray(arr, preferredTitle, fallbackModelId, depth = 0)
+    }
 
-        // ChatGPT export array of conversations -> take the first non-empty conversation
-        val firstObj = arr.optJSONObject(0)
-        if (firstObj != null && (firstObj.has("mapping") || firstObj.has("messages") || firstObj.has("chunkedPrompt"))) {
-            for (i in 0 until arr.length()) {
-                val conv = arr.optJSONObject(i) ?: continue
-                val parsed = parseJsonObject(conv.toString(), preferredTitle, fallbackModelId)
-                if (parsed != null && parsed.session.messages.isNotEmpty()) {
-                    return parsed
+    private fun extractFromJsonArray(
+        arr: JSONArray,
+        preferredTitle: String?,
+        fallbackModelId: String,
+        depth: Int
+    ): List<ImportedChatResult> {
+        if (arr.length() == 0 || depth > 5) return emptyList()
+
+        // Check if elements represent full conversation objects (ChatGPT conversations.json, multi-chat exports)
+        val multiSessions = mutableListOf<ImportedChatResult>()
+        var hasConversationObjects = false
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (
+                item.has("mapping") ||
+                item.has("chunkedPrompt") ||
+                item.has("messages") ||
+                item.has("contents") ||
+                item.has("turns") ||
+                item.has("history") ||
+                item.has("chunks")
+            ) {
+                hasConversationObjects = true
+                val itemTitle = if (arr.length() == 1) preferredTitle else null
+                multiSessions += extractFromJsonObject(item, itemTitle, fallbackModelId, depth + 1)
+            }
+        }
+        if (hasConversationObjects) {
+            return multiSessions
+        }
+
+        // Google Takeout Gemini Apps Activity array (`[{"header":..., "title":"Prompted ...", ...}]`)
+        val takeoutMsgs = parseGoogleTakeoutActivityArray(arr)
+        if (takeoutMsgs.isNotEmpty()) {
+            return listOf(buildResult(takeoutMsgs, preferredTitle, fallbackModelId, null))
+        }
+
+        // Plain turn array (`[{"role":"user","text":"..."}, ...]`)
+        val msgs = parseTurnArray(arr)
+        if (msgs.isNotEmpty()) {
+            return listOf(buildResult(msgs, preferredTitle, fallbackModelId, null))
+        }
+        return emptyList()
+    }
+
+    private fun parseGoogleTakeoutActivityArray(arr: JSONArray): List<ChatMessage> {
+        val messages = mutableListOf<ChatMessage>()
+        val now = System.currentTimeMillis()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val header = item.optString("header")
+            val rawTitle = item.optString("title")
+            if (!header.contains("Gemini", ignoreCase = true) && !rawTitle.startsWith("Prompted", ignoreCase = true)) {
+                continue
+            }
+            val userPrompt = rawTitle
+                .removePrefix("Prompted ")
+                .removePrefix("prompted ")
+                .trim()
+            if (userPrompt.isNotBlank()) {
+                messages += ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    role = ChatRole.USER,
+                    text = userPrompt,
+                    timestampMillis = now + messages.size
+                )
+            }
+            val safeHtml = item.optJSONArray("safeHtmlItem")
+            if (safeHtml != null) {
+                for (j in 0 until safeHtml.length()) {
+                    val html = safeHtml.optJSONObject(j)?.optString("html").orEmpty()
+                    val plain = html
+                        .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+                        .replace(Regex("</p>", RegexOption.IGNORE_CASE), "\n\n")
+                        .replace(Regex("<[^>]+>"), "")
+                        .trim()
+                    if (plain.isNotBlank()) {
+                        messages += ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            role = ChatRole.MODEL,
+                            text = plain,
+                            timestampMillis = now + messages.size
+                        )
+                    }
                 }
             }
         }
-
-        val msgs = parseTurnArray(arr)
-        if (msgs.isNotEmpty()) {
-            return buildResult(msgs, preferredTitle, fallbackModelId, null)
-        }
-        return null
+        return messages
     }
 
     private fun parseChunksArray(chunks: JSONArray): List<ChatMessage> {
@@ -124,10 +305,13 @@ object ChatHistoryImporter {
         val messages = mutableListOf<ChatMessage>()
         for (i in 0 until chunks.length()) {
             val chunk = chunks.optJSONObject(i) ?: continue
-            if (chunk.optBoolean("isThought", false)) continue
+            if (chunk.optBoolean("isThought", false) || chunk.optBoolean("thought", false)) continue
             val text = extractTextFromObj(chunk)
             if (text.isBlank()) continue
-            val role = mapRole(chunk.optString("role", "user"))
+            val rawRole = chunk.optString("role")
+                .ifBlank { chunk.optString("author") }
+                .ifBlank { if (i % 2 == 0) "user" else "model" }
+            val role = mapRole(rawRole)
             messages += ChatMessage(
                 id = UUID.randomUUID().toString(),
                 role = role,
@@ -135,7 +319,7 @@ object ChatHistoryImporter {
                 timestampMillis = now + i
             )
         }
-        return messages
+        return mergeConsecutiveSameRole(messages)
     }
 
     private fun parseTurnArray(arr: JSONArray): List<ChatMessage> {
@@ -143,6 +327,7 @@ object ChatHistoryImporter {
         val messages = mutableListOf<ChatMessage>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
+            if (item.optBoolean("isThought", false) || item.optBoolean("thought", false)) continue
             val rawRole = item.optString("role")
                 .ifBlank { item.optString("author") }
                 .ifBlank { item.optString("sender") }
@@ -174,9 +359,18 @@ object ChatHistoryImporter {
                 if (parts != null) {
                     for (p in 0 until parts.length()) {
                         val partVal = parts.opt(p)
-                        if (partVal is String && partVal.isNotBlank()) {
-                            if (isNotEmpty()) append('\n')
-                            append(partVal)
+                        when (partVal) {
+                            is String -> if (partVal.isNotBlank()) {
+                                if (isNotEmpty()) append('\n')
+                                append(partVal)
+                            }
+                            is JSONObject -> {
+                                val t = partVal.optString("text")
+                                if (t.isNotBlank()) {
+                                    if (isNotEmpty()) append('\n')
+                                    append(t)
+                                }
+                            }
                         }
                     }
                 }
@@ -197,9 +391,20 @@ object ChatHistoryImporter {
         rawText: String,
         preferredTitle: String?,
         fallbackModelId: String
-    ): ImportedChatResult {
-        val roleRegex = Regex(
+    ): ImportedChatResult? {
+        val cleanedLines = rawText.lines().filterNot { line ->
+            line.trim().lowercase() in uiNoiseLines
+        }
+        val cleanedRaw = cleanedLines.joinToString("\n").trim()
+        if (cleanedRaw.isEmpty()) return null
+
+        // Matches both `User: hello`, `**Model:** hi`, and standalone header lines like `User` / `Model` / `Gemini`
+        val roleColonRegex = Regex(
             "^(?:#{1,4}\\s*|\\*\\*)?(User|Вы|Пользователь|Human|Prompt|You|Model|Gemini|Assistant|AI|Ответ)(?:\\*\\*)?\\s*:\\s*(.*)\$",
+            RegexOption.IGNORE_CASE
+        )
+        val roleHeaderOnlyRegex = Regex(
+            "^(?:#{1,4}\\s*|\\*\\*)?(User|Вы|Пользователь|Human|You|Model|Gemini|Assistant|AI|Ответ)(?:\\*\\*)?\\s*\$",
             RegexOption.IGNORE_CASE
         )
 
@@ -222,20 +427,21 @@ object ChatHistoryImporter {
             buffer.setLength(0)
         }
 
-        rawText.lines().forEach { line ->
-            val match = roleRegex.find(line.trimEnd())
-            if (match != null) {
+        cleanedLines.forEach { line ->
+            val trimmedLine = line.trimEnd()
+            val colonMatch = roleColonRegex.find(trimmedLine)
+            val headerMatch = if (colonMatch == null) roleHeaderOnlyRegex.find(trimmedLine.trim()) else null
+
+            if (colonMatch != null) {
                 flushTurn()
-                val label = match.groupValues[1].lowercase()
-                currentRole = if (label in setOf("model", "gemini", "assistant", "ai", "ответ")) {
-                    ChatRole.MODEL
-                } else {
-                    ChatRole.USER
-                }
-                val inlineRemainder = match.groupValues[2].trim()
+                currentRole = classifyRoleLabel(colonMatch.groupValues[1])
+                val inlineRemainder = colonMatch.groupValues[2].trim()
                 if (inlineRemainder.isNotEmpty()) {
                     buffer.append(inlineRemainder)
                 }
+            } else if (headerMatch != null) {
+                flushTurn()
+                currentRole = classifyRoleLabel(headerMatch.groupValues[1])
             } else if (currentRole != null) {
                 if (buffer.isNotEmpty()) buffer.append('\n')
                 buffer.append(line)
@@ -251,7 +457,7 @@ object ChatHistoryImporter {
                 ChatMessage(
                     id = UUID.randomUUID().toString(),
                     role = ChatRole.USER,
-                    text = rawText,
+                    text = cleanedRaw,
                     timestampMillis = now
                 )
             )
@@ -260,13 +466,47 @@ object ChatHistoryImporter {
         return buildResult(finalMessages, preferredTitle, fallbackModelId, null)
     }
 
+    private fun classifyRoleLabel(rawLabel: String): ChatRole {
+        val label = rawLabel.lowercase()
+        return if (label in setOf("model", "gemini", "assistant", "ai", "ответ")) {
+            ChatRole.MODEL
+        } else {
+            ChatRole.USER
+        }
+    }
+
+    private fun mergeConsecutiveSameRole(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.size <= 1) return messages
+        val merged = mutableListOf<ChatMessage>()
+        for (msg in messages) {
+            val prev = merged.lastOrNull()
+            if (prev != null && prev.role == msg.role) {
+                merged[merged.lastIndex] = prev.copy(
+                    text = "${prev.text}\n\n${msg.text}".trim()
+                )
+            } else {
+                merged += msg
+            }
+        }
+        return merged
+    }
+
     private fun extractSystemInstruction(obj: JSONObject): String? {
-        val sys = obj.opt("systemInstruction") ?: return null
+        val sys = obj.opt("systemInstruction")
+            ?: obj.optJSONObject("runSettings")?.opt("systemInstruction")
+            ?: return null
         return when (sys) {
             is String -> sys.trim().takeIf { it.isNotEmpty() }
             is JSONObject -> extractTextFromObj(sys).takeIf { it.isNotBlank() }
             else -> null
         }
+    }
+
+    private fun extractModelId(obj: JSONObject): String? {
+        val raw = obj.optJSONObject("runSettings")?.optString("model")
+            ?: obj.optString("model")
+        val clean = raw.removePrefix("models/").trim()
+        return clean.takeIf { it.isNotEmpty() && StudioCatalog.geminiModels.any { m -> m.id == it } }
     }
 
     private fun extractTextFromObj(obj: JSONObject): String {
@@ -309,14 +549,23 @@ object ChatHistoryImporter {
         }
     }
 
+    private fun sanitizeTitle(rawTitle: String?): String? {
+        val cleaned = rawTitle
+            ?.replace(Regex("\\s*[|–—-]\\s*Google AI Studio.*$", RegexOption.IGNORE_CASE), "")
+            ?.replace(Regex("\\s*[|–—-]\\s*AI Studio.*$", RegexOption.IGNORE_CASE), "")
+            ?.replace(Regex("\\s*[|–—-]\\s*(Arena|LMArena).*$", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it.lowercase() !in genericPageTitles }
+        return cleaned
+    }
+
     private fun buildResult(
         messages: List<ChatMessage>,
         preferredTitle: String?,
         fallbackModelId: String,
         systemInstruction: String?
     ): ImportedChatResult {
-        val autoTitle = preferredTitle?.trim()?.takeIf { it.isNotBlank() }
-            ?: deriveSessionTitle(messages)
+        val autoTitle = sanitizeTitle(preferredTitle) ?: deriveSessionTitle(messages)
         val hasHtmlBuild = messages.any {
             it.text.contains("<!DOCTYPE html", ignoreCase = true) ||
                 it.text.contains("```html", ignoreCase = true)

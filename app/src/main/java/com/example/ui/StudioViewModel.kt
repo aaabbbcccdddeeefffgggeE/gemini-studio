@@ -77,21 +77,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val initialPrefs = settingsRepository.preferencesFlow.first()
             val savedSessions = chatHistoryRepository.loadSessions()
-            val startUrl = if (initialPrefs.defaultWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) {
-                StudioCatalog.ARENA_URL
-            } else {
-                StudioCatalog.sectionById(initialPrefs.startSectionId).url
-            }
+            val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
 
             _uiState.update {
                 it.copy(
                     preferences = initialPrefs,
-                    activeWorkspaceMode = initialPrefs.defaultWorkspaceMode,
-                    hasOpenedWebStudio = initialPrefs.defaultWorkspaceMode.isWebWorkspace,
+                    activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
+                    hasOpenedWebStudio = false,
                     chatSessions = savedSessions,
                     initialUrl = startUrl,
                     currentUrl = startUrl,
-                    pageTitle = initialPrefs.defaultWorkspaceMode.label,
+                    pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     isInitialized = true
                 )
             }
@@ -116,6 +112,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isTopBarExpanded = tab != StudioTab.STUDIO
             )
         }
+    }
+
+    fun returnToGeminiApp() {
+        switchWorkspaceMode(StudioWorkspaceMode.GEMINI_APP)
     }
 
     fun switchWorkspaceMode(mode: StudioWorkspaceMode, targetUrl: String? = null) {
@@ -176,14 +176,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setBuildMode(enabled: Boolean) {
-        _uiState.update { it.copy(isBuildMode = enabled) }
+        _uiState.update { it.copy(isBuildMode = false) }
     }
 
-    fun applyStarterPrompt(prompt: String, enableBuild: Boolean) {
+    fun applyStarterPrompt(prompt: String) {
         _uiState.update {
             it.copy(
                 composerText = prompt,
-                isBuildMode = enableBuild
+                isBuildMode = false
             )
         }
         if (_uiState.value.preferences.geminiApiKey.isNotBlank()) {
@@ -191,7 +191,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startNewChat(enableBuildMode: Boolean? = null) {
+    fun startNewChat() {
         activeStreamJob?.cancel()
         lastUserAttachment = null
         _uiState.update {
@@ -201,7 +201,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 composerText = "",
                 pendingAttachment = null,
                 isStreaming = false,
-                isBuildMode = enableBuildMode ?: it.isBuildMode
+                isBuildMode = false
             )
         }
     }
@@ -217,7 +217,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 composerText = "",
                 pendingAttachment = null,
                 isStreaming = false,
-                isBuildMode = target.isBuildMode,
+                isBuildMode = false,
                 activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false
@@ -249,27 +249,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importStoryOrHistory(rawContent: String, preferredTitle: String? = null): ChatSession? {
+    fun importStoryOrHistory(rawContent: String, preferredTitle: String? = null): ChatSession? =
+        importAllStoriesOrHistory(rawContent, preferredTitle).firstOrNull()
+
+    fun importAllStoriesOrHistory(rawContent: String, preferredTitle: String? = null): List<ChatSession> {
         val currentModel = _uiState.value.preferences.selectedModelId
-        val imported = ChatHistoryImporter.parse(
+        val importedResults = ChatHistoryImporter.parseAll(
             rawContent = rawContent,
             preferredTitle = preferredTitle,
             fallbackModelId = currentModel
-        ) ?: return null
+        )
+        if (importedResults.isEmpty()) return emptyList()
 
         activeStreamJob?.cancel()
         lastUserAttachment = null
 
-        val session = imported.session
+        val importedSessions = importedResults.map { it.session }
+        val primarySession = importedSessions.first()
+        val firstSystemInstruction = importedResults.firstNotNullOfOrNull { it.systemInstruction }
+        val importedIds = importedSessions.map { it.id }.toSet()
+
         var updatedSessions: List<ChatSession> = emptyList()
         _uiState.update { state ->
-            updatedSessions = (listOf(session) + state.chatSessions.filterNot { it.id == session.id })
+            updatedSessions = (importedSessions + state.chatSessions.filterNot { it.id in importedIds })
                 .sortedByDescending { it.updatedAtMillis }
             state.copy(
-                activeChatId = session.id,
-                chatMessages = session.messages,
+                activeChatId = primarySession.id,
+                chatMessages = primarySession.messages,
                 chatSessions = updatedSessions,
-                isBuildMode = session.isBuildMode,
+                isBuildMode = false,
                 isStreaming = false,
                 composerText = "",
                 pendingAttachment = null,
@@ -280,11 +288,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             chatHistoryRepository.saveSessions(updatedSessions)
-            if (!imported.systemInstruction.isNullOrBlank()) {
-                settingsRepository.setCustomSystemInstruction(imported.systemInstruction)
+            if (!firstSystemInstruction.isNullOrBlank()) {
+                settingsRepository.setCustomSystemInstruction(firstSystemInstruction)
             }
         }
-        return session
+        return importedSessions
     }
 
     fun importFromWebStudio(onComplete: (imported: ChatSession?) -> Unit) {
@@ -401,9 +409,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val combinedSystemInstruction = buildList {
             if (prefs.customSystemInstruction.isNotBlank()) {
                 add(prefs.customSystemInstruction.trim())
-            }
-            if (isBuildMode) {
-                add(StudioCatalog.buildModeSystemInstruction.trim())
             }
             if (prefs.agentModulesEnabled) {
                 add(StudioCatalog.agentModulesSystemInstruction.trim())

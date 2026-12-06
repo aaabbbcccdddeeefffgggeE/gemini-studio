@@ -2,7 +2,7 @@
     <string name="app_name">AI Studio</string>
 
     <!-- Navigation Tabs -->
-    <string name="nav_studio">Gemini</string>
+    <string name="nav_studio">AI</string>
     <string name="nav_sections">Разделы</string>
     <string name="nav_prompts">Промпты</string>
     <string name="nav_tools">Утилиты</string>
@@ -86,8 +86,12 @@
     <string name="import_content_placeholder">Вставьте JSON из Google AI Studio / ChatGPT, диалог (User: ... Model: ...) или текст истории…</string>
     <string name="action_import">Импортировать</string>
     <string name="msg_import_success">Импортировано: %1$s (%2$d сообщ.)</string>
+    <string name="msg_import_multiple_success">Импортировано чатов: %1$d</string>
     <string name="msg_import_error">Не удалось распознать историю — проверьте текст или файл</string>
-    <string name="msg_import_web_empty">Сначала откройте переписку в Web AI Studio</string>
+    <string name="msg_import_web_empty">В открытой вкладке не найдена переписка — откройте чат или загрузите .json/.txt файл</string>
+    <string name="action_back_to_gemini">← Gemini</string>
+    <string name="section_gemini_app_title">Gemini (API-режим)</string>
+    <string name="section_gemini_app_subtitle">Вернуться в нативный чат Gemini 4, Build-превью и историю</string>
 
     <!-- Find in Page -->
     <string name="find_placeholder">Найти на странице…</string>
@@ -102,8 +106,8 @@
     <string name="action_open_browser">Открыть в браузере</string>
 
     <!-- Sections Screen -->
-    <string name="sections_header">Разделы AI Studio и Arena AI</string>
-    <string name="sections_subheader">Быстрый переход к ключам API, веб-конструктору Build, Arena AI, библиотеке и документации</string>
+    <string name="sections_header">Разделы и API-ключи</string>
+    <string name="sections_subheader">API-ключи Google и Arena, веб-конструктор Build, библиотека и документация</string>
     <string name="custom_url_title">Открыть произвольную ссылку</string>
     <string name="custom_url_placeholder">aistudio.google.com/...</string>
     <string name="action_open">Открыть</string>

@@ -140,11 +140,6 @@ fun StudioTopBar(
     onFindNext: (Boolean) -> Unit,
     onCloseFind: () -> Unit
 ) {
-    // In Gemini App mode, hide the collapsed browser bar so the Gemini header shines cleanly
-    if (activeTab == StudioTab.STUDIO && activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP && !isExpanded) {
-        return
-    }
-
     val host = runCatching { Uri.parse(currentUrl).host }.getOrNull().orEmpty()
         .ifBlank {
             if (activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) "arena.ai"
@@ -173,7 +168,7 @@ fun StudioTopBar(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(24.dp)
+                            .height(26.dp)
                             .clickable(onClick = onToggleExpanded)
                             .semantics { contentDescription = expandDesc }
                             .padding(horizontal = 12.dp)
@@ -189,12 +184,16 @@ fun StudioTopBar(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(10.dp)
-                                )
+                                if (activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
+                                    com.example.ui.components.GeminiTwoStarsIcon(size = 12.dp)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                }
                                 Text(
                                     text = activeWorkspaceMode.label,
                                     style = MaterialTheme.typography.labelSmall,
@@ -203,20 +202,29 @@ fun StudioTopBar(
                                 )
                             }
 
-                            Text(
-                                text = if (desktopMode) {
-                                    stringResource(R.string.badge_desktop)
-                                } else {
-                                    stringResource(R.string.badge_mobile)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (desktopMode) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1
-                            )
+                            if (activeWorkspaceMode.isWebWorkspace) {
+                                Text(
+                                    text = if (desktopMode) {
+                                        stringResource(R.string.badge_desktop)
+                                    } else {
+                                        stringResource(R.string.badge_mobile)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (desktopMode) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = expandDesc,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
 
                         Box(
@@ -225,7 +233,7 @@ fun StudioTopBar(
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(
-                                    if (isLoading) {
+                                    if (isLoading && activeWorkspaceMode.isWebWorkspace) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.outline
@@ -318,7 +326,8 @@ fun StudioTopBar(
                                     color = MaterialTheme.colorScheme.surfaceContainer
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(2.dp),
+                                        modifier = Modifier.padding(3.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         StudioWorkspaceMode.entries.forEach { mode ->
@@ -327,21 +336,22 @@ fun StudioTopBar(
                                                 onClick = { onSwitchWorkspaceMode(mode) },
                                                 shape = RoundedCornerShape(999.dp),
                                                 color = if (isSelected) {
-                                                    MaterialTheme.colorScheme.primary
+                                                    MaterialTheme.colorScheme.primaryContainer
                                                 } else {
                                                     MaterialTheme.colorScheme.surfaceContainer
                                                 },
-                                                modifier = Modifier.testTag("workspace_chip_${mode.id}")
+                                                modifier = Modifier.testTag("workspace_mode_${mode.id}")
                                             ) {
                                                 Text(
                                                     text = mode.label,
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = if (isSelected) {
-                                                        MaterialTheme.colorScheme.onPrimary
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
                                                     } else {
                                                         MaterialTheme.colorScheme.onSurfaceVariant
                                                     },
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                    maxLines = 1,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                                                 )
                                             }
                                         }
@@ -354,13 +364,13 @@ fun StudioTopBar(
                                             onClick = onBack,
                                             enabled = canGoBack,
                                             modifier = Modifier
-                                                .minimumInteractiveComponentSize()
+                                                .size(36.dp)
                                                 .testTag("top_back_button")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                                 contentDescription = stringResource(R.string.cd_back),
-                                                modifier = Modifier.size(20.dp)
+                                                modifier = Modifier.size(19.dp)
                                             )
                                         }
 
@@ -368,13 +378,13 @@ fun StudioTopBar(
                                             onClick = onForward,
                                             enabled = canGoForward,
                                             modifier = Modifier
-                                                .minimumInteractiveComponentSize()
+                                                .size(36.dp)
                                                 .testTag("top_forward_button")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                                                 contentDescription = stringResource(R.string.cd_forward),
-                                                modifier = Modifier.size(20.dp)
+                                                modifier = Modifier.size(19.dp)
                                             )
                                         }
 
@@ -389,7 +399,7 @@ fun StudioTopBar(
                                             modifier = Modifier.testTag("top_desktop_toggle")
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                                             ) {
@@ -405,7 +415,7 @@ fun StudioTopBar(
                                                     } else {
                                                         MaterialTheme.colorScheme.onSurfaceVariant
                                                     },
-                                                    modifier = Modifier.size(15.dp)
+                                                    modifier = Modifier.size(14.dp)
                                                 )
                                                 Text(
                                                     text = stringResource(
@@ -424,7 +434,7 @@ fun StudioTopBar(
                                         IconButton(
                                             onClick = onReloadOrStop,
                                             modifier = Modifier
-                                                .minimumInteractiveComponentSize()
+                                                .size(36.dp)
                                                 .testTag("top_reload_button")
                                         ) {
                                             Icon(
@@ -432,33 +442,7 @@ fun StudioTopBar(
                                                 contentDescription = stringResource(
                                                     if (isLoading) R.string.cd_stop else R.string.cd_reload
                                                 ),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = onOpenFind,
-                                            modifier = Modifier
-                                                .minimumInteractiveComponentSize()
-                                                .testTag("top_find_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Search,
-                                                contentDescription = stringResource(R.string.action_find_in_page),
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = onEnterZenMode,
-                                            modifier = Modifier
-                                                .minimumInteractiveComponentSize()
-                                                .testTag("top_zen_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Fullscreen,
-                                                contentDescription = stringResource(R.string.cd_zen_mode),
-                                                modifier = Modifier.size(20.dp)
+                                                modifier = Modifier.size(19.dp)
                                             )
                                         }
                                     }

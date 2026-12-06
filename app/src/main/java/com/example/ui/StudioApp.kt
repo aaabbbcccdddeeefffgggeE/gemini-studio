@@ -249,8 +249,6 @@ fun StudioApp(
                         composerText = uiState.composerText,
                         pendingAttachment = uiState.pendingAttachment,
                         isStreaming = uiState.isStreaming,
-                        isBuildMode = uiState.isBuildMode,
-                        isTopBarExpanded = uiState.isTopBarExpanded,
                         onComposerChange = viewModel::updateComposerText,
                         onSendMessage = viewModel::sendGeminiMessage,
                         onStopStreaming = viewModel::stopStreaming,
@@ -266,12 +264,11 @@ fun StudioApp(
                             )
                         },
                         onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
-                        onToggleBuildMode = viewModel::setBuildMode,
                         onSelectAttachment = viewModel::setPendingAttachment,
                         onApplyStarterPrompt = viewModel::applyStarterPrompt,
                         onSelectSession = viewModel::selectChatSession,
                         onDeleteSession = viewModel::deleteChatSession,
-                        onImportHistoryRaw = viewModel::importStoryOrHistory,
+                        onImportHistoryRaw = viewModel::importAllStoriesOrHistory,
                         onImportFromWebStudio = {
                             viewModel.importFromWebStudio { imported ->
                                 if (imported != null) {
@@ -287,15 +284,8 @@ fun StudioApp(
                                 }
                             }
                         },
-                        onNavigateTab = viewModel::selectTab,
                         onSwitchToWebStudio = { url ->
                             viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
-                        },
-                        onOpenArenaWeb = {
-                            viewModel.switchWorkspaceMode(
-                                StudioWorkspaceMode.ARENA_WEB,
-                                StudioCatalog.ARENA_URL
-                            )
                         },
                         onCopyText = { text -> copyToClipboard(text) },
                         onExportDocument = ::saveAndOpenDocument,
@@ -368,7 +358,6 @@ fun StudioApp(
                             onOpenGetApiKeyPage = {
                                 viewModel.openUrl(StudioCatalog.API_KEY_URL)
                             },
-                            onDefaultWorkspaceModeChange = viewModel::setDefaultWorkspaceMode,
                             onDesktopModeChange = viewModel::setDesktopMode,
                             onKeepScreenOnChange = viewModel::setKeepScreenOn,
                             onTextZoomChange = viewModel::setTextZoom,

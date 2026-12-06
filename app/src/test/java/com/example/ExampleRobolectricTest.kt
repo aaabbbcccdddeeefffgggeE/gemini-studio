@@ -92,9 +92,11 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `catalog restores arena web sections and exposes gemini 4 and 3_8 live models`() {
-        assertTrue(StudioCatalog.sections.any { it.id == "arena_web" && it.url == StudioCatalog.ARENA_URL })
+    fun `catalog keeps api key sections, removes web chat and arena web from sections, and exposes gemini 4 and 3_8 live models`() {
+        assertTrue(StudioCatalog.sections.any { it.id == "apikey" && it.url == StudioCatalog.API_KEY_URL })
         assertTrue(StudioCatalog.sections.any { it.id == "arena_platform" && it.url == StudioCatalog.ARENA_PLATFORM_URL })
+        assertTrue(StudioCatalog.sections.none { it.id == "new_chat" || it.id == "arena_web" })
+        assertEquals(listOf("Gemini", "AI Studio", "Arena AI"), StudioWorkspaceMode.entries.map { it.label })
         assertTrue(StudioCatalog.geminiModels.isNotEmpty())
         assertEquals("gemini-4-hydrogen", StudioCatalog.geminiModels.first().id)
 
@@ -262,9 +264,9 @@ class ExampleRobolectricTest {
         assertEquals(2, vm.uiState.value.chatMessages.size)
         assertTrue(vm.uiState.value.chatSessions.any { it.id == session!!.id })
 
-        vm.startNewChat(enableBuildMode = true)
+        vm.startNewChat()
         assertTrue(vm.uiState.value.chatMessages.isEmpty())
-        assertTrue(vm.uiState.value.isBuildMode)
+        assertFalse(vm.uiState.value.isBuildMode)
 
         vm.selectChatSession(session!!.id)
         assertEquals(2, vm.uiState.value.chatMessages.size)
@@ -278,6 +280,81 @@ class ExampleRobolectricTest {
         vm.deleteChatSession(session.id)
         assertTrue(vm.uiState.value.chatSessions.none { it.id == session.id })
         assertTrue(vm.uiState.value.chatMessages.isEmpty())
+    }
+
+    @Test
+    fun `chatHistoryImporter parses multiple sessions, standalone headers, and rejects unknown json`() {
+        val multiJson = """
+            [
+              {
+                "title": "Первый чат",
+                "messages": [
+                  {"role": "user", "text": "Привет 1"},
+                  {"role": "model", "text": "Ответ 1"}
+                ]
+              },
+              {
+                "title": "Второй чат",
+                "chunkedPrompt": {
+                  "chunks": [
+                    {"role": "user", "text": "Привет 2"},
+                    {"role": "model", "text": "Ответ 2"}
+                  ]
+                }
+              }
+            ]
+        """.trimIndent()
+        val all = ChatHistoryImporter.parseAll(multiJson)
+        assertEquals(2, all.size)
+        assertEquals("Первый чат", all[0].session.title)
+        assertEquals("Второй чат", all[1].session.title)
+
+        val standalone = """
+            User
+            Расскажи про графы
+            more_vert
+            Model
+            Граф состоит из вершин и рёбер.
+            content_copy
+        """.trimIndent()
+        val parsedStandalone = ChatHistoryImporter.parse(standalone, preferredTitle = "Графы | Google AI Studio")
+        assertNotNull(parsedStandalone)
+        assertEquals("Графы", parsedStandalone!!.session.title)
+        assertEquals(2, parsedStandalone.session.messages.size)
+        assertEquals(ChatRole.USER, parsedStandalone.session.messages[0].role)
+        assertEquals(ChatRole.MODEL, parsedStandalone.session.messages[1].role)
+        assertFalse(parsedStandalone.session.messages[0].text.contains("more_vert"))
+
+        // Unrecognized JSON must NOT be dumped as 1 giant prompt
+        val unknownJson = """{"status": "ok", "settings": {"theme": "dark"}}"""
+        assertTrue(ChatHistoryImporter.parseAll(unknownJson).isEmpty())
+    }
+
+    @Test
+    fun `selectTab STUDIO preserves active workspace mode while switchWorkspaceMode switches between gemini, ai studio, and arena ai`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        vm.openUrl("arena.ai")
+        assertEquals(StudioWorkspaceMode.ARENA_WEB, vm.uiState.value.activeWorkspaceMode)
+
+        vm.selectTab(StudioTab.SECTIONS)
+        assertEquals(StudioTab.SECTIONS, vm.uiState.value.activeTab)
+
+        vm.selectTab(StudioTab.STUDIO)
+        assertEquals(StudioWorkspaceMode.ARENA_WEB, vm.uiState.value.activeWorkspaceMode)
+        assertEquals(StudioTab.STUDIO, vm.uiState.value.activeTab)
+
+        vm.switchWorkspaceMode(StudioWorkspaceMode.GEMINI_APP)
+        assertEquals(StudioWorkspaceMode.GEMINI_APP, vm.uiState.value.activeWorkspaceMode)
+        assertEquals(StudioTab.STUDIO, vm.uiState.value.activeTab)
+
+        vm.openUrl("aistudio.google.com/apps")
+        assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
+
+        vm.returnToGeminiApp()
+        assertEquals(StudioWorkspaceMode.GEMINI_APP, vm.uiState.value.activeWorkspaceMode)
+        assertEquals(StudioTab.STUDIO, vm.uiState.value.activeTab)
     }
 
     @Test

@@ -15,7 +15,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,7 +40,6 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EditNote
@@ -51,7 +48,6 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -65,7 +61,6 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -103,17 +98,14 @@ import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
 import com.example.model.StudioCatalog
-import com.example.model.StudioTab
 import com.example.model.ThinkingLevel
 import com.example.ui.components.ApiKeySetupDialog
-import com.example.ui.components.BuildPreviewDialog
 import com.example.ui.components.GeminiEdgeDrawerSheet
 import com.example.ui.components.GeminiFormattedResponse
 import com.example.ui.components.GeminiTwoStarsIcon
 import com.example.ui.components.ImportHistoryDialog
 import com.example.ui.components.SystemInstructionDialog
 import com.example.ui.components.detectExportableModules
-import com.example.ui.components.extractHtmlBuildArtifact
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -131,8 +123,6 @@ fun GeminiChatScreen(
     composerText: String,
     pendingAttachment: ChatAttachment?,
     isStreaming: Boolean,
-    isBuildMode: Boolean,
-    isTopBarExpanded: Boolean,
     onComposerChange: (String) -> Unit,
     onSendMessage: () -> Unit,
     onStopStreaming: () -> Unit,
@@ -142,16 +132,13 @@ fun GeminiChatScreen(
     onSelectThinkingLevel: (ThinkingLevel) -> Unit,
     onSaveApiKey: (String) -> Unit,
     onSaveSystemInstruction: (String) -> Unit,
-    onToggleBuildMode: (Boolean) -> Unit,
     onSelectAttachment: (ChatAttachment?) -> Unit,
-    onApplyStarterPrompt: (prompt: String, enableBuild: Boolean) -> Unit,
+    onApplyStarterPrompt: (prompt: String) -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
-    onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> ChatSession?,
+    onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> List<ChatSession>,
     onImportFromWebStudio: () -> Unit,
-    onNavigateTab: (StudioTab) -> Unit,
     onSwitchToWebStudio: (url: String?) -> Unit,
-    onOpenArenaWeb: () -> Unit,
     onCopyText: (String) -> Unit,
     onExportDocument: (ExportedDocument) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -168,7 +155,6 @@ fun GeminiChatScreen(
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showSystemDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
-    var previewHtml by remember { mutableStateOf<String?>(null) }
 
     val selectedModel = remember(selectedModelId) { StudioCatalog.modelById(selectedModelId) }
     val effectiveThinkingLabel = remember(thinkingLevel, selectedModel) {
@@ -229,23 +215,11 @@ fun GeminiChatScreen(
             GeminiEdgeDrawerSheet(
                 sessions = chatSessions,
                 activeChatId = activeChatId,
-                isBuildMode = isBuildMode,
-                thinkingLevel = thinkingLevel,
-                supportsXHighThinking = selectedModel.supportsXHighThinking,
-                hasApiKey = hasApiKey,
-                hasCustomSystemInstruction = customSystemInstruction.isNotBlank(),
                 onCloseDrawer = { scope.launch { drawerState.close() } },
                 onNewChat = onNewChat,
-                onSelectChatMode = { build -> onToggleBuildMode(build) },
-                onSelectThinkingLevel = onSelectThinkingLevel,
                 onOpenImportHistory = { showImportDialog = true },
                 onSelectSession = onSelectSession,
-                onDeleteSession = onDeleteSession,
-                onOpenApiKeyDialog = { showApiKeyDialog = true },
-                onOpenSystemDialog = { showSystemDialog = true },
-                onOpenBuildAppsWeb = { onSwitchToWebStudio(StudioCatalog.BUILD_APPS_URL) },
-                onOpenArenaWeb = onOpenArenaWeb,
-                onNavigateTab = onNavigateTab
+                onDeleteSession = onDeleteSession
             )
         }
     ) {
@@ -253,7 +227,6 @@ fun GeminiChatScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .then(if (!isTopBarExpanded) Modifier.statusBarsPadding() else Modifier)
     ) {
         // Sleek Gemini App Top Bar
         Row(
@@ -470,16 +443,6 @@ fun GeminiChatScreen(
                                 isLiveModel = selectedModel.isLive,
                                 onCopy = onCopyText,
                                 onRegenerate = onRegenerateLast,
-                                onRunBuildPreview = { html -> previewHtml = html },
-                                onExportHtml = { html ->
-                                    onExportDocument(
-                                        ExportedDocument(
-                                            fileName = "gemini_build_${System.currentTimeMillis() / 1000}.html",
-                                            mimeType = "text/html",
-                                            bytes = html.toByteArray(Charsets.UTF_8)
-                                        )
-                                    )
-                                },
                                 onExportModule = { module ->
                                     val doc = module.buildDocument()
                                     if (doc != null) {
@@ -507,11 +470,7 @@ fun GeminiChatScreen(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(
                     width = 1.dp,
-                    color = if (isBuildMode) {
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    }
+                    color = MaterialTheme.colorScheme.outlineVariant
                 ),
                 tonalElevation = 2.dp,
                 modifier = Modifier
@@ -568,9 +527,7 @@ fun GeminiChatScreen(
                     ) {
                         if (composerText.isEmpty()) {
                             Text(
-                                text = stringResource(
-                                    if (isBuildMode) R.string.gemini_build_placeholder else R.string.gemini_input_placeholder
-                                ),
+                                text = stringResource(R.string.gemini_input_placeholder),
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -634,20 +591,6 @@ fun GeminiChatScreen(
                                     )
                                 }
                             }
-
-                            FilterChip(
-                                selected = isBuildMode,
-                                onClick = { onToggleBuildMode(!isBuildMode) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Code,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                },
-                                label = { Text("Build") },
-                                modifier = Modifier.testTag("gemini_build_mode_chip")
-                            )
 
                             Box {
                                 AssistChip(
@@ -806,37 +749,29 @@ fun GeminiChatScreen(
             hasOpenedWebStudio = hasOpenedWebStudio,
             onImportRaw = { raw, title ->
                 val imported = onImportHistoryRaw(raw, title)
-                if (imported != null) {
-                    onShowMessage(
-                        context.getString(
-                            R.string.msg_import_success,
-                            imported.title,
-                            imported.messages.size
+                when {
+                    imported.size > 1 -> {
+                        onShowMessage(
+                            context.getString(R.string.msg_import_multiple_success, imported.size)
                         )
-                    )
-                    true
-                } else {
-                    false
+                        true
+                    }
+                    imported.size == 1 -> {
+                        val first = imported.first()
+                        onShowMessage(
+                            context.getString(
+                                R.string.msg_import_success,
+                                first.title,
+                                first.messages.size
+                            )
+                        )
+                        true
+                    }
+                    else -> false
                 }
             },
             onImportFromWebStudio = onImportFromWebStudio,
             onDismiss = { showImportDialog = false }
-        )
-    }
-
-    previewHtml?.let { html ->
-        BuildPreviewDialog(
-            htmlCode = html,
-            onExportHtml = { code ->
-                onExportDocument(
-                    ExportedDocument(
-                        fileName = "gemini_build_${System.currentTimeMillis() / 1000}.html",
-                        mimeType = "text/html",
-                        bytes = code.toByteArray(Charsets.UTF_8)
-                    )
-                )
-            },
-            onDismiss = { previewHtml = null }
         )
     }
 }
@@ -847,7 +782,7 @@ private fun GeminiWelcomeView(
     onSaveInlineKey: (String) -> Unit,
     onOpenGetKeyPage: () -> Unit,
     onOpenImportHistory: () -> Unit,
-    onSelectStarter: (prompt: String, enableBuild: Boolean) -> Unit,
+    onSelectStarter: (prompt: String) -> Unit,
     onOpenApiKeyDialog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -980,7 +915,7 @@ private fun GeminiWelcomeView(
                 ) {
                     rowItems.forEach { starter ->
                         Surface(
-                            onClick = { onSelectStarter(starter.prompt, starter.isBuild) },
+                            onClick = { onSelectStarter(starter.prompt) },
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -995,11 +930,7 @@ private fun GeminiWelcomeView(
                                 Text(
                                     text = starter.title,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = if (starter.isBuild) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -1017,76 +948,19 @@ private fun GeminiWelcomeView(
             }
         }
 
-        // Build Variants quick switcher card
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth()
+        OutlinedButton(
+            onClick = onOpenImportHistory,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("welcome_import_history_button")
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Code,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.build_variants_title),
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                }
-                Text(
-                    text = stringResource(R.string.build_variants_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            onSelectStarter(
-                                StudioCatalog.starterPrompts.first().prompt,
-                                true
-                            )
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.build_variant_local),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onOpenImportHistory,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("welcome_import_history_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileUpload,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.drawer_import_history),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
+            Icon(
+                imageVector = Icons.Rounded.FileUpload,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(text = stringResource(R.string.drawer_import_history))
         }
     }
 }
@@ -1150,13 +1024,8 @@ private fun ModelMessageBlock(
     isLiveModel: Boolean,
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
-    onRunBuildPreview: (String) -> Unit,
-    onExportHtml: (String) -> Unit,
     onExportModule: (com.example.ui.components.DetectedExportModule) -> Unit
 ) {
-    val htmlArtifact = remember(message.text, message.isStreaming) {
-        if (!message.isStreaming) extractHtmlBuildArtifact(message.text) else null
-    }
     val exportModules = remember(message.text, message.isStreaming) {
         if (!message.isStreaming) detectExportableModules(message.text) else emptyList()
     }
@@ -1194,37 +1063,6 @@ private fun ModelMessageBlock(
                     isError = message.isError,
                     onCopyCode = onCopy
                 )
-            }
-
-            if (htmlArtifact != null) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = { onRunBuildPreview(htmlArtifact) },
-                        modifier = Modifier.testTag("run_build_preview_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_run_build_preview))
-                    }
-                    FilledTonalButton(
-                        onClick = { onExportHtml(htmlArtifact) }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_export_html))
-                    }
-                }
             }
 
             if (exportModules.isNotEmpty()) {
