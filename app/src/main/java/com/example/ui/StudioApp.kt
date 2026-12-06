@@ -1,0 +1,465 @@
+package com.example.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.export.ExportedDocument
+import com.example.model.StudioCatalog
+import com.example.model.StudioTab
+import com.example.model.StudioWorkspaceMode
+import com.example.ui.screens.GeminiChatScreen
+import com.example.ui.screens.PromptHelperScreen
+import com.example.ui.screens.SectionsScreen
+import com.example.ui.screens.StudioTopBar
+import com.example.ui.screens.ToolsScreen
+import com.example.ui.webview.StudioWebViewPane
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+fun StudioApp(
+    viewModel: StudioViewModel
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    fun showMessage(message: String) {
+        coroutineScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    fun copyToClipboard(text: String, toastMessage: String = context.getString(R.string.msg_copied)) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Studio Dock", text))
+        showMessage(toastMessage)
+    }
+
+    fun saveAndOpenDocument(doc: ExportedDocument) {
+        coroutineScope.launch {
+            val (savedUri, cacheUri) = withContext(Dispatchers.IO) {
+                val mediaUri = saveDocumentToDownloads(context, doc.fileName, doc.mimeType, doc.bytes)
+                val fileUri = runCatching {
+                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                    val file = File(dir, doc.fileName)
+                    file.writeBytes(doc.bytes)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+                mediaUri to fileUri
+            }
+            val openUri = cacheUri ?: savedUri
+            if (openUri != null) {
+                val opened = runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(openUri, doc.mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(intent)
+                }.isSuccess
+                when {
+                    opened && savedUri != null ->
+                        showMessage(context.getString(R.string.msg_download_saved, doc.fileName))
+                    savedUri != null ->
+                        showMessage(context.getString(R.string.msg_export_saved_no_viewer, doc.fileName))
+                }
+            } else {
+                showMessage(context.getString(R.string.msg_download_error))
+            }
+        }
+    }
+
+    DisposableEffect(uiState.preferences.keepScreenOn) {
+        view.keepScreenOn = uiState.preferences.keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
+
+    val handleBack = uiState.isZenMode ||
+        uiState.isFindBarOpen ||
+        (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
+        uiState.activeTab != StudioTab.STUDIO ||
+        (uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO && uiState.canGoBack)
+
+    BackHandler(enabled = handleBack) {
+        when {
+            uiState.isZenMode -> viewModel.setZenMode(false)
+            uiState.isFindBarOpen -> viewModel.closeFindBar()
+            uiState.activeTab != StudioTab.STUDIO -> viewModel.selectTab(StudioTab.STUDIO)
+            uiState.isTopBarExpanded -> viewModel.setTopBarExpanded(false)
+            uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO && uiState.canGoBack ->
+                viewModel.webViewController.goBack()
+        }
+    }
+
+    Scaffold(
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.navigationBarsPadding()
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            if (!uiState.isZenMode) {
+                StudioTopBar(
+                    isExpanded = uiState.isTopBarExpanded || uiState.activeTab != StudioTab.STUDIO,
+                    activeTab = uiState.activeTab,
+                    activeWorkspaceMode = uiState.activeWorkspaceMode,
+                    currentUrl = uiState.currentUrl,
+                    pageTitle = uiState.pageTitle,
+                    isLoading = uiState.isLoading,
+                    loadProgress = uiState.loadProgress,
+                    canGoBack = uiState.canGoBack,
+                    canGoForward = uiState.canGoForward,
+                    desktopMode = uiState.preferences.desktopMode,
+                    isFindBarOpen = uiState.isFindBarOpen,
+                    findQuery = uiState.findQuery,
+                    findActiveMatch = uiState.findActiveMatch,
+                    findTotalMatches = uiState.findTotalMatches,
+                    onToggleExpanded = {
+                        if (uiState.activeTab != StudioTab.STUDIO) {
+                            viewModel.selectTab(StudioTab.STUDIO)
+                        } else {
+                            viewModel.toggleTopBarExpanded()
+                        }
+                    },
+                    onSelectTab = viewModel::selectTab,
+                    onSwitchWorkspaceMode = { mode -> viewModel.switchWorkspaceMode(mode) },
+                    onBack = { viewModel.webViewController.goBack() },
+                    onForward = { viewModel.webViewController.goForward() },
+                    onReloadOrStop = {
+                        if (uiState.isLoading) {
+                            viewModel.webViewController.stopLoading()
+                        } else {
+                            viewModel.webViewController.reload()
+                        }
+                    },
+                    onToggleDesktopMode = { viewModel.toggleDesktopMode() },
+                    onOpenFind = viewModel::openFindBar,
+                    onEnterZenMode = { viewModel.setZenMode(true) },
+                    onFindQueryChange = viewModel::updateFindQuery,
+                    onFindNext = viewModel::findNext,
+                    onCloseFind = viewModel::closeFindBar
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .then(
+                    if (uiState.isZenMode) {
+                        Modifier.statusBarsPadding()
+                    } else {
+                        Modifier
+                    }
+                )
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
+            if (uiState.isInitialized) {
+                // Keep WebView mounted cleanly when in Web Studio mode (or once opened)
+                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                    StudioWebViewPane(
+                        initialUrl = uiState.initialUrl,
+                        currentUrl = uiState.currentUrl,
+                        desktopMode = uiState.preferences.desktopMode,
+                        textZoomPercent = uiState.preferences.textZoomPercent,
+                        agentModulesEnabled = uiState.preferences.agentModulesEnabled,
+                        hasError = uiState.hasError,
+                        errorDescription = uiState.errorDescription,
+                        controller = viewModel.webViewController,
+                        onPageStarted = viewModel::onPageStarted,
+                        onPageProgress = viewModel::onPageProgress,
+                        onPageTitle = viewModel::onPageTitle,
+                        onPageFinished = viewModel::onPageFinished,
+                        onHistoryUpdated = viewModel::onHistoryUpdated,
+                        onPageError = viewModel::onPageError,
+                        onFindResults = viewModel::onFindResults,
+                        onShowMessage = ::showMessage
+                    )
+                }
+
+                // Gemini App mode (native API-key chat & Build preview)
+                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
+                    GeminiChatScreen(
+                        apiKey = uiState.preferences.geminiApiKey,
+                        selectedModelId = uiState.preferences.selectedModelId,
+                        customSystemInstruction = uiState.preferences.customSystemInstruction,
+                        messages = uiState.chatMessages,
+                        composerText = uiState.composerText,
+                        pendingAttachment = uiState.pendingAttachment,
+                        isStreaming = uiState.isStreaming,
+                        isBuildMode = uiState.isBuildMode,
+                        isTopBarExpanded = uiState.isTopBarExpanded,
+                        onComposerChange = viewModel::updateComposerText,
+                        onSendMessage = viewModel::sendGeminiMessage,
+                        onStopStreaming = viewModel::stopStreaming,
+                        onNewChat = viewModel::startNewChat,
+                        onRegenerateLast = viewModel::regenerateLastResponse,
+                        onSelectModel = viewModel::setSelectedModelId,
+                        onSaveApiKey = { key ->
+                            viewModel.setGeminiApiKey(key)
+                            showMessage(
+                                if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
+                                else context.getString(R.string.msg_api_key_cleared)
+                            )
+                        },
+                        onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
+                        onToggleBuildMode = viewModel::setBuildMode,
+                        onSelectAttachment = viewModel::setPendingAttachment,
+                        onApplyStarterPrompt = viewModel::applyStarterPrompt,
+                        onToggleMenu = viewModel::toggleTopBarExpanded,
+                        onSwitchToWebStudio = { url ->
+                            viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
+                        },
+                        onCopyText = { text -> copyToClipboard(text) },
+                        onExportDocument = ::saveAndOpenDocument,
+                        onShowMessage = ::showMessage
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+
+            // Secondary tabs overlay cleanly
+            AnimatedVisibility(
+                visible = uiState.activeTab != StudioTab.STUDIO,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    when (uiState.activeTab) {
+                        StudioTab.SECTIONS -> SectionsScreen(
+                            currentUrl = uiState.currentUrl,
+                            recentPages = uiState.recentPages,
+                            onOpenUrl = viewModel::openUrl,
+                            onCopyUrl = { url -> copyToClipboard(url) }
+                        )
+                        StudioTab.PROMPTS -> PromptHelperScreen(
+                            draft = uiState.promptDraft,
+                            onDraftChange = viewModel::updatePromptDraft,
+                            onWrapDraft = viewModel::wrapPromptDraft,
+                            onApplyTemplate = viewModel::applyPromptTemplate,
+                            onInjectIntoStudio = { text ->
+                                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
+                                    viewModel.updateComposerText(text)
+                                    viewModel.selectTab(StudioTab.STUDIO)
+                                    showMessage(context.getString(R.string.msg_injected_chat))
+                                } else {
+                                    viewModel.selectTab(StudioTab.STUDIO)
+                                    viewModel.webViewController.injectPromptText(text) { injected ->
+                                        if (injected) {
+                                            showMessage(context.getString(R.string.msg_injected))
+                                        } else {
+                                            copyToClipboard(
+                                                text = text,
+                                                toastMessage = context.getString(R.string.msg_inject_fallback)
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            onCopyPrompt = { text -> copyToClipboard(text) }
+                        )
+                        StudioTab.TOOLS -> ToolsScreen(
+                            preferences = uiState.preferences,
+                            onSaveApiKey = { key ->
+                                viewModel.setGeminiApiKey(key)
+                                showMessage(
+                                    if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
+                                    else context.getString(R.string.msg_api_key_cleared)
+                                )
+                            },
+                            onSelectModelId = viewModel::setSelectedModelId,
+                            onOpenGetApiKeyPage = {
+                                viewModel.openUrl(StudioCatalog.API_KEY_URL)
+                            },
+                            onDefaultWorkspaceModeChange = viewModel::setDefaultWorkspaceMode,
+                            onDesktopModeChange = viewModel::setDesktopMode,
+                            onKeepScreenOnChange = viewModel::setKeepScreenOn,
+                            onTextZoomChange = viewModel::setTextZoom,
+                            onThemeModeChange = viewModel::setThemeMode,
+                            onStartSectionChange = viewModel::setStartSection,
+                            onAgentModulesEnabledChange = viewModel::setAgentModulesEnabled,
+                            onCopyModulesInstruction = {
+                                copyToClipboard(
+                                    text = StudioCatalog.agentModulesSystemInstruction,
+                                    toastMessage = context.getString(R.string.msg_modules_prompt_copied)
+                                )
+                            },
+                            onOpenFindInPage = viewModel::openFindBar,
+                            onEnterZenMode = { viewModel.setZenMode(true) },
+                            onScrollToTop = {
+                                viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO)
+                                viewModel.webViewController.scrollToTop()
+                            },
+                            onOpenDownloads = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
+                                    )
+                                }
+                            },
+                            onShareCurrentUrl = {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, uiState.pageTitle)
+                                    putExtra(Intent.EXTRA_TEXT, uiState.currentUrl)
+                                }
+                                context.startActivity(
+                                    Intent.createChooser(shareIntent, uiState.pageTitle)
+                                )
+                            },
+                            onCopyCurrentUrl = { copyToClipboard(uiState.currentUrl) },
+                            onOpenInExternalBrowser = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(uiState.currentUrl))
+                                    )
+                                }
+                            },
+                            onClearCache = {
+                                viewModel.webViewController.clearCache()
+                                showMessage(context.getString(R.string.msg_cache_cleared))
+                            },
+                            onClearCookies = {
+                                val startUrl = StudioCatalog.sectionById(uiState.preferences.startSectionId).url
+                                viewModel.webViewController.clearCookiesAndReload(startUrl)
+                                viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, startUrl)
+                                showMessage(context.getString(R.string.msg_cookies_cleared))
+                            }
+                        )
+                        StudioTab.STUDIO -> Unit
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = uiState.isZenMode,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+            ) {
+                Surface(
+                    onClick = { viewModel.setZenMode(false) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                    tonalElevation = 6.dp,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("exit_zen_fab")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FullscreenExit,
+                            contentDescription = stringResource(R.string.cd_exit_zen),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.exit_zen_label),
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun saveDocumentToDownloads(
+    context: Context,
+    fileName: String,
+    mimeType: String,
+    bytes: ByteArray
+): Uri? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.Downloads.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+    val ok = runCatching {
+        resolver.openOutputStream(uri)?.use { it.write(bytes) } != null
+    }.getOrDefault(false)
+    if (!ok) {
+        runCatching { resolver.delete(uri, null, null) }
+        return null
+    }
+    resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+    return uri
+}

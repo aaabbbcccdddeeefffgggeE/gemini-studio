@@ -1,0 +1,112 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AppThemeMode
+import com.example.model.StudioCatalog
+import com.example.model.StudioWorkspaceMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.studioDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "studio_dock_prefs"
+)
+
+data class StudioPreferences(
+    val desktopMode: Boolean = false,
+    val keepScreenOn: Boolean = true,
+    val textZoomPercent: Int = 100,
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val defaultWorkspaceMode: StudioWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
+    val startSectionId: String = "new_chat",
+    val agentModulesEnabled: Boolean = true,
+    val geminiApiKey: String = "",
+    val selectedModelId: String = StudioCatalog.geminiModels.first().id,
+    val customSystemInstruction: String = ""
+)
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val DESKTOP_MODE = booleanPreferencesKey("desktop_mode")
+        val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val TEXT_ZOOM = intPreferencesKey("text_zoom")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val DEFAULT_WORKSPACE_MODE = stringPreferencesKey("default_workspace_mode")
+        val START_SECTION_ID = stringPreferencesKey("start_section_id")
+        val AGENT_MODULES_ENABLED = booleanPreferencesKey("agent_modules_enabled")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
+        val CUSTOM_SYSTEM_INSTRUCTION = stringPreferencesKey("custom_system_instruction")
+    }
+
+    val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
+        val rawModel = prefs[Keys.SELECTED_MODEL_ID]
+        val resolvedModel = if (
+            rawModel.isNullOrBlank() ||
+            StudioCatalog.geminiModels.none { it.id == rawModel }
+        ) {
+            StudioCatalog.geminiModels.first().id
+        } else {
+            rawModel
+        }
+        StudioPreferences(
+            desktopMode = prefs[Keys.DESKTOP_MODE] ?: false,
+            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+            textZoomPercent = (prefs[Keys.TEXT_ZOOM] ?: 100).coerceIn(75, 150),
+            themeMode = AppThemeMode.fromId(prefs[Keys.THEME_MODE] ?: AppThemeMode.DARK.id),
+            defaultWorkspaceMode = StudioWorkspaceMode.fromId(prefs[Keys.DEFAULT_WORKSPACE_MODE]),
+            startSectionId = prefs[Keys.START_SECTION_ID] ?: "new_chat",
+            agentModulesEnabled = prefs[Keys.AGENT_MODULES_ENABLED] ?: true,
+            geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+            selectedModelId = resolvedModel,
+            customSystemInstruction = prefs[Keys.CUSTOM_SYSTEM_INSTRUCTION] ?: ""
+        )
+    }
+
+    suspend fun setDesktopMode(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.DESKTOP_MODE] = enabled }
+    }
+
+    suspend fun setKeepScreenOn(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.KEEP_SCREEN_ON] = enabled }
+    }
+
+    suspend fun setTextZoom(percent: Int) {
+        context.studioDataStore.edit { it[Keys.TEXT_ZOOM] = percent.coerceIn(75, 150) }
+    }
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        context.studioDataStore.edit { it[Keys.THEME_MODE] = mode.id }
+    }
+
+    suspend fun setDefaultWorkspaceMode(mode: StudioWorkspaceMode) {
+        context.studioDataStore.edit { it[Keys.DEFAULT_WORKSPACE_MODE] = mode.id }
+    }
+
+    suspend fun setStartSectionId(sectionId: String) {
+        context.studioDataStore.edit { it[Keys.START_SECTION_ID] = sectionId }
+    }
+
+    suspend fun setAgentModulesEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.AGENT_MODULES_ENABLED] = enabled }
+    }
+
+    suspend fun setGeminiApiKey(apiKey: String) {
+        context.studioDataStore.edit { it[Keys.GEMINI_API_KEY] = apiKey.trim() }
+    }
+
+    suspend fun setSelectedModelId(modelId: String) {
+        context.studioDataStore.edit { it[Keys.SELECTED_MODEL_ID] = modelId }
+    }
+
+    suspend fun setCustomSystemInstruction(instruction: String) {
+        context.studioDataStore.edit { it[Keys.CUSTOM_SYSTEM_INSTRUCTION] = instruction }
+    }
+}

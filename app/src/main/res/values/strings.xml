@@ -1,0 +1,181 @@
+<resources>
+    <string name="app_name">Studio Dock</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_studio">Gemini</string>
+    <string name="nav_sections">Разделы</string>
+    <string name="nav_prompts">Промпты</string>
+    <string name="nav_tools">Утилиты</string>
+
+    <!-- Top Bar & Controls -->
+    <string name="cd_expand_bar">Развернуть панель управления</string>
+    <string name="cd_collapse_bar">Свернуть в полоску</string>
+    <string name="cd_back">Назад по истории</string>
+    <string name="cd_forward">Вперёд по истории</string>
+    <string name="cd_reload">Обновить страницу</string>
+    <string name="cd_stop">Остановить загрузку</string>
+    <string name="cd_desktop_mode">Переключить режим ПК</string>
+    <string name="cd_zen_mode">Полноэкранный дзен-режим</string>
+    <string name="cd_exit_zen">Выйти из дзен-режима</string>
+    <string name="badge_desktop">ПК</string>
+    <string name="badge_mobile">Моб</string>
+    <string name="exit_zen_label">Выход</string>
+
+    <!-- Gemini App Mode & API Key -->
+    <string name="gemini_greeting_title">Привет!</string>
+    <string name="gemini_greeting_subtitle">Чем я могу помочь?</string>
+    <string name="gemini_input_placeholder">Спросите Gemini…</string>
+    <string name="gemini_build_placeholder">Опишите приложение для Build-превью…</string>
+    <string name="gemini_suggestions_header">Попробуйте прямо сейчас</string>
+    <string name="gemini_thinking">Gemini думает…</string>
+    <string name="gemini_live_thinking">Live Extended Thinking (звук + текст)…</string>
+    <string name="badge_api_key_needed">Ключ API</string>
+    <string name="action_configure_api_key">Настроить API-ключ</string>
+    <string name="action_new_chat">Новый чат</string>
+    <string name="action_send">Отправить</string>
+    <string name="action_regenerate">Повторить ответ</string>
+    <string name="action_attach">Прикрепить</string>
+    <string name="attach_image">Фото (Галерея)</string>
+    <string name="attach_file">Файл кода или текста</string>
+    <string name="msg_attachment_error">Не удалось прочитать вложение</string>
+
+    <string name="api_key_dialog_title">Gemini API-ключ</string>
+    <string name="api_key_card_title">Подключите ваш Gemini API-ключ</string>
+    <string name="api_key_where_title">Где взять бесплатный ключ:</string>
+    <string name="api_key_where_steps">1. Откройте aistudio.google.com/apikey и войдите в Google.\n2. Нажмите «Create API key».\n3. Скопируйте ключ (AIza…) и вставьте сюда.</string>
+    <string name="api_key_input_label">Ваш Gemini API key</string>
+    <string name="action_get_api_key">Получить ключ в Google AI Studio</string>
+    <string name="action_get_key_short">Получить ключ</string>
+    <string name="action_verify_and_save">Проверить и сохранить</string>
+    <string name="action_save">Сохранить</string>
+    <string name="msg_api_key_saved">API-ключ сохранён локально</string>
+    <string name="msg_api_key_cleared">API-ключ удалён</string>
+
+    <!-- Build Mode & Variants -->
+    <string name="build_variants_title">Варианты режима Build</string>
+    <string name="build_variants_desc">Выберите, как создавать приложения: локально через ваш API-ключ (мгновенный HTML/JS превью) или в веб-студии Google AI Studio.</string>
+    <string name="build_variant_local">Локальный Build</string>
+    <string name="build_variant_web">AI Studio Web Build</string>
+    <string name="action_run_build_preview">Запустить Build-превью</string>
+    <string name="action_export_html">Сохранить .html</string>
+    <string name="build_preview_title">Build-превью</string>
+
+    <!-- System Instruction Dialog -->
+    <string name="system_instruction_title">Системная инструкция</string>
+    <string name="system_instruction_desc">Задайте стиль, роль или правила, которым Gemini будет следовать во всех сообщениях.</string>
+    <string name="system_instruction_placeholder">Например: Отвечай кратко, на русском языке…</string>
+    <string name="action_insert_modules_instruction">Вставить инструкцию AI-модулей</string>
+
+    <!-- Find in Page -->
+    <string name="find_placeholder">Найти на странице…</string>
+    <string name="cd_find_prev">Предыдущее совпадение</string>
+    <string name="cd_find_next">Следующее совпадение</string>
+    <string name="cd_find_close">Закрыть поиск</string>
+
+    <!-- Error / Offline -->
+    <string name="error_title">Не удалось открыть страницу</string>
+    <string name="error_subtitle">Проверьте подключение к интернету или попробуйте обновить рабочую область.</string>
+    <string name="action_retry">Повторить</string>
+    <string name="action_open_browser">Открыть в браузере</string>
+
+    <!-- Sections Screen -->
+    <string name="sections_header">Разделы Google AI Studio</string>
+    <string name="sections_subheader">Быстрый переход к ключам API, веб-конструктору Build, библиотеке и документации</string>
+    <string name="custom_url_title">Открыть произвольную ссылку</string>
+    <string name="custom_url_placeholder">aistudio.google.com/...</string>
+    <string name="action_open">Открыть</string>
+    <string name="history_header">Недавние страницы сессии</string>
+    <string name="history_empty">История переходов появится по мере работы</string>
+
+    <!-- Prompt Helper Screen -->
+    <string name="prompts_header">Конструктор промптов</string>
+    <string name="prompts_subheader">Соберите длинный запрос с тегами и отправьте его в Gemini или Web Studio</string>
+    <string name="prompt_input_label">Текст промпта или системной инструкции</string>
+    <string name="prompt_input_placeholder">Опишите задачу, контекст или вставьте фрагмент кода…</string>
+    <string name="action_inject_prompt">Вставить в чат</string>
+    <string name="action_copy_prompt">Копировать</string>
+    <string name="action_clear_prompt">Очистить</string>
+    <string name="templates_header">Готовые шаблоны</string>
+    <string name="wrappers_header">Структурные теги</string>
+    <string name="slide_builder_title">Конструктор промпта для презентаций</string>
+    <string name="slide_builder_subtitle">Соберите точный запрос с палитрой, фото из Википедии и структурой .pptx</string>
+    <string name="slide_topic_label">Тема презентации</string>
+    <string name="slide_topic_placeholder">Например: История Древнего Рима или Рынок ИИ</string>
+    <string name="slide_count_label">Количество слайдов</string>
+    <string name="slide_theme_label">Палитра слайдов</string>
+    <string name="slide_tone_label">Стиль и подача</string>
+    <string name="slide_opt_wiki">Фото из Википедии</string>
+    <string name="slide_opt_two_col">Сравнения (2 колонки)</string>
+    <string name="slide_opt_notes">Заметки спикера</string>
+    <string name="action_build_to_draft">В черновик</string>
+    <string name="action_build_and_send">Сразу в чат</string>
+
+    <!-- Tools Screen -->
+    <string name="tools_header">Утилиты и параметры</string>
+    <string name="tools_subheader">Управление API-ключом Gemini, моделью и параметрами веб-студии</string>
+    <string name="group_gemini_api">Gemini API и модель</string>
+    <string name="group_workspace">Рабочая среда</string>
+    <string name="group_page_actions">Действия со страницей</string>
+    <string name="group_appearance">Оформление</string>
+    <string name="group_session">Сессия и данные</string>
+
+    <string name="setting_api_key_title">Gemini API-ключ</string>
+    <string name="setting_api_key_missing">Не задан — нажмите, чтобы ввести или создать ключ</string>
+    <string name="setting_gemini_model_title">Модель Gemini по умолчанию</string>
+    <string name="setting_default_platform">Стартовый режим</string>
+    <string name="setting_desktop_title">Режим ПК (Desktop User-Agent)</string>
+    <string name="setting_desktop_desc">Открывает полную веб-версию AI Studio с расширенными панелями</string>
+    <string name="setting_keep_screen_title">Не гасить экран</string>
+    <string name="setting_keep_screen_desc">Экран остаётся активным во время генерации ответов и сборки</string>
+    <string name="setting_zoom_title">Масштаб текста в WebView</string>
+    <string name="setting_start_page_title">Стартовый раздел Web Studio</string>
+
+    <string name="action_find_in_page">Поиск на странице</string>
+    <string name="action_scroll_top">Прокрутить вверх</string>
+    <string name="action_open_downloads">Открыть папку «Загрузки»</string>
+    <string name="action_share_url">Поделиться текущей ссылкой</string>
+    <string name="action_copy_url">Скопировать URL</string>
+    <string name="action_open_external">Открыть во внешнем браузере</string>
+
+    <string name="theme_system">Системная</string>
+    <string name="theme_dark">Тёмная</string>
+    <string name="theme_light">Светлая</string>
+
+    <string name="action_clear_cache">Очистить кэш страниц</string>
+    <string name="action_clear_cookies">Сбросить вход и cookies</string>
+    <string name="dialog_reset_title">Сбросить сессию и cookies?</string>
+    <string name="dialog_reset_body">Вы выйдете из аккаунта Google в WebView и все локальные данные сессии будут удалены.</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_confirm_reset">Сбросить</string>
+
+    <!-- Feedback messages -->
+    <string name="msg_copied">Скопировано в буфер обмена</string>
+    <string name="msg_injected">Текст отправлен в активное поле ввода</string>
+    <string name="msg_injected_chat">Текст вставлен в поле ввода Gemini</string>
+    <string name="msg_inject_fallback">Поле ввода не найдено — текст скопирован в буфер</string>
+    <string name="msg_cache_cleared">Кэш WebView очищен</string>
+    <string name="msg_cookies_cleared">Сессия и cookies сброшены</string>
+    <string name="msg_download_started">Загрузка началась: %1$s</string>
+    <string name="msg_download_saved">Файл сохранён в Загрузки: %1$s</string>
+    <string name="msg_download_error">Не удалось скачать файл</string>
+    <string name="action_open_file">Открыть</string>
+    <string name="dialog_image_title">Действия с изображением</string>
+    <string name="action_save_image">Сохранить изображение</string>
+    <string name="action_copy_image_url">Копировать ссылку</string>
+    <string name="msg_mic_denied">Доступ к микрофону отклонён — голосовой ввод недоступен</string>
+    <string name="msg_media_denied">Доступ к камере или микрофону отклонён — проверьте разрешения</string>
+    <string name="msg_webview_restarted">Движок браузера перезапущен после сбоя</string>
+    <string name="label_app_version">Версия приложения: %1$s (%2$d)</string>
+    <string name="setting_mic_title">Доступ к микрофону</string>
+    <string name="setting_mic_granted">Разрешён — можно использовать голос и Gemini Live</string>
+    <string name="setting_mic_needed">Не выдан — нажмите, чтобы разрешить запись звука</string>
+    <string name="dialog_media_perm_title">Нужен доступ к микрофону</string>
+    <string name="dialog_media_perm_body">Чтобы микрофон работал в AI Studio Web, разрешите доступ к микрофону в настройках приложения.</string>
+    <string name="action_open_app_settings">Открыть настройки</string>
+    <string name="action_close">Закрыть</string>
+    <string name="setting_agent_modules_title">AI-модули вывода (PPTX, XLSX, DOCX…)</string>
+    <string name="setting_agent_modules_desc">Автоматически открывает и экспортирует слайды, Excel, Word, календарь, чек-листы и квизы</string>
+    <string name="action_copy_modules_prompt">Скопировать инструкцию всех модулей</string>
+    <string name="msg_modules_prompt_copied">Инструкция для модулей скопирована — вставьте в System Instruction</string>
+    <string name="msg_export_saved_no_viewer">Файл сохранён в Загрузки (%1$s). Установите приложение для его просмотра.</string>
+</resources>
