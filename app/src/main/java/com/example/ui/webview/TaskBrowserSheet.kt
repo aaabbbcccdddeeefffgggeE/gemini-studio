@@ -499,7 +499,7 @@ fun TaskBrowserOverlayHost(
                                 text = when {
                                     taskState.isPaused -> taskState.pauseReason
                                         ?: stringResource(R.string.task_paused_human_default)
-                                    else -> "3.8 Flash (${taskState.stepCount}/${taskState.maxSteps}): ${taskState.currentSubgoal}"
+                                    else -> "Шаг ${taskState.stepCount}/${taskState.maxSteps}: ${taskState.currentSubgoal}"
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 color = if (taskState.isPaused) {

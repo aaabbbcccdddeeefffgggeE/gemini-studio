@@ -860,7 +860,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `viewModel configures Task mode Hydrogen High and Flash Medium defaults and browser takeover state`() {
+    fun `viewModel configures Task mode thinking levels dynamically and browser takeover state`() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
 
@@ -868,10 +868,23 @@ class ExampleRobolectricTest {
         assertEquals("gemini-4-hydrogen", defaults.commanderModelId)
         assertEquals(ThinkingLevel.HIGH, defaults.commanderThinking)
         assertEquals("gemini-3.8-flash", defaults.executorModelId)
-        assertEquals(ThinkingLevel.MEDIUM, defaults.executorThinking)
+        assertEquals(ThinkingLevel.HIGH, defaults.executorThinking)
         assertEquals(TaskAgentPhase.IDLE, defaults.phase)
         assertFalse(defaults.isBrowserVisible)
 
+        vm.setThinkingLevel(ThinkingLevel.LOW)
+        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.commanderThinking)
+        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
+
+        vm.setThinkingLevel(ThinkingLevel.MEDIUM)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.commanderThinking)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
+
+        vm.setThinkingLevel(ThinkingLevel.XHIGH)
+        assertEquals(ThinkingLevel.XHIGH, vm.uiState.value.taskAgentState.commanderThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.executorThinking)
+
+        vm.setThinkingLevel(ThinkingLevel.HIGH)
         vm.setTaskModeEnabled(true)
         assertTrue(vm.uiState.value.preferences.taskModeEnabled)
         assertTrue(vm.uiState.value.taskAgentState.hasActiveBrowserSession)

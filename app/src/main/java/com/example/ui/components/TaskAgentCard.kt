@@ -123,21 +123,12 @@ fun TaskAgentLiveCard(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    Column {
-                        Text(
-                            text = phaseTitle,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = stringResource(R.string.task_architecture_badge),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = phaseTitle,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 if (taskState.stepLogs.size > 3) {
@@ -205,7 +196,7 @@ fun TaskAgentLiveCard(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         visibleLogs.forEach { log ->
                             Text(
-                                text = "• #${log.stepNumber} [${log.actor}] ${log.summary}",
+                                text = "• #${log.stepNumber} ${log.summary}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (log.isPauseOrError) {
                                     MaterialTheme.colorScheme.error

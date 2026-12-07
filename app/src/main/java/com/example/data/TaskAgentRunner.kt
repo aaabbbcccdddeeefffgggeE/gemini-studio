@@ -76,13 +76,13 @@ object TaskAgentRunner {
                     }
                     is StructuredStepResult.Success -> {
                         if (planRes.thoughtText.isNotBlank()) {
-                            onThoughtDelta("Hydrogen (High): ${planRes.thoughtText}\n\n")
+                            onThoughtDelta("${planRes.thoughtText}\n\n")
                         }
                         val plan = TaskAgentProtocol.parseCommanderPlan(planRes.text, planRes.thoughtText)
                         val logs = state.stepLogs + TaskStepLog(
                             stepNumber = state.stepCount,
-                            actor = "4 Hydrogen · High",
-                            summary = "План: ${plan.planSummary}",
+                            actor = "План",
+                            summary = plan.planSummary,
                             url = initSnapshot.url
                         )
                         state = state.copy(
@@ -119,7 +119,7 @@ object TaskAgentRunner {
                                     ?: "Войдите на сайт или подтвердите cookies в браузере, затем нажмите «Продолжить».",
                                 stepLogs = state.stepLogs + TaskStepLog(
                                     stepNumber = state.stepCount,
-                                    actor = "4 Hydrogen",
+                                    actor = "Пауза",
                                     summary = plan.humanReason ?: "Ожидание ручного входа пользователя",
                                     isPauseOrError = true
                                 )
@@ -181,7 +181,7 @@ object TaskAgentRunner {
                         val parsed = TaskAgentProtocol.parseBrowserAction(execRes.text, execRes.thoughtText)
                         val thoughtSnippet = parsed.thought.ifBlank { execRes.thoughtText }
                         if (thoughtSnippet.isNotBlank()) {
-                            onThoughtDelta("Шаг $currentStep (3.8 Flash · Med): $thoughtSnippet\n")
+                            onThoughtDelta("Шаг $currentStep: $thoughtSnippet\n")
                         }
                         parsed
                     }
@@ -197,7 +197,7 @@ object TaskAgentRunner {
                             pauseReason = reason,
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
-                                actor = "3.8 Flash",
+                                actor = "Пауза",
                                 summary = "Пауза: $reason",
                                 url = snapshot.url,
                                 isPauseOrError = true
@@ -213,7 +213,7 @@ object TaskAgentRunner {
                             phase = TaskAgentPhase.REVIEWING,
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
-                                actor = "3.8 Flash · Med",
+                                actor = "Браузер",
                                 summary = "Собрал данные: ${report.take(120)}",
                                 url = snapshot.url
                             )
@@ -244,7 +244,7 @@ object TaskAgentRunner {
                                     pauseReason = reviewOutcome.reason,
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
-                                        actor = "4 Hydrogen",
+                                        actor = "Пауза",
                                         summary = "Нужен вход: ${reviewOutcome.reason}",
                                         url = snapshot.url,
                                         isPauseOrError = true
@@ -259,7 +259,7 @@ object TaskAgentRunner {
                                     currentSubgoal = nextSubgoal,
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
-                                        actor = "4 Hydrogen · High",
+                                        actor = "План",
                                         summary = "Следующая цель: $nextSubgoal",
                                         url = snapshot.url
                                     )
@@ -272,7 +272,7 @@ object TaskAgentRunner {
                                     phase = TaskAgentPhase.COMPLETED,
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
-                                        actor = "4 Hydrogen · High",
+                                        actor = "Готово",
                                         summary = "Итоговый отчёт готов",
                                         url = snapshot.url
                                     )
@@ -292,7 +292,7 @@ object TaskAgentRunner {
                             pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
-                                actor = "3.8 Flash · Med",
+                                actor = "Браузер",
                                 summary = execOutcome,
                                 url = afterSnapshot.url
                             )
@@ -327,7 +327,7 @@ object TaskAgentRunner {
                                         pauseReason = reviewOutcome.reason,
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
-                                            actor = "4 Hydrogen",
+                                            actor = "Пауза",
                                             summary = "Нужен вход: ${reviewOutcome.reason}",
                                             isPauseOrError = true
                                         )
@@ -341,7 +341,7 @@ object TaskAgentRunner {
                                             currentSubgoal = reviewOutcome.nextSubgoal,
                                             stepLogs = state.stepLogs + TaskStepLog(
                                                 stepNumber = currentStep,
-                                                actor = "4 Hydrogen · High",
+                                                actor = "План",
                                                 summary = "Корректировка: ${reviewOutcome.nextSubgoal}",
                                                 url = afterSnapshot.url
                                             )
@@ -360,7 +360,7 @@ object TaskAgentRunner {
                                         phase = TaskAgentPhase.COMPLETED,
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
-                                            actor = "4 Hydrogen · High",
+                                            actor = "Готово",
                                             summary = "Итоговый отчёт готов",
                                             url = afterSnapshot.url
                                         )
@@ -426,7 +426,7 @@ object TaskAgentRunner {
             is StructuredStepResult.Success -> {
                 onStatusNotice(null)
                 if (res.thoughtText.isNotBlank()) {
-                    onThoughtDelta("\nHydrogen (High): ${res.thoughtText}\n")
+                    onThoughtDelta("\n${res.thoughtText}\n")
                 }
                 val review = TaskAgentProtocol.parseCommanderReview(res.text, res.thoughtText)
                 when {

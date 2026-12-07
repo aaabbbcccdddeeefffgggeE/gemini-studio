@@ -227,14 +227,12 @@
     <string name="msg_modules_prompt_copied">Инструкция для модулей скопирована — вставьте в System Instruction</string>
     <string name="msg_export_saved_no_viewer">Файл сохранён в Загрузки (%1$s). Установите приложение для его просмотра.</string>
 
-    <!-- Gemini Task Mode (Hydrogen High + 3.8 Flash Medium Browser) -->
-    <string name="task_mode_label">Task</string>
-    <string name="task_architecture_badge">Командир: 4 Hydrogen (High) → Браузер: 3.8 Flash (Med)</string>
-    <string name="task_mode_banner_title">Режим Task активен</string>
-    <string name="task_mode_banner_desc">4 Hydrogen (High) планирует, а 3.8 Flash (Medium) действует в отдельном браузере с вашими куки.</string>
-    <string name="task_phase_planning">Hydrogen (High) составляет план…</string>
-    <string name="task_phase_executing">3.8 Flash (Medium) в браузере · шаг %1$d/%2$d</string>
-    <string name="task_phase_reviewing">Hydrogen (High) проверяет результат…</string>
+    <!-- Gemini Task Mode -->
+    <string name="task_chat_label">Чат</string>
+    <string name="task_mode_label">Задача</string>
+    <string name="task_phase_planning">Составляю план…</string>
+    <string name="task_phase_executing">Выполняю шаг %1$d/%2$d…</string>
+    <string name="task_phase_reviewing">Проверяю результат…</string>
     <string name="task_phase_paused_human">Нужен ваш вход или подтверждение в браузере</string>
     <string name="task_phase_paused_user">Пауза — вы управляете браузером</string>
     <string name="task_phase_completed">Задача выполнена</string>
@@ -255,6 +253,8 @@
     <string name="task_cookies_save_flush">Сохранить</string>
     <string name="task_cookies_clear_site">Сбросить сайт</string>
     <string name="task_cookies_apply">Применить куки</string>
-    <string name="task_input_placeholder">Опишите задачу для браузера (Task)…</string>
+    <string name="task_input_placeholder">Опишите задачу…</string>
     <string name="task_route_toggle_cd">Переключить VPN / Без VPN</string>
+    <string name="gemini_settings_dialog_title">Настройки</string>
+    <string name="action_open_task_browser_settings">Открыть браузер и Cookies (Задача)</string>
 </resources>

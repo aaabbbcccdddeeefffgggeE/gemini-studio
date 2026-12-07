@@ -51,28 +51,21 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -103,6 +96,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -124,13 +118,13 @@ import com.example.ui.components.AudioRecorderController
 import com.example.ui.components.DetectedExportModule
 import com.example.ui.components.GeminiEdgeDrawerSheet
 import com.example.ui.components.GeminiFormattedResponse
+import com.example.ui.components.GeminiSettingsDialog
 import com.example.ui.components.GeminiTwoStarsIcon
 import com.example.ui.components.GroundingSourcesRow
 import com.example.ui.components.ImportHistoryDialog
 import com.example.ui.components.MediaAttachmentHelper
 import com.example.ui.components.MediaImagePreviewDialog
 import com.example.ui.components.PreviewImagePayload
-import com.example.ui.components.SystemInstructionDialog
 import com.example.ui.components.TaskAgentLiveCard
 import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
@@ -201,7 +195,6 @@ fun GeminiChatScreen(
 
     var showModelMenu by remember { mutableStateOf(false) }
     var showThinkingMenu by remember { mutableStateOf(false) }
-    var showToolsMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showSystemDialog by remember { mutableStateOf(false) }
@@ -232,8 +225,8 @@ fun GeminiChatScreen(
     }
 
     val selectedModel = remember(selectedModelId) { StudioCatalog.modelById(selectedModelId) }
-    val effectiveThinkingLabel = remember(thinkingLevel, selectedModel) {
-        if (thinkingLevel == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
+    val effectiveThinkingLabel = remember(thinkingLevel, selectedModel, taskModeEnabled) {
+        if (thinkingLevel == ThinkingLevel.XHIGH && !taskModeEnabled && !selectedModel.supportsXHighThinking) {
             ThinkingLevel.HIGH.label
         } else {
             thinkingLevel.label
@@ -650,7 +643,7 @@ fun GeminiChatScreen(
                 }
             }
 
-            // Live Task Agent status card or Task Mode quick-browser banner
+            // Live Task Agent status card
             val showTaskLiveCard = taskAgentState.phase != TaskAgentPhase.IDLE &&
                 (taskAgentState.isRunning || taskAgentState.isPaused || taskAgentState.phase == TaskAgentPhase.ERROR)
             if (showTaskLiveCard) {
@@ -669,63 +662,62 @@ fun GeminiChatScreen(
                         modifier = Modifier.widthIn(max = 780.dp)
                     )
                 }
-            } else if (taskModeEnabled) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
+            }
+
+            // Centered Chat / Task pill switcher directly above the composer
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = { if (taskModeEnabled) onToggleTaskMode(false) },
+                    shape = CircleShape,
+                    color = if (!taskModeEnabled) {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    } else {
+                        Color.Transparent
+                    },
+                    modifier = Modifier.testTag("gemini_mode_chat_tab")
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 780.dp)
-                            .testTag("gemini_task_mode_banner")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.TravelExplore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(R.string.task_mode_banner_title),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Text(
-                                    text = stringResource(R.string.task_mode_banner_desc),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            FilledTonalButton(
-                                onClick = onOpenTaskBrowser,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("gemini_task_open_browser_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.OpenInBrowser,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(stringResource(R.string.task_action_open_browser))
-                            }
-                        }
-                    }
+                    Text(
+                        text = stringResource(R.string.task_chat_label),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (!taskModeEnabled) FontWeight.Medium else FontWeight.Normal
+                        ),
+                        color = if (!taskModeEnabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Surface(
+                    onClick = { if (!taskModeEnabled) onToggleTaskMode(true) },
+                    shape = CircleShape,
+                    color = if (taskModeEnabled) {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    } else {
+                        Color.Transparent
+                    },
+                    modifier = Modifier.testTag("gemini_mode_task_tab")
+                ) {
+                    Text(
+                        text = stringResource(R.string.task_mode_label),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (taskModeEnabled) FontWeight.Medium else FontWeight.Normal
+                        ),
+                        color = if (taskModeEnabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                    )
                 }
             }
 
@@ -1022,7 +1014,7 @@ fun GeminiChatScreen(
                                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                         ) {
                                                             Text(level.label, style = MaterialTheme.typography.titleSmall)
-                                                            if (level == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
+                                                            if (level == ThinkingLevel.XHIGH && !taskModeEnabled && !selectedModel.supportsXHighThinking) {
                                                                 Text(
                                                                     text = stringResource(R.string.thinking_xhigh_note),
                                                                     style = MaterialTheme.typography.labelSmall,
@@ -1056,118 +1048,8 @@ fun GeminiChatScreen(
                                     }
                                 }
 
-                                Box {
-                                    AssistChip(
-                                        onClick = { showToolsMenu = true },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.VideoSettings,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(15.dp),
-                                                tint = if (videoProcessingMode == VideoProcessingMode.AGENTIC) {
-                                                    MaterialTheme.colorScheme.secondary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                }
-                                            )
-                                        },
-                                        label = { Text(videoProcessingMode.shortLabel) },
-                                        modifier = Modifier.testTag("gemini_tools_video_chip")
-                                    )
-                                    DropdownMenu(
-                                        expanded = showToolsMenu,
-                                        onDismissRequest = { showToolsMenu = false }
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.gemini_video_mode_label),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                        )
-                                        VideoProcessingMode.entries.forEach { vMode ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Column {
-                                                        Text(vMode.label, style = MaterialTheme.typography.titleSmall)
-                                                        Text(
-                                                            text = vMode.description,
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                },
-                                                trailingIcon = if (videoProcessingMode == vMode) {
-                                                    {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.CheckCircle,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                } else null,
-                                                onClick = {
-                                                    onSelectVideoProcessingMode(vMode)
-                                                }
-                                            )
-                                        }
-                                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                                        Text(
-                                            text = stringResource(R.string.gemini_tools_title),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.tool_google_search)) },
-                                            trailingIcon = {
-                                                Checkbox(checked = googleSearchEnabled, onCheckedChange = null)
-                                            },
-                                            onClick = { onToggleGoogleSearch(!googleSearchEnabled) }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.tool_url_context)) },
-                                            trailingIcon = {
-                                                Checkbox(checked = urlContextEnabled, onCheckedChange = null)
-                                            },
-                                            onClick = { onToggleUrlContext(!urlContextEnabled) }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.tool_code_execution)) },
-                                            trailingIcon = {
-                                                Checkbox(checked = codeExecutionEnabled, onCheckedChange = null)
-                                            },
-                                            onClick = { onToggleCodeExecution(!codeExecutionEnabled) }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.tool_show_thoughts)) },
-                                            trailingIcon = {
-                                                Checkbox(checked = showThinkingInChat, onCheckedChange = null)
-                                            },
-                                            onClick = { onToggleShowThinking(!showThinkingInChat) }
-                                        )
-                                    }
-                                }
-
-                                FilterChip(
-                                    selected = taskModeEnabled,
-                                    onClick = { onToggleTaskMode(!taskModeEnabled) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.TravelExplore,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    },
-                                    label = { Text(stringResource(R.string.task_mode_label)) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        selectedLeadingIconColor = MaterialTheme.colorScheme.primary
-                                    ),
-                                    modifier = Modifier.testTag("gemini_task_mode_chip")
-                                )
-
+                                val hasCustomSettings = customSystemInstruction.isNotBlank() ||
+                                    videoProcessingMode == VideoProcessingMode.AGENTIC
                                 IconButton(
                                     onClick = { showSystemDialog = true },
                                     modifier = Modifier
@@ -1176,8 +1058,8 @@ fun GeminiChatScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Tune,
-                                        contentDescription = stringResource(R.string.system_instruction_title),
-                                        tint = if (customSystemInstruction.isNotBlank()) {
+                                        contentDescription = stringResource(R.string.gemini_settings_dialog_title),
+                                        tint = if (hasCustomSettings) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -1244,9 +1126,20 @@ fun GeminiChatScreen(
     }
 
     if (showSystemDialog) {
-        SystemInstructionDialog(
+        GeminiSettingsDialog(
             currentInstruction = customSystemInstruction,
-            onSave = onSaveSystemInstruction,
+            videoProcessingMode = videoProcessingMode,
+            googleSearchEnabled = googleSearchEnabled,
+            urlContextEnabled = urlContextEnabled,
+            codeExecutionEnabled = codeExecutionEnabled,
+            showThinkingInChat = showThinkingInChat,
+            onSaveInstruction = onSaveSystemInstruction,
+            onSelectVideoProcessingMode = onSelectVideoProcessingMode,
+            onToggleGoogleSearch = onToggleGoogleSearch,
+            onToggleUrlContext = onToggleUrlContext,
+            onToggleCodeExecution = onToggleCodeExecution,
+            onToggleShowThinking = onToggleShowThinking,
+            onOpenTaskBrowser = onOpenTaskBrowser,
             onDismiss = { showSystemDialog = false }
         )
     }
@@ -1749,7 +1642,7 @@ private fun ModelMessageBlock(
                     Text(
                         text = when {
                             isTaskActiveForMessage && taskSubgoal.isNotBlank() ->
-                                "Task: $taskSubgoal"
+                                taskSubgoal
                             isTaskActiveForMessage ->
                                 stringResource(R.string.task_phase_planning)
                             isLiveModel ->

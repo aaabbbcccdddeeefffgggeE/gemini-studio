@@ -25,7 +25,7 @@ data class TaskAgentState(
     val commanderModelId: String = "gemini-4-hydrogen",
     val commanderThinking: ThinkingLevel = ThinkingLevel.HIGH,
     val executorModelId: String = "gemini-3.8-flash",
-    val executorThinking: ThinkingLevel = ThinkingLevel.MEDIUM,
+    val executorThinking: ThinkingLevel = ThinkingLevel.HIGH,
     val planSummary: String = "",
     val currentSubgoal: String = "",
     val currentUrl: String = "about:blank",

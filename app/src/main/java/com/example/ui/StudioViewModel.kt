@@ -95,6 +95,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val initialPrefs = settingsRepository.preferencesFlow.first()
             val savedSessions = chatHistoryRepository.loadSessions()
             val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(initialPrefs.thinkingLevel)
 
             _uiState.update {
                 it.copy(
@@ -106,16 +107,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     taskAgentState = it.taskAgentState.copy(
+                        commanderThinking = initCmdThinking,
+                        executorThinking = initExecThinking,
                         hasActiveBrowserSession = initialPrefs.taskModeEnabled
                     ),
                     isInitialized = true
                 )
             }
             settingsRepository.preferencesFlow.collect { prefs ->
+                val (cmdThinking, execThinking) = resolveTaskThinkingLevels(prefs.thinkingLevel)
                 _uiState.update {
                     it.copy(
                         preferences = prefs,
                         taskAgentState = it.taskAgentState.copy(
+                            commanderThinking = cmdThinking,
+                            executorThinking = execThinking,
                             hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || prefs.taskModeEnabled
                         )
                     )
@@ -284,6 +290,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob = null
         lastUserAttachments = emptyList()
         _uiState.update {
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(it.preferences.thinkingLevel)
             it.copy(
                 activeChatId = UUID.randomUUID().toString(),
                 chatMessages = emptyList(),
@@ -293,6 +300,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 statusNotice = null,
                 isBuildMode = false,
                 taskAgentState = TaskAgentState(
+                    commanderThinking = cmdThinking,
+                    executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
                     pageTitle = it.taskAgentState.pageTitle
@@ -308,6 +317,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob = null
         lastUserAttachments = emptyList()
         _uiState.update {
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(it.preferences.thinkingLevel)
             it.copy(
                 activeChatId = target.id,
                 chatMessages = target.messages,
@@ -320,6 +330,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false,
                 taskAgentState = TaskAgentState(
+                    commanderThinking = cmdThinking,
+                    executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
                     pageTitle = it.taskAgentState.pageTitle
@@ -808,14 +820,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val targetMsgId = currentTask.targetMessageId ?: return
 
         taskBrowserController.flushCookies()
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(stateSnapshot.preferences.thinkingLevel)
         val resumedState = currentTask.copy(
             phase = TaskAgentPhase.EXECUTING_STEP,
+            commanderThinking = cmdThinking,
+            executorThinking = execThinking,
             isBrowserVisible = false,
             pauseReason = null,
             stepLogs = currentTask.stepLogs + TaskStepLog(
                 stepNumber = currentTask.stepCount,
                 actor = "Вы",
-                summary = "Управление возвращено агенту",
+                summary = "Управление возвращено",
                 url = currentTask.currentUrl
             )
         )
@@ -840,7 +855,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val updatedMsgs = state.chatMessages.map { msg ->
                 if (msg.isStreaming || msg.id == currentTask.targetMessageId) {
                     val stoppedText = msg.text.ifBlank {
-                        "Выполнение Task-агента остановлено на шаге ${currentTask.stepCount} (${currentTask.currentUrl})."
+                        "Выполнение задачи остановлено на шаге ${currentTask.stepCount} (${currentTask.currentUrl})."
                     }
                     msg.copy(text = stoppedText, isStreaming = false)
                 } else {
@@ -863,14 +878,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun startTaskAgent(goal: String, targetMessageId: String) {
         activeTaskJob?.cancel()
-        val currentBrowser = _uiState.value.taskAgentState
+        val snapshot = _uiState.value
+        val currentBrowser = snapshot.taskAgentState
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(snapshot.preferences.thinkingLevel)
         val initialTask = TaskAgentState(
             phase = TaskAgentPhase.PLANNING,
             goal = goal,
             commanderModelId = "gemini-4-hydrogen",
-            commanderThinking = ThinkingLevel.HIGH,
+            commanderThinking = cmdThinking,
             executorModelId = "gemini-3.8-flash",
-            executorThinking = ThinkingLevel.MEDIUM,
+            executorThinking = execThinking,
             currentUrl = currentBrowser.currentUrl,
             pageTitle = currentBrowser.pageTitle,
             hasActiveBrowserSession = true,
@@ -879,6 +896,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
         _uiState.update { it.copy(taskAgentState = initialTask) }
         launchTaskRunner(initialState = initialTask, isResuming = false, targetMessageId = targetMessageId)
+    }
+
+    internal fun resolveTaskThinkingLevels(requested: ThinkingLevel): Pair<ThinkingLevel, ThinkingLevel> {
+        val commander = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
+        val executor = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", requested)
+        return commander to executor
     }
 
     private fun launchTaskRunner(
@@ -1159,7 +1182,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setThinkingLevel(level: ThinkingLevel) {
-        _uiState.update { it.copy(preferences = it.preferences.copy(thinkingLevel = level)) }
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(level)
+        _uiState.update {
+            it.copy(
+                preferences = it.preferences.copy(thinkingLevel = level),
+                taskAgentState = it.taskAgentState.copy(
+                    commanderThinking = cmdThinking,
+                    executorThinking = execThinking
+                )
+            )
+        }
         viewModelScope.launch { settingsRepository.setThinkingLevel(level) }
     }
 
