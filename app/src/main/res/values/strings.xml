@@ -256,4 +256,5 @@
     <string name="task_cookies_clear_site">Сбросить сайт</string>
     <string name="task_cookies_apply">Применить куки</string>
     <string name="task_input_placeholder">Опишите задачу для браузера (Task)…</string>
+    <string name="task_route_toggle_cd">Переключить VPN / Без VPN</string>
 </resources>

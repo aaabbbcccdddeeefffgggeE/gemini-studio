@@ -25,6 +25,8 @@ import com.example.ui.components.buildInlineMarkdown
 import com.example.ui.components.extractHtmlBuildArtifact
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.components.parseMessageSegments
+import com.example.ui.webview.TaskBrowserController
+import com.example.ui.webview.TaskRouteMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -889,5 +891,57 @@ class ExampleRobolectricTest {
 
         vm.stopTaskAgent()
         assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
+    }
+
+    @Test
+    fun `selectTab across all 4 top sections and workspace switches closes Task browser`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        for (tab in StudioTab.entries) {
+            vm.openTaskBrowser()
+            assertTrue(vm.uiState.value.taskAgentState.isBrowserVisible)
+
+            vm.selectTab(tab)
+            assertEquals(tab, vm.uiState.value.activeTab)
+            assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
+        }
+
+        vm.openTaskBrowser()
+        assertTrue(vm.uiState.value.taskAgentState.isBrowserVisible)
+        vm.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO)
+        assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
+    }
+
+    @Test
+    fun `taskBrowserController tries VPN first with 5s timeout then switches to Direct on error or host cache`() {
+        assertEquals(5_000L, TaskBrowserController.VPN_TIMEOUT_MS)
+        val controller = TaskBrowserController()
+        controller.restoreDefaultVpnRoute()
+        assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+
+        // Start a navigation in VPN mode
+        controller.prepareNavigationAttempt("https://blocked-by-vpn.example.ru/login", forceFreshMode = true)
+        assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+
+        // Main-frame timeout/network failure triggers Direct fallback and caches host
+        controller.onMainFrameNetworkError(
+            url = "https://blocked-by-vpn.example.ru/login",
+            errorCode = android.webkit.WebViewClient.ERROR_TIMEOUT,
+            description = "net::ERR_TIMED_OUT"
+        )
+        assertEquals(TaskRouteMode.DIRECT, controller.routeState.value.mode)
+        assertTrue(controller.routeState.value.isFallbackAttempt)
+
+        // Different host starts in VPN again
+        controller.prepareNavigationAttempt("https://google.com", forceFreshMode = true)
+        assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+
+        // Previously failed host immediately uses Direct
+        controller.prepareNavigationAttempt("https://blocked-by-vpn.example.ru/profile", forceFreshMode = true)
+        assertEquals(TaskRouteMode.DIRECT, controller.routeState.value.mode)
+
+        controller.restoreDefaultVpnRoute()
+        assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
     }
 }

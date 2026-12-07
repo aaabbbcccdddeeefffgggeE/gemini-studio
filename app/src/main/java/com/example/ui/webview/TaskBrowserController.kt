@@ -1,5 +1,6 @@
 package com.example.ui.webview
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.SystemClock
@@ -8,12 +9,18 @@ import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.example.data.TaskAgentProtocol
 import com.example.model.BrowserActionResponse
 import com.example.model.DomElementInfo
 import com.example.model.DomSnapshot
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -21,17 +28,37 @@ import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.util.Collections
 import kotlin.coroutines.resume
 
 class TaskBrowserController {
 
+    private var appContext: Context? = null
     private var webViewRef: WeakReference<WebView>? = null
     private var defaultMobileUserAgent: String? = null
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val routeState: StateFlow<TaskBrowserRouteState> = TaskNetworkRouter.state
 
     @Volatile
     private var isPageLoading: Boolean = false
 
+    @Volatile
+    private var isDirectFallbackInProgress: Boolean = false
+
+    @Volatile
+    private var suppressNextAbortError: Boolean = false
+
+    private var currentAttemptId: Long = 0L
+    private var currentAttemptUrl: String = ""
+    private var currentAttemptHasFallback: Boolean = false
+    private var vpnWatchdogJob: Job? = null
+    private var manualPinnedMode: TaskRouteMode? = null
+    private val directHosts = Collections.synchronizedSet(mutableSetOf<String>())
+
     fun attach(webView: WebView, desktopMode: Boolean = false) {
+        appContext = webView.context.applicationContext
+        TaskNetworkRouter.ensureInitialized(webView.context)
         webViewRef = WeakReference(webView)
         if (defaultMobileUserAgent == null) {
             defaultMobileUserAgent = WebSettings.getDefaultUserAgent(webView.context)
@@ -49,10 +76,119 @@ class TaskBrowserController {
 
     fun loadUrl(url: String) {
         val target = normalizeUrl(url)
+        prepareNavigationAttempt(target, forceFreshMode = true)
         webViewRef?.get()?.post {
             isPageLoading = true
             webViewRef?.get()?.loadUrl(target)
         }
+    }
+
+    fun onPageStarted(url: String) {
+        isPageLoading = true
+        val clean = url.trim()
+        if (!clean.startsWith("http")) return
+        if (isDirectFallbackInProgress) return
+
+        val host = extractHost(clean)
+        if (clean != currentAttemptUrl) {
+            // Link click or redirect inside page
+            if (manualPinnedMode == null && host != null && host in directHosts &&
+                routeState.value.mode != TaskRouteMode.DIRECT
+            ) {
+                switchToDirectAndReload(clean, reason = "Для $host уже выбран вход без VPN")
+                return
+            }
+            currentAttemptUrl = clean
+            if (routeState.value.mode == TaskRouteMode.VPN) {
+                currentAttemptHasFallback = false
+                startVpnWatchdog(attemptId = ++currentAttemptId, url = clean)
+            }
+        }
+    }
+
+    fun onPageFinished(url: String?) {
+        if (isDirectFallbackInProgress) return
+        val clean = url.orEmpty()
+        if (clean.startsWith("data:text/html,chromewebdata")) {
+            return
+        }
+        isPageLoading = false
+        vpnWatchdogJob?.cancel()
+        vpnWatchdogJob = null
+        val currentMode = routeState.value.mode
+        TaskNetworkRouter.updateStatusLabel(
+            if (currentMode == TaskRouteMode.DIRECT) "Открыто без VPN" else null
+        )
+    }
+
+    fun onMainFrameNetworkError(url: String?, errorCode: Int, description: String?) {
+        if (suppressNextAbortError) {
+            suppressNextAbortError = false
+            return
+        }
+        val failingUrl = url?.takeIf { it.startsWith("http") } ?: currentAttemptUrl
+        if (failingUrl.isBlank() || !failingUrl.startsWith("http")) return
+
+        if (routeState.value.mode == TaskRouteMode.VPN &&
+            !currentAttemptHasFallback &&
+            isVpnRelevantError(errorCode, description)
+        ) {
+            val shortReason = description?.takeIf { it.isNotBlank() } ?: "код $errorCode"
+            switchToDirectAndReload(
+                url = failingUrl,
+                reason = "Сбой VPN ($shortReason) — пробуем без VPN…"
+            )
+        } else {
+            isPageLoading = false
+            vpnWatchdogJob?.cancel()
+        }
+    }
+
+    fun toggleRouteModeAndReload() {
+        val nextMode = if (routeState.value.mode == TaskRouteMode.VPN) {
+            TaskRouteMode.DIRECT
+        } else {
+            TaskRouteMode.VPN
+        }
+        manualPinnedMode = nextMode
+        val url = (webViewRef?.get()?.url?.takeIf { it.startsWith("http") } ?: currentAttemptUrl)
+            .ifBlank { "https://www.google.com" }
+        val host = extractHost(url)
+        if (nextMode == TaskRouteMode.DIRECT && host != null) {
+            directHosts += host
+        } else if (nextMode == TaskRouteMode.VPN && host != null) {
+            directHosts -= host
+        }
+
+        vpnWatchdogJob?.cancel()
+        currentAttemptId++
+        currentAttemptUrl = url
+        currentAttemptHasFallback = (nextMode == TaskRouteMode.DIRECT)
+
+        TaskNetworkRouter.applyRouteMode(
+            context = appContext,
+            mode = nextMode,
+            isFallbackAttempt = false,
+            statusLabel = if (nextMode == TaskRouteMode.DIRECT) {
+                "Переключено: без VPN"
+            } else {
+                "Переключено: через VPN (Karing)"
+            }
+        )
+        webViewRef?.get()?.post {
+            suppressNextAbortError = true
+            webViewRef?.get()?.stopLoading()
+            isPageLoading = true
+            webViewRef?.get()?.loadUrl(url)
+        }
+    }
+
+    fun restoreDefaultVpnRoute() {
+        vpnWatchdogJob?.cancel()
+        vpnWatchdogJob = null
+        isDirectFallbackInProgress = false
+        manualPinnedMode = null
+        TaskNetworkRouter.restoreDefaultVpn(appContext)
     }
 
     fun goBack() {
@@ -68,10 +204,18 @@ class TaskBrowserController {
     }
 
     fun reload() {
+        val current = webViewRef?.get()?.url?.takeIf { it.startsWith("http") } ?: currentAttemptUrl
+        if (current.isNotBlank()) {
+            prepareNavigationAttempt(current, forceFreshMode = false)
+        }
         webViewRef?.get()?.reload()
     }
 
     fun stopLoading() {
+        vpnWatchdogJob?.cancel()
+        vpnWatchdogJob = null
+        isDirectFallbackInProgress = false
+        suppressNextAbortError = true
         webViewRef?.get()?.stopLoading()
         isPageLoading = false
     }
@@ -91,10 +235,111 @@ class TaskBrowserController {
         val start = System.currentTimeMillis()
         // Wait briefly in case navigation just started
         delay(250L)
-        while (isPageLoading && (System.currentTimeMillis() - start) < timeoutMs) {
+        while (true) {
+            val elapsed = System.currentTimeMillis() - start
+            val allowExtendedForFallback = routeState.value.isFallbackAttempt ||
+                isDirectFallbackInProgress ||
+                (routeState.value.mode == TaskRouteMode.VPN && !currentAttemptHasFallback)
+            val effectiveTimeout = if (allowExtendedForFallback) {
+                maxOf(timeoutMs, VPN_TIMEOUT_MS + 6_500L)
+            } else {
+                timeoutMs
+            }
+            if ((!isPageLoading && !isDirectFallbackInProgress) || elapsed >= effectiveTimeout) {
+                break
+            }
             delay(200L)
         }
         delay(550L)
+    }
+
+    internal fun prepareNavigationAttempt(targetUrl: String, forceFreshMode: Boolean) {
+        vpnWatchdogJob?.cancel()
+        currentAttemptId++
+        currentAttemptUrl = targetUrl
+        val host = extractHost(targetUrl)
+        val shouldStartDirect = when {
+            manualPinnedMode == TaskRouteMode.DIRECT -> true
+            manualPinnedMode == TaskRouteMode.VPN -> false
+            host != null && host in directHosts -> true
+            !forceFreshMode && routeState.value.mode == TaskRouteMode.DIRECT -> true
+            else -> false
+        }
+
+        if (shouldStartDirect) {
+            currentAttemptHasFallback = true
+            TaskNetworkRouter.applyRouteMode(
+                context = appContext,
+                mode = TaskRouteMode.DIRECT,
+                isFallbackAttempt = false,
+                statusLabel = "Без VPN (${host ?: "прямое подключение"})"
+            )
+        } else {
+            currentAttemptHasFallback = false
+            TaskNetworkRouter.applyRouteMode(
+                context = appContext,
+                mode = TaskRouteMode.VPN,
+                isFallbackAttempt = false,
+                statusLabel = if (TaskNetworkRouter.isVpnActive(appContext)) {
+                    "VPN (таймаут 5с)…"
+                } else {
+                    null
+                }
+            )
+            startVpnWatchdog(currentAttemptId, targetUrl)
+        }
+    }
+
+    private fun startVpnWatchdog(attemptId: Long, url: String) {
+        vpnWatchdogJob?.cancel()
+        if (!url.startsWith("http")) return
+        vpnWatchdogJob = controllerScope.launch {
+            delay(VPN_TIMEOUT_MS)
+            if (attemptId == currentAttemptId &&
+                isPageLoading &&
+                routeState.value.mode == TaskRouteMode.VPN &&
+                !currentAttemptHasFallback
+            ) {
+                switchToDirectAndReload(
+                    url = url,
+                    reason = "Таймаут VPN (5 сек) — пробуем без VPN…"
+                )
+            }
+        }
+    }
+
+    internal fun switchToDirectAndReload(url: String, reason: String) {
+        vpnWatchdogJob?.cancel()
+        vpnWatchdogJob = null
+        currentAttemptHasFallback = true
+        isDirectFallbackInProgress = true
+
+        extractHost(url)?.let { directHosts += it }
+
+        val wv = webViewRef?.get()
+        if (wv != null) {
+            suppressNextAbortError = true
+            wv.post {
+                wv.stopLoading()
+                TaskNetworkRouter.applyRouteMode(
+                    context = appContext,
+                    mode = TaskRouteMode.DIRECT,
+                    isFallbackAttempt = true,
+                    statusLabel = reason
+                )
+                isPageLoading = true
+                isDirectFallbackInProgress = false
+                wv.loadUrl(url)
+            }
+        } else {
+            TaskNetworkRouter.applyRouteMode(
+                context = appContext,
+                mode = TaskRouteMode.DIRECT,
+                isFallbackAttempt = true,
+                statusLabel = reason
+            )
+            isDirectFallbackInProgress = false
+        }
     }
 
     suspend fun captureScreenshotBase64(maxWidthPx: Int = 900, quality: Int = 72): String? {
@@ -220,13 +465,19 @@ class TaskBrowserController {
             "navigate" -> {
                 val rawUrl = action.url ?: return "Не указан URL для перехода"
                 val normalized = normalizeUrl(rawUrl)
+                prepareNavigationAttempt(normalized, forceFreshMode = true)
                 withContext(Dispatchers.Main) {
                     val wv = webViewRef?.get() ?: return@withContext
                     isPageLoading = true
                     wv.loadUrl(normalized)
                 }
                 waitForPageSettle(6500L)
-                "Перешёл на $normalized"
+                val usedDirect = routeState.value.mode == TaskRouteMode.DIRECT
+                if (usedDirect) {
+                    "Перешёл на $normalized (без VPN)"
+                } else {
+                    "Перешёл на $normalized"
+                }
             }
 
             "click" -> {
@@ -482,6 +733,8 @@ class TaskBrowserController {
     }
 
     companion object {
+        const val VPN_TIMEOUT_MS = 5_000L
+
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -494,6 +747,36 @@ class TaskBrowserController {
             } else {
                 "https://www.google.com/search?q=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
             }
+        }
+
+        internal fun extractHost(url: String): String? {
+            val clean = url.trim().takeIf { it.startsWith("http") } ?: return null
+            return runCatching { URI(clean).host?.lowercase()?.takeIf { it.isNotBlank() } }.getOrNull()
+        }
+
+        internal fun isVpnRelevantError(errorCode: Int, description: String?): Boolean {
+            if (errorCode in setOf(
+                    WebViewClient.ERROR_TIMEOUT,
+                    WebViewClient.ERROR_CONNECT,
+                    WebViewClient.ERROR_HOST_LOOKUP,
+                    WebViewClient.ERROR_IO,
+                    WebViewClient.ERROR_PROXY_AUTHENTICATION,
+                    WebViewClient.ERROR_FAILED_SSL_HANDSHAKE,
+                    WebViewClient.ERROR_TOO_MANY_REQUESTS
+                )
+            ) {
+                return true
+            }
+            val desc = description?.uppercase().orEmpty()
+            return desc.contains("TIMED_OUT") ||
+                desc.contains("CONNECTION_RESET") ||
+                desc.contains("CONNECTION_CLOSED") ||
+                desc.contains("CONNECTION_REFUSED") ||
+                desc.contains("NAME_NOT_RESOLVED") ||
+                desc.contains("PROXY") ||
+                desc.contains("ADDRESS_UNREACHABLE") ||
+                desc.contains("NETWORK_CHANGED") ||
+                desc.contains("SSL")
         }
 
         private fun extractOriginUrl(url: String): String? {

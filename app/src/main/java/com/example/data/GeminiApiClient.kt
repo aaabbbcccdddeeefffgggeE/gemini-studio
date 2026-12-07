@@ -11,6 +11,7 @@ import com.example.model.GroundingSource
 import com.example.model.StudioCatalog
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
+import com.example.ui.webview.TaskNetworkRouter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
@@ -227,7 +228,7 @@ object GeminiApiClient {
             openAndStream = { onChunk ->
                 var connection: HttpURLConnection? = null
                 try {
-                    connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    connection = TaskNetworkRouter.openConnectionPreferringVpn(URL(endpoint)).apply {
                         requestMethod = "POST"
                         doOutput = true
                         connectTimeout = 25_000
@@ -433,7 +434,11 @@ object GeminiApiClient {
             .post(startMetaJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        val uploadUrl = uploadHttpClient.newCall(startReq).execute().use { resp ->
+        val activeUploadClient = TaskNetworkRouter.createVpnSocketFactoryOrNull()?.let { sf ->
+            uploadHttpClient.newBuilder().socketFactory(sf).build()
+        } ?: uploadHttpClient
+
+        val uploadUrl = activeUploadClient.newCall(startReq).execute().use { resp ->
             if (!resp.isSuccessful) return null
             resp.header("X-Goog-Upload-URL")
         } ?: return null
@@ -452,7 +457,7 @@ object GeminiApiClient {
             .post(body)
             .build()
 
-        val fileObj = uploadHttpClient.newCall(uploadReq).execute().use { resp ->
+        val fileObj = activeUploadClient.newCall(uploadReq).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val raw = resp.body?.string().orEmpty()
             runCatching { JSONObject(raw).optJSONObject("file") ?: JSONObject(raw) }.getOrNull()
@@ -472,7 +477,7 @@ object GeminiApiClient {
                 .addHeader("x-goog-api-key", apiKey)
                 .get()
                 .build()
-            val polled = uploadHttpClient.newCall(pollReq).execute().use { resp ->
+            val polled = activeUploadClient.newCall(pollReq).execute().use { resp ->
                 if (!resp.isSuccessful) null
                 else runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
             }
@@ -533,7 +538,10 @@ object GeminiApiClient {
             videoProcessingMode = videoProcessingMode
         ).toString()
 
-        val webSocket = wsClient.newWebSocket(
+        val activeWsClient = TaskNetworkRouter.createVpnSocketFactoryOrNull()?.let { sf ->
+            wsClient.newBuilder().socketFactory(sf).build()
+        } ?: wsClient
+        val webSocket = activeWsClient.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -657,7 +665,7 @@ object GeminiApiClient {
         }
         var connection: HttpURLConnection? = null
         try {
-            connection = (URL("$BASE_URL/models?pageSize=1").openConnection() as HttpURLConnection).apply {
+            connection = TaskNetworkRouter.openConnectionPreferringVpn(URL("$BASE_URL/models?pageSize=1")).apply {
                 requestMethod = "GET"
                 connectTimeout = 12_000
                 readTimeout = 12_000
@@ -1150,7 +1158,7 @@ object GeminiApiClient {
             openAndStream = { onChunk ->
                 var connection: HttpURLConnection? = null
                 try {
-                    connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    connection = TaskNetworkRouter.openConnectionPreferringVpn(URL(endpoint)).apply {
                         requestMethod = "POST"
                         doOutput = true
                         connectTimeout = 25_000

@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -40,8 +41,10 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -79,6 +82,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.TaskAgentState
 
@@ -97,6 +101,7 @@ fun TaskBrowserOverlayHost(
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val routeState by controller.routeState.collectAsStateWithLifecycle()
     var webViewSessionKey by remember { mutableIntStateOf(0) }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var desktopMode by remember { mutableStateOf(false) }
@@ -234,6 +239,46 @@ fun TaskBrowserOverlayHost(
                             )
                         }
                         Surface(
+                            onClick = { controller.toggleRouteModeAndReload() },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (routeState.mode == TaskRouteMode.DIRECT) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            modifier = Modifier.testTag("task_browser_route_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (routeState.mode == TaskRouteMode.DIRECT) {
+                                        Icons.Rounded.Public
+                                    } else {
+                                        Icons.Rounded.VpnLock
+                                    },
+                                    contentDescription = stringResource(R.string.task_route_toggle_cd),
+                                    tint = if (routeState.mode == TaskRouteMode.DIRECT) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    },
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = routeState.mode.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (routeState.mode == TaskRouteMode.DIRECT) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    }
+                                )
+                            }
+                        }
+                        Surface(
                             onClick = { showCookiesDialog = true },
                             shape = RoundedCornerShape(999.dp),
                             color = MaterialTheme.colorScheme.secondaryContainer,
@@ -269,6 +314,24 @@ fun TaskBrowserOverlayHost(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                    }
+                    val statusBanner = routeState.statusLabel
+                    if (!statusBanner.isNullOrBlank()) {
+                        Text(
+                            text = statusBanner,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (routeState.mode == TaskRouteMode.DIRECT) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 3.dp)
+                                .testTag("task_browser_route_status")
+                        )
                     }
                     if (pageProgress in 1..99) {
                         LinearProgressIndicator(
@@ -333,7 +396,20 @@ fun TaskBrowserOverlayHost(
 
                                 webViewClient = object : WebViewClient() {
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                        controller.setPageLoading(true)
+                                        if (!url.isNullOrBlank()) {
+                                            controller.onPageStarted(url)
+                                            urlDraft = url
+                                            onUrlOrTitleChanged(url, view?.title.orEmpty())
+                                        } else {
+                                            controller.setPageLoading(true)
+                                        }
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        controller.onPageFinished(url)
+                                        controller.flushCookies()
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
                                         if (!url.isNullOrBlank()) {
@@ -342,14 +418,17 @@ fun TaskBrowserOverlayHost(
                                         }
                                     }
 
-                                    override fun onPageFinished(view: WebView?, url: String?) {
-                                        controller.setPageLoading(false)
-                                        controller.flushCookies()
-                                        canGoBack = view?.canGoBack() == true
-                                        canGoForward = view?.canGoForward() == true
-                                        if (!url.isNullOrBlank()) {
-                                            urlDraft = url
-                                            onUrlOrTitleChanged(url, view?.title.orEmpty())
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?
+                                    ) {
+                                        if (request?.isForMainFrame == true) {
+                                            controller.onMainFrameNetworkError(
+                                                url = request.url?.toString(),
+                                                errorCode = error?.errorCode ?: ERROR_UNKNOWN,
+                                                description = error?.description?.toString()
+                                            )
                                         }
                                     }
 
@@ -391,7 +470,7 @@ fun TaskBrowserOverlayHost(
                                 }
 
                                 controller.attach(this, desktopMode = desktopMode)
-                                loadUrl("https://www.google.com")
+                                controller.loadUrl("https://www.google.com")
                                 webViewInstance = this
                             }
                         }

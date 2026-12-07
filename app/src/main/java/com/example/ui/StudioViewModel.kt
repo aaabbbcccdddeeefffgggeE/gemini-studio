@@ -27,6 +27,7 @@ import com.example.model.VideoProcessingMode
 import com.example.model.VisitedPage
 import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
+import com.example.ui.webview.TaskNetworkRouter
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,6 +90,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     init {
+        TaskNetworkRouter.ensureInitialized(application.applicationContext)
         viewModelScope.launch {
             val initialPrefs = settingsRepository.preferencesFlow.first()
             val savedSessions = chatHistoryRepository.loadSessions()
@@ -131,10 +133,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectTab(tab: StudioTab) {
+        val wasBrowserOpen = _uiState.value.taskAgentState.isBrowserVisible
+        if (wasBrowserOpen) {
+            taskBrowserController.flushCookies()
+            if (!_uiState.value.taskAgentState.isRunning) {
+                taskBrowserController.restoreDefaultVpnRoute()
+            }
+        }
         _uiState.update { state ->
             state.copy(
                 activeTab = tab,
-                isTopBarExpanded = tab != StudioTab.STUDIO
+                isTopBarExpanded = tab != StudioTab.STUDIO,
+                taskAgentState = if (state.taskAgentState.isBrowserVisible) {
+                    state.taskAgentState.copy(isBrowserVisible = false)
+                } else {
+                    state.taskAgentState
+                }
             )
         }
     }
@@ -147,6 +161,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val previousMode = _uiState.value.activeWorkspaceMode
         if (previousMode == StudioWorkspaceMode.WEB_STUDIO && mode == StudioWorkspaceMode.GEMINI_APP) {
             syncVisitedWebChatNow()
+        }
+        if (_uiState.value.taskAgentState.isBrowserVisible) {
+            taskBrowserController.flushCookies()
+        }
+        if (!_uiState.value.taskAgentState.isRunning) {
+            taskBrowserController.restoreDefaultVpnRoute()
         }
         val normalizedTarget = targetUrl?.let(::normalizeUrl)
         var urlToLoad: String? = null
@@ -171,7 +191,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 hasOpenedWebStudio = state.hasOpenedWebStudio || mode.isWebWorkspace,
                 currentUrl = resolvedUrl,
                 hasError = false,
-                errorDescription = null
+                errorDescription = null,
+                taskAgentState = if (state.taskAgentState.isBrowserVisible) {
+                    state.taskAgentState.copy(isBrowserVisible = false)
+                } else {
+                    state.taskAgentState
+                }
             )
         }
         urlToLoad?.let { webViewController.loadUrl(it) }
@@ -185,6 +210,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openUrl(url: String) {
         val normalized = normalizeUrl(url)
+        if (_uiState.value.taskAgentState.isBrowserVisible) {
+            taskBrowserController.flushCookies()
+        }
+        if (!_uiState.value.taskAgentState.isRunning) {
+            taskBrowserController.restoreDefaultVpnRoute()
+        }
         val targetMode = if (isArenaHostUrl(normalized)) {
             StudioWorkspaceMode.ARENA_WEB
         } else {
@@ -198,7 +229,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 hasOpenedWebStudio = true,
                 currentUrl = normalized,
                 hasError = false,
-                errorDescription = null
+                errorDescription = null,
+                taskAgentState = if (it.taskAgentState.isBrowserVisible) {
+                    it.taskAgentState.copy(isBrowserVisible = false)
+                } else {
+                    it.taskAgentState
+                }
             )
         }
         webViewController.loadUrl(normalized)
@@ -708,6 +744,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeTaskBrowser() {
         taskBrowserController.flushCookies()
+        if (!_uiState.value.taskAgentState.isRunning) {
+            taskBrowserController.restoreDefaultVpnRoute()
+        }
         _uiState.update { state ->
             state.copy(
                 taskAgentState = state.taskAgentState.copy(isBrowserVisible = false)
@@ -795,6 +834,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob = null
         taskBrowserController.stopLoading()
         taskBrowserController.flushCookies()
+        taskBrowserController.restoreDefaultVpnRoute()
         _uiState.update { state ->
             val currentTask = state.taskAgentState
             val updatedMsgs = state.chatMessages.map { msg ->
@@ -880,6 +920,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update { it.copy(statusNotice = notice) }
                 },
                 onCompleted = { finalAnswer, finalState ->
+                    taskBrowserController.restoreDefaultVpnRoute()
                     _uiState.update { state ->
                         val updated = state.chatMessages.map { msg ->
                             if (msg.id == targetMessageId) {
@@ -898,6 +939,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     persistActiveSession()
                 },
                 onError = { errMsg, finalState ->
+                    taskBrowserController.restoreDefaultVpnRoute()
                     _uiState.update { state ->
                         val updated = state.chatMessages.map { msg ->
                             if (msg.id == targetMessageId) {
