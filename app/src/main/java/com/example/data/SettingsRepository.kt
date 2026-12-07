@@ -36,7 +36,8 @@ data class StudioPreferences(
     val googleSearchEnabled: Boolean = true,
     val urlContextEnabled: Boolean = true,
     val codeExecutionEnabled: Boolean = true,
-    val showThinkingInChat: Boolean = true
+    val showThinkingInChat: Boolean = true,
+    val taskModeEnabled: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -58,6 +59,7 @@ class SettingsRepository(private val context: Context) {
         val URL_CONTEXT_ENABLED = booleanPreferencesKey("url_context_enabled")
         val CODE_EXECUTION_ENABLED = booleanPreferencesKey("code_execution_enabled")
         val SHOW_THINKING_IN_CHAT = booleanPreferencesKey("show_thinking_in_chat")
+        val TASK_MODE_ENABLED = booleanPreferencesKey("task_mode_enabled")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -86,7 +88,8 @@ class SettingsRepository(private val context: Context) {
             googleSearchEnabled = prefs[Keys.GOOGLE_SEARCH_ENABLED] ?: true,
             urlContextEnabled = prefs[Keys.URL_CONTEXT_ENABLED] ?: true,
             codeExecutionEnabled = prefs[Keys.CODE_EXECUTION_ENABLED] ?: true,
-            showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true
+            showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true,
+            taskModeEnabled = prefs[Keys.TASK_MODE_ENABLED] ?: false
         )
     }
 
@@ -152,5 +155,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShowThinkingInChat(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.SHOW_THINKING_IN_CHAT] = enabled }
+    }
+
+    suspend fun setTaskModeEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.TASK_MODE_ENABLED] = enabled }
     }
 }

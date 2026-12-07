@@ -13,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -48,6 +49,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -61,6 +63,7 @@ import com.example.ui.screens.SectionsScreen
 import com.example.ui.screens.StudioTopBar
 import com.example.ui.screens.ToolsScreen
 import com.example.ui.webview.StudioWebViewPane
+import com.example.ui.webview.TaskBrowserOverlayHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -127,11 +130,13 @@ fun StudioApp(
         onDispose { view.keepScreenOn = false }
     }
 
-    val handleBack = uiState.isZenMode ||
-        uiState.isFindBarOpen ||
-        (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
-        uiState.activeTab != StudioTab.STUDIO ||
-        (uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack)
+    val handleBack = !uiState.taskAgentState.isBrowserVisible && (
+        uiState.isZenMode ||
+            uiState.isFindBarOpen ||
+            (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
+            uiState.activeTab != StudioTab.STUDIO ||
+            (uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack)
+        )
 
     BackHandler(enabled = handleBack) {
         when {
@@ -235,76 +240,105 @@ fun StudioApp(
                     )
                 }
 
-                // Gemini App mode (native API-key chat, edge drawer history, multimodal & tools)
-                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
-                    GeminiChatScreen(
-                        apiKey = uiState.preferences.geminiApiKey,
-                        selectedModelId = uiState.preferences.selectedModelId,
-                        thinkingLevel = uiState.preferences.thinkingLevel,
-                        videoProcessingMode = uiState.preferences.videoProcessingMode,
-                        googleSearchEnabled = uiState.preferences.googleSearchEnabled,
-                        urlContextEnabled = uiState.preferences.urlContextEnabled,
-                        codeExecutionEnabled = uiState.preferences.codeExecutionEnabled,
-                        showThinkingInChat = uiState.preferences.showThinkingInChat,
-                        customSystemInstruction = uiState.preferences.customSystemInstruction,
-                        messages = uiState.chatMessages,
-                        chatSessions = uiState.chatSessions,
-                        activeChatId = uiState.activeChatId,
-                        hasOpenedWebStudio = uiState.hasOpenedWebStudio,
-                        composerText = uiState.composerText,
-                        pendingAttachments = uiState.pendingAttachments,
-                        isStreaming = uiState.isStreaming,
-                        statusNotice = uiState.statusNotice,
-                        onComposerChange = viewModel::updateComposerText,
-                        onSendMessage = viewModel::sendGeminiMessage,
-                        onStopStreaming = viewModel::stopStreaming,
-                        onNewChat = { viewModel.startNewChat() },
-                        onRegenerateLast = viewModel::regenerateLastResponse,
-                        onSelectModel = viewModel::setSelectedModelId,
-                        onSelectThinkingLevel = viewModel::setThinkingLevel,
-                        onSelectVideoProcessingMode = viewModel::setVideoProcessingMode,
-                        onToggleGoogleSearch = viewModel::setGoogleSearchEnabled,
-                        onToggleUrlContext = viewModel::setUrlContextEnabled,
-                        onToggleCodeExecution = viewModel::setCodeExecutionEnabled,
-                        onToggleShowThinking = viewModel::setShowThinkingInChat,
-                        onSaveApiKey = { key ->
-                            viewModel.setGeminiApiKey(key)
-                            showMessage(
-                                if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
-                                else context.getString(R.string.msg_api_key_cleared)
-                            )
-                        },
-                        onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
-                        onAddAttachments = viewModel::addAttachments,
-                        onRemoveAttachment = viewModel::removeAttachment,
-                        onApplyStarterPrompt = viewModel::applyStarterPrompt,
-                        onSelectSession = viewModel::selectChatSession,
-                        onDeleteSession = viewModel::deleteChatSession,
-                        onImportHistoryRaw = viewModel::importAllStoriesOrHistory,
-                        onImportFromWebStudio = {
-                            viewModel.importFromWebStudio { imported ->
-                                if (imported != null) {
-                                    showMessage(
-                                        context.getString(
-                                            R.string.msg_import_success,
-                                            imported.title,
-                                            imported.messages.size
-                                        )
-                                    )
-                                } else {
-                                    showMessage(context.getString(R.string.msg_import_web_empty))
-                                }
-                            }
-                        },
-                        onRefreshWebSync = viewModel::syncVisitedWebChatNow,
-                        onSwitchToWebStudio = { url ->
-                            viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
-                        },
-                        onOpenUrl = viewModel::openUrl,
-                        onCopyText = { text -> copyToClipboard(text) },
-                        onExportDocument = ::saveAndOpenDocument,
+                // Dedicated Task Browser WebView (kept off-layer when hidden so viewport & cookies persist)
+                if (uiState.taskAgentState.hasActiveBrowserSession || uiState.preferences.taskModeEnabled) {
+                    TaskBrowserOverlayHost(
+                        isVisible = uiState.taskAgentState.isBrowserVisible,
+                        taskState = uiState.taskAgentState,
+                        controller = viewModel.taskBrowserController,
+                        onUrlOrTitleChanged = viewModel::onTaskBrowserUrlOrTitleChanged,
+                        onPauseAgent = viewModel::pauseTaskAgent,
+                        onResumeAgent = viewModel::resumeTaskAgent,
+                        onStopAgent = viewModel::stopTaskAgent,
+                        onCloseOverlay = viewModel::closeTaskBrowser,
                         onShowMessage = ::showMessage
                     )
+                }
+
+                // Gemini App mode (native API-key chat, edge drawer history, multimodal, Task & tools)
+                if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(1f)
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
+                        GeminiChatScreen(
+                            apiKey = uiState.preferences.geminiApiKey,
+                            selectedModelId = uiState.preferences.selectedModelId,
+                            thinkingLevel = uiState.preferences.thinkingLevel,
+                            videoProcessingMode = uiState.preferences.videoProcessingMode,
+                            googleSearchEnabled = uiState.preferences.googleSearchEnabled,
+                            urlContextEnabled = uiState.preferences.urlContextEnabled,
+                            codeExecutionEnabled = uiState.preferences.codeExecutionEnabled,
+                            showThinkingInChat = uiState.preferences.showThinkingInChat,
+                            customSystemInstruction = uiState.preferences.customSystemInstruction,
+                            messages = uiState.chatMessages,
+                            chatSessions = uiState.chatSessions,
+                            activeChatId = uiState.activeChatId,
+                            hasOpenedWebStudio = uiState.hasOpenedWebStudio,
+                            composerText = uiState.composerText,
+                            pendingAttachments = uiState.pendingAttachments,
+                            isStreaming = uiState.isStreaming,
+                            statusNotice = uiState.statusNotice,
+                            onComposerChange = viewModel::updateComposerText,
+                            onSendMessage = viewModel::sendGeminiMessage,
+                            onStopStreaming = viewModel::stopStreaming,
+                            onNewChat = { viewModel.startNewChat() },
+                            onRegenerateLast = viewModel::regenerateLastResponse,
+                            onSelectModel = viewModel::setSelectedModelId,
+                            onSelectThinkingLevel = viewModel::setThinkingLevel,
+                            onSelectVideoProcessingMode = viewModel::setVideoProcessingMode,
+                            onToggleGoogleSearch = viewModel::setGoogleSearchEnabled,
+                            onToggleUrlContext = viewModel::setUrlContextEnabled,
+                            onToggleCodeExecution = viewModel::setCodeExecutionEnabled,
+                            onToggleShowThinking = viewModel::setShowThinkingInChat,
+                            onSaveApiKey = { key ->
+                                viewModel.setGeminiApiKey(key)
+                                showMessage(
+                                    if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
+                                    else context.getString(R.string.msg_api_key_cleared)
+                                )
+                            },
+                            onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
+                            onAddAttachments = viewModel::addAttachments,
+                            onRemoveAttachment = viewModel::removeAttachment,
+                            onApplyStarterPrompt = viewModel::applyStarterPrompt,
+                            onSelectSession = viewModel::selectChatSession,
+                            onDeleteSession = viewModel::deleteChatSession,
+                            onImportHistoryRaw = viewModel::importAllStoriesOrHistory,
+                            onImportFromWebStudio = {
+                                viewModel.importFromWebStudio { imported ->
+                                    if (imported != null) {
+                                        showMessage(
+                                            context.getString(
+                                                R.string.msg_import_success,
+                                                imported.title,
+                                                imported.messages.size
+                                            )
+                                        )
+                                    } else {
+                                        showMessage(context.getString(R.string.msg_import_web_empty))
+                                    }
+                                }
+                            },
+                            onRefreshWebSync = viewModel::syncVisitedWebChatNow,
+                            onSwitchToWebStudio = { url ->
+                                viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
+                            },
+                            onOpenUrl = viewModel::openUrl,
+                            onCopyText = { text -> copyToClipboard(text) },
+                            onExportDocument = ::saveAndOpenDocument,
+                            onShowMessage = ::showMessage,
+                            taskModeEnabled = uiState.preferences.taskModeEnabled,
+                            taskAgentState = uiState.taskAgentState,
+                            onToggleTaskMode = viewModel::setTaskModeEnabled,
+                            onOpenTaskBrowser = viewModel::openTaskBrowser,
+                            onPauseTaskAgent = viewModel::pauseTaskAgent,
+                            onResumeTaskAgent = viewModel::resumeTaskAgent,
+                            onStopTaskAgent = viewModel::stopTaskAgent
+                        )
+                    }
                 }
             } else {
                 Box(
@@ -315,11 +349,12 @@ fun StudioApp(
                 }
             }
 
-            // Secondary tabs overlay cleanly
+            // Secondary tabs overlay cleanly above chat/web panes
             AnimatedVisibility(
                 visible = uiState.activeTab != StudioTab.STUDIO,
                 enter = fadeIn(),
-                exit = fadeOut()
+                exit = fadeOut(),
+                modifier = Modifier.zIndex(5f)
             ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -454,6 +489,7 @@ fun StudioApp(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(16.dp)
+                    .zIndex(6f)
             ) {
                 Surface(
                     onClick = { viewModel.setZenMode(false) },

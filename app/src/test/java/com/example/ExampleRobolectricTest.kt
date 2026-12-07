@@ -7,11 +7,13 @@ import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
 import com.example.data.GeminiHttpResult
 import com.example.data.GeminiStreamEvent
+import com.example.data.TaskAgentProtocol
 import com.example.model.ChatAttachment
 import com.example.model.ChatRole
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
+import com.example.model.TaskAgentPhase
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import androidx.compose.ui.graphics.Color
@@ -756,5 +758,136 @@ class ExampleRobolectricTest {
         val persisted = decoded.first { it.id == firstSession.id }
         assertNotNull(persisted.sourceUrl)
         assertEquals(4, persisted.messages.size)
+    }
+
+    @Test
+    fun `taskAgentProtocol parses commander plan, browser action, and commander review from fenced JSON`() {
+        val planRaw = """
+            ```json
+            {
+              "planSummary": "Открою сайт и найду цену подписки",
+              "subgoal": "Перейти на example.com/pricing",
+              "startUrl": "https://example.com/pricing",
+              "needsHumanFirst": false,
+              "humanReason": null
+            }
+            ```
+        """.trimIndent()
+        val plan = TaskAgentProtocol.parseCommanderPlan(planRaw, thoughtText = "Планирую")
+        assertEquals("Открою сайт и найду цену подписки", plan.planSummary)
+        assertEquals("Перейти на example.com/pricing", plan.subgoal)
+        assertEquals("https://example.com/pricing", plan.startUrl)
+        assertFalse(plan.needsHumanFirst)
+        assertNull(plan.humanReason)
+
+        val typeActionRaw = """
+            {
+              "thought": "Ввожу запрос в поле поиска",
+              "action": "type",
+              "elementId": 4,
+              "text": "gemini 4",
+              "submit": true
+            }
+        """.trimIndent()
+        val typeAction = TaskAgentProtocol.parseBrowserAction(typeActionRaw)
+        assertEquals("type", typeAction.action)
+        assertEquals(4, typeAction.elementId)
+        assertEquals("gemini 4", typeAction.text)
+        assertTrue(typeAction.submit)
+
+        val humanAction = TaskAgentProtocol.parseBrowserAction(
+            """{"action": "need_human", "reason": "Введите код 2FA"}"""
+        )
+        assertEquals("need_human", humanAction.action)
+        assertEquals("Введите код 2FA", humanAction.reason)
+
+        val review = TaskAgentProtocol.parseCommanderReview(
+            """{"status": "complete", "finalAnswer": "Готово: тариф Pro стоит $20."}"""
+        )
+        assertEquals("complete", review.status)
+        assertEquals("Готово: тариф Pro стоит $20.", review.finalAnswer)
+    }
+
+    @Test
+    fun `taskAgentProtocol parseCookieAssignments parses JSON arrays and Cookie header strings cleanly`() {
+        val jsonCookies = """
+            [
+              {"name": "session_id", "value": "xyz123", "path": "/app", "secure": true},
+              {"name": "theme", "value": "dark"}
+            ]
+        """.trimIndent()
+        val parsedJson = TaskAgentProtocol.parseCookieAssignments(jsonCookies)
+        assertEquals(2, parsedJson.size)
+        assertEquals("session_id=xyz123; Path=/app; Secure", parsedJson[0])
+        assertEquals("theme=dark; Path=/", parsedJson[1])
+
+        val headerCookies = "cf_clearance=abc; Path=/; HttpOnly; Secure; auth_token=tok999"
+        val parsedHeader = TaskAgentProtocol.parseCookieAssignments(headerCookies)
+        assertEquals(2, parsedHeader.size)
+        assertEquals("cf_clearance=abc; Path=/", parsedHeader[0])
+        assertEquals("auth_token=tok999; Path=/", parsedHeader[1])
+    }
+
+    @Test
+    fun `geminiApiClient builds multimodal structured step payload with screenshot and JSON mimeType`() {
+        val payload = GeminiApiClient.buildStructuredStepPayload(
+            promptText = "Нажми кнопку Войти",
+            systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
+            thinkingLevel = ThinkingLevel.MEDIUM,
+            screenshotJpegBase64 = "ZmFrZV9qcGVn",
+            includeThoughts = true,
+            expectJson = true
+        )
+
+        val parts = payload
+            .getJSONArray("contents")
+            .getJSONObject(0)
+            .getJSONArray("parts")
+        assertEquals(2, parts.length())
+        val inline = parts.getJSONObject(0).getJSONObject("inlineData")
+        assertEquals("image/jpeg", inline.getString("mimeType"))
+        assertEquals("ZmFrZV9qcGVn", inline.getString("data"))
+
+        val genConfig = payload.getJSONObject("generationConfig")
+        assertEquals("application/json", genConfig.getString("responseMimeType"))
+        val thinkingConfig = genConfig.getJSONObject("thinkingConfig")
+        assertEquals(ThinkingLevel.MEDIUM.apiValue, thinkingConfig.getString("thinkingLevel"))
+        assertTrue(thinkingConfig.getBoolean("includeThoughts"))
+        assertTrue(payload.has("systemInstruction"))
+        assertFalse(payload.has("tools"))
+    }
+
+    @Test
+    fun `viewModel configures Task mode Hydrogen High and Flash Medium defaults and browser takeover state`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        val defaults = vm.uiState.value.taskAgentState
+        assertEquals("gemini-4-hydrogen", defaults.commanderModelId)
+        assertEquals(ThinkingLevel.HIGH, defaults.commanderThinking)
+        assertEquals("gemini-3.8-flash", defaults.executorModelId)
+        assertEquals(ThinkingLevel.MEDIUM, defaults.executorThinking)
+        assertEquals(TaskAgentPhase.IDLE, defaults.phase)
+        assertFalse(defaults.isBrowserVisible)
+
+        vm.setTaskModeEnabled(true)
+        assertTrue(vm.uiState.value.preferences.taskModeEnabled)
+        assertTrue(vm.uiState.value.taskAgentState.hasActiveBrowserSession)
+
+        vm.openTaskBrowser()
+        assertTrue(vm.uiState.value.taskAgentState.isBrowserVisible)
+
+        vm.onTaskBrowserUrlOrTitleChanged("https://github.com/login", "Sign in to GitHub")
+        assertEquals("https://github.com/login", vm.uiState.value.taskAgentState.currentUrl)
+        assertEquals("Sign in to GitHub", vm.uiState.value.taskAgentState.pageTitle)
+
+        vm.closeTaskBrowser()
+        assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
+
+        vm.pauseTaskAgent()
+        assertTrue(vm.uiState.value.taskAgentState.isBrowserVisible)
+
+        vm.stopTaskAgent()
+        assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
     }
 }

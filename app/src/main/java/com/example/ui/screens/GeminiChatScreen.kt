@@ -51,11 +51,13 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material3.AssistChip
@@ -67,6 +69,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -111,6 +115,8 @@ import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
 import com.example.model.StudioCatalog
+import com.example.model.TaskAgentPhase
+import com.example.model.TaskAgentState
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.ui.components.ApiKeySetupDialog
@@ -125,6 +131,7 @@ import com.example.ui.components.MediaAttachmentHelper
 import com.example.ui.components.MediaImagePreviewDialog
 import com.example.ui.components.PreviewImagePayload
 import com.example.ui.components.SystemInstructionDialog
+import com.example.ui.components.TaskAgentLiveCard
 import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
 import com.example.ui.components.rememberAttachmentThumbnail
@@ -178,6 +185,13 @@ fun GeminiChatScreen(
     onCopyText: (String) -> Unit,
     onExportDocument: (ExportedDocument) -> Unit,
     onShowMessage: (String) -> Unit,
+    taskModeEnabled: Boolean = false,
+    taskAgentState: TaskAgentState = TaskAgentState(),
+    onToggleTaskMode: (Boolean) -> Unit = {},
+    onOpenTaskBrowser: () -> Unit = {},
+    onPauseTaskAgent: () -> Unit = {},
+    onResumeTaskAgent: () -> Unit = {},
+    onStopTaskAgent: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -608,11 +622,15 @@ fun GeminiChatScreen(
                                 )
                             } else {
                                 val isLastModel = msg.id == messages.lastOrNull { it.role == ChatRole.MODEL }?.id
+                                val isTaskActiveForMsg = msg.id == taskAgentState.targetMessageId &&
+                                    (taskAgentState.isRunning || taskAgentState.isPaused)
                                 ModelMessageBlock(
                                     message = msg,
                                     isLastModelMessage = isLastModel,
-                                    isStreaming = isStreaming,
+                                    isStreaming = isStreaming || taskAgentState.isRunning,
                                     isLiveModel = selectedModel.isLive,
+                                    isTaskActiveForMessage = isTaskActiveForMsg,
+                                    taskSubgoal = taskAgentState.currentSubgoal,
                                     statusNotice = if (isLastModel) statusNotice else null,
                                     onCopy = onCopyText,
                                     onRegenerate = onRegenerateLast,
@@ -626,6 +644,85 @@ fun GeminiChatScreen(
                                         }
                                     }
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Live Task Agent status card or Task Mode quick-browser banner
+            val showTaskLiveCard = taskAgentState.phase != TaskAgentPhase.IDLE &&
+                (taskAgentState.isRunning || taskAgentState.isPaused || taskAgentState.phase == TaskAgentPhase.ERROR)
+            if (showTaskLiveCard) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TaskAgentLiveCard(
+                        taskState = taskAgentState,
+                        onOpenBrowser = onOpenTaskBrowser,
+                        onPauseAndTakeOver = onPauseTaskAgent,
+                        onResume = onResumeTaskAgent,
+                        onStop = onStopTaskAgent,
+                        modifier = Modifier.widthIn(max = 780.dp)
+                    )
+                }
+            } else if (taskModeEnabled) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 780.dp)
+                            .testTag("gemini_task_mode_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TravelExplore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.task_mode_banner_title),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = stringResource(R.string.task_mode_banner_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onOpenTaskBrowser,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("gemini_task_open_browser_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(stringResource(R.string.task_action_open_browser))
                             }
                         }
                     }
@@ -772,7 +869,10 @@ fun GeminiChatScreen(
                         ) {
                             if (composerText.isEmpty()) {
                                 Text(
-                                    text = stringResource(R.string.gemini_input_placeholder),
+                                    text = stringResource(
+                                        if (taskModeEnabled) R.string.task_input_placeholder
+                                        else R.string.gemini_input_placeholder
+                                    ),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1049,6 +1149,25 @@ fun GeminiChatScreen(
                                     }
                                 }
 
+                                FilterChip(
+                                    selected = taskModeEnabled,
+                                    onClick = { onToggleTaskMode(!taskModeEnabled) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.TravelExplore,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = { Text(stringResource(R.string.task_mode_label)) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        selectedLeadingIconColor = MaterialTheme.colorScheme.primary
+                                    ),
+                                    modifier = Modifier.testTag("gemini_task_mode_chip")
+                                )
+
                                 IconButton(
                                     onClick = { showSystemDialog = true },
                                     modifier = Modifier
@@ -1069,10 +1188,11 @@ fun GeminiChatScreen(
 
                             Spacer(modifier = Modifier.width(6.dp))
 
+                            val isBusy = isStreaming || taskAgentState.isRunning
                             val canSend = composerText.isNotBlank() || pendingAttachments.isNotEmpty()
                             Surface(
                                 onClick = {
-                                    if (isStreaming) {
+                                    if (isBusy) {
                                         onStopStreaming()
                                     } else if (canSend) {
                                         onSendMessage()
@@ -1080,7 +1200,7 @@ fun GeminiChatScreen(
                                 },
                                 shape = CircleShape,
                                 color = when {
-                                    isStreaming -> MaterialTheme.colorScheme.errorContainer
+                                    isBusy -> MaterialTheme.colorScheme.errorContainer
                                     canSend -> MaterialTheme.colorScheme.primary
                                     else -> MaterialTheme.colorScheme.surfaceContainerHigh
                                 },
@@ -1090,16 +1210,16 @@ fun GeminiChatScreen(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (isStreaming) {
+                                        imageVector = if (isBusy) {
                                             Icons.Rounded.Stop
                                         } else {
                                             Icons.AutoMirrored.Rounded.Send
                                         },
                                         contentDescription = stringResource(
-                                            if (isStreaming) R.string.cd_stop else R.string.action_send
+                                            if (isBusy) R.string.cd_stop else R.string.action_send
                                         ),
                                         tint = when {
-                                            isStreaming -> MaterialTheme.colorScheme.onErrorContainer
+                                            isBusy -> MaterialTheme.colorScheme.onErrorContainer
                                             canSend -> MaterialTheme.colorScheme.onPrimary
                                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                                         },
@@ -1572,6 +1692,8 @@ private fun ModelMessageBlock(
     isLastModelMessage: Boolean,
     isStreaming: Boolean,
     isLiveModel: Boolean,
+    isTaskActiveForMessage: Boolean = false,
+    taskSubgoal: String = "",
     statusNotice: String?,
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
@@ -1625,9 +1747,16 @@ private fun ModelMessageBlock(
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Text(
-                        text = stringResource(
-                            if (isLiveModel) R.string.gemini_live_thinking else R.string.gemini_thinking
-                        ),
+                        text = when {
+                            isTaskActiveForMessage && taskSubgoal.isNotBlank() ->
+                                "Task: $taskSubgoal"
+                            isTaskActiveForMessage ->
+                                stringResource(R.string.task_phase_planning)
+                            isLiveModel ->
+                                stringResource(R.string.gemini_live_thinking)
+                            else ->
+                                stringResource(R.string.gemini_thinking)
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

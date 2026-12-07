@@ -75,6 +75,15 @@ data class GeminiHttpResult(
     val errorBody: String = ""
 )
 
+sealed class StructuredStepResult {
+    data class Success(
+        val text: String,
+        val thoughtText: String = ""
+    ) : StructuredStepResult()
+
+    data class Failure(val message: String) : StructuredStepResult()
+}
+
 object GeminiApiClient {
 
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -1100,6 +1109,165 @@ object GeminiApiClient {
             apiMessage != null -> "Ошибка Gemini API ($statusCode): $apiMessage"
             else -> "Ошибка Gemini API (HTTP $statusCode)"
         }
+    }
+
+    suspend fun generateStructuredStep(
+        apiKey: String,
+        modelId: String,
+        promptText: String,
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel,
+        screenshotJpegBase64: String? = null,
+        includeThoughts: Boolean = true,
+        expectJson: Boolean = true,
+        onRetryNotice: ((String) -> Unit)? = null
+    ): StructuredStepResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext StructuredStepResult.Failure(
+                "API-ключ не задан. Нажмите «Ключ API» и вставьте ключ из aistudio.google.com/apikey."
+            )
+        }
+        val effectiveLevel = resolveEffectiveThinkingLevel(modelId, thinkingLevel)
+        val payload = buildStructuredStepPayload(
+            promptText = promptText,
+            systemInstruction = systemInstruction,
+            thinkingLevel = effectiveLevel,
+            screenshotJpegBase64 = screenshotJpegBase64,
+            includeThoughts = includeThoughts,
+            expectJson = expectJson
+        )
+        val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+        val endpoint = "$BASE_URL/models/${modelId}:streamGenerateContent?alt=sse"
+
+        val textSb = StringBuilder()
+        val thoughtSb = StringBuilder()
+        var errorMsg: String? = null
+
+        streamSseWithRetry(
+            modelId = modelId,
+            retryDelayMs = RETRY_504_DELAY_MS,
+            openAndStream = { onChunk ->
+                var connection: HttpURLConnection? = null
+                try {
+                    connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 25_000
+                        readTimeout = 120_000
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        setRequestProperty("Accept", "text/event-stream")
+                        setRequestProperty("x-goog-api-key", cleanKey)
+                    }
+                    connection.outputStream.use { out ->
+                        out.write(payloadBytes)
+                        out.flush()
+                    }
+                    val code = connection.responseCode
+                    if (code !in 200..299) {
+                        val errorBody = runCatching {
+                            connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }.getOrNull().orEmpty()
+                        return@streamSseWithRetry GeminiHttpResult(statusCode = code, errorBody = errorBody)
+                    }
+                    BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
+                        val dataBuffer = StringBuilder()
+                        while (currentCoroutineContext().isActive) {
+                            val line = reader.readLine() ?: break
+                            if (line.startsWith("data:")) {
+                                val jsonPart = line.removePrefix("data:").trim()
+                                if (jsonPart == "[DONE]") continue
+                                if (dataBuffer.isNotEmpty()) dataBuffer.append('\n')
+                                dataBuffer.append(jsonPart)
+                            } else if (line.isBlank() && dataBuffer.isNotEmpty()) {
+                                val rawChunk = dataBuffer.toString()
+                                dataBuffer.setLength(0)
+                                onChunk(rawChunk)
+                            }
+                        }
+                        if (dataBuffer.isNotEmpty()) {
+                            onChunk(dataBuffer.toString())
+                        }
+                    }
+                    GeminiHttpResult(statusCode = code)
+                } finally {
+                    connection?.disconnect()
+                }
+            }
+        ).collect { event ->
+            when (event) {
+                is GeminiStreamEvent.Delta -> textSb.append(event.text)
+                is GeminiStreamEvent.ThoughtDelta -> thoughtSb.append(event.text)
+                is GeminiStreamEvent.StatusNotice -> onRetryNotice?.invoke(event.message)
+                is GeminiStreamEvent.Error -> errorMsg = event.message
+                is GeminiStreamEvent.GroundingUpdate, GeminiStreamEvent.Completed -> Unit
+            }
+        }
+
+        val err = errorMsg
+        if (err != null) {
+            StructuredStepResult.Failure(err)
+        } else {
+            StructuredStepResult.Success(
+                text = textSb.toString().trim(),
+                thoughtText = thoughtSb.toString().trim()
+            )
+        }
+    }
+
+    internal fun buildStructuredStepPayload(
+        promptText: String,
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel,
+        screenshotJpegBase64: String? = null,
+        includeThoughts: Boolean = true,
+        expectJson: Boolean = true
+    ): JSONObject {
+        val parts = JSONArray()
+        if (!screenshotJpegBase64.isNullOrBlank()) {
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", screenshotJpegBase64)
+                )
+            )
+        }
+        parts.put(JSONObject().put("text", promptText))
+
+        val contents = JSONArray().put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", parts)
+        )
+
+        val thinkingConfig = JSONObject()
+            .put("thinkingLevel", thinkingLevel.apiValue)
+        if (includeThoughts) {
+            thinkingConfig.put("includeThoughts", true)
+        }
+
+        val generationConfig = JSONObject()
+            .put("thinkingConfig", thinkingConfig)
+        if (expectJson) {
+            generationConfig.put("responseMimeType", "application/json")
+        }
+
+        val root = JSONObject()
+            .put("contents", contents)
+            .put("generationConfig", generationConfig)
+
+        if (systemInstruction.isNotBlank()) {
+            root.put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+        }
+        return root
     }
 
     private class LivePcmAudioPlayer {

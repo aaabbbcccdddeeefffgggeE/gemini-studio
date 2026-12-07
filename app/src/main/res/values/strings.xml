@@ -226,4 +226,34 @@
     <string name="action_copy_modules_prompt">Скопировать инструкцию всех модулей</string>
     <string name="msg_modules_prompt_copied">Инструкция для модулей скопирована — вставьте в System Instruction</string>
     <string name="msg_export_saved_no_viewer">Файл сохранён в Загрузки (%1$s). Установите приложение для его просмотра.</string>
+
+    <!-- Gemini Task Mode (Hydrogen High + 3.8 Flash Medium Browser) -->
+    <string name="task_mode_label">Task</string>
+    <string name="task_architecture_badge">Командир: 4 Hydrogen (High) → Браузер: 3.8 Flash (Med)</string>
+    <string name="task_mode_banner_title">Режим Task активен</string>
+    <string name="task_mode_banner_desc">4 Hydrogen (High) планирует, а 3.8 Flash (Medium) действует в отдельном браузере с вашими куки.</string>
+    <string name="task_phase_planning">Hydrogen (High) составляет план…</string>
+    <string name="task_phase_executing">3.8 Flash (Medium) в браузере · шаг %1$d/%2$d</string>
+    <string name="task_phase_reviewing">Hydrogen (High) проверяет результат…</string>
+    <string name="task_phase_paused_human">Нужен ваш вход или подтверждение в браузере</string>
+    <string name="task_phase_paused_user">Пауза — вы управляете браузером</string>
+    <string name="task_phase_completed">Задача выполнена</string>
+    <string name="task_phase_error">Остановка задачи</string>
+    <string name="task_subgoal_prefix">Цель:</string>
+    <string name="task_action_open_browser">Браузер</string>
+    <string name="task_action_open_login">Войти / Браузер</string>
+    <string name="task_action_pause">Пауза</string>
+    <string name="task_action_take_over">Войти самому</string>
+    <string name="task_action_resume">Продолжить</string>
+    <string name="task_paused_human_default">Войдите на сайт или примите куки, затем нажмите «Продолжить».</string>
+    <string name="task_cookies_title">Cookies и сессия браузера</string>
+    <string name="task_cookies_short">Куки</string>
+    <string name="task_cookies_desc">Все входы и куки сохраняются между запусками. Вы можете войти на сайт вручную в браузере или вставить cookies ниже.</string>
+    <string name="task_cookies_active_count">Найдено cookie для этого сайта: %1$d</string>
+    <string name="task_cookies_none">Для этого адреса cookies пока не сохранены</string>
+    <string name="task_cookies_paste_label">Вставить cookies (header или JSON)</string>
+    <string name="task_cookies_save_flush">Сохранить</string>
+    <string name="task_cookies_clear_site">Сбросить сайт</string>
+    <string name="task_cookies_apply">Применить куки</string>
+    <string name="task_input_placeholder">Опишите задачу для браузера (Task)…</string>
 </resources>

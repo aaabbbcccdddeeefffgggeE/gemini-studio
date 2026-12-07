@@ -1,0 +1,614 @@
+package com.example.ui.webview
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cookie
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
+import com.example.model.TaskAgentState
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun TaskBrowserOverlayHost(
+    isVisible: Boolean,
+    taskState: TaskAgentState,
+    controller: TaskBrowserController,
+    onUrlOrTitleChanged: (url: String, title: String) -> Unit,
+    onPauseAgent: () -> Unit,
+    onResumeAgent: () -> Unit,
+    onStopAgent: () -> Unit,
+    onCloseOverlay: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var webViewSessionKey by remember { mutableIntStateOf(0) }
+    var webViewInstance by remember { mutableStateOf<WebView?>(null) }
+    var desktopMode by remember { mutableStateOf(false) }
+    var pageProgress by remember { mutableIntStateOf(100) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
+    var urlDraft by remember(taskState.currentUrl) {
+        mutableStateOf(
+            if (taskState.currentUrl == "about:blank") "https://www.google.com" else taskState.currentUrl
+        )
+    }
+    var showCookiesDialog by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = isVisible) {
+        if (canGoBack) {
+            controller.goBack()
+        } else {
+            onCloseOverlay()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, webViewInstance) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                controller.flushCookies()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            controller.flushCookies()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .zIndex(if (isVisible) 10f else -2f)
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top interactive browser bar (URL, nav, cookies, close)
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                tonalElevation = 2.dp
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
+                            onClick = { controller.goBack() },
+                            enabled = canGoBack,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = stringResource(R.string.cd_back),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { controller.goForward() },
+                            enabled = canGoForward,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = stringResource(R.string.cd_forward),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.CenterStart,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                BasicTextField(
+                                    value = urlDraft,
+                                    onValueChange = { urlDraft = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                    keyboardActions = KeyboardActions(
+                                        onGo = { controller.loadUrl(urlDraft) }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("task_browser_url_input")
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { controller.reload() },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.cd_reload),
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                val next = !desktopMode
+                                desktopMode = next
+                                controller.applyDesktopMode(next, reload = true)
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (desktopMode) {
+                                    Icons.Rounded.DesktopWindows
+                                } else {
+                                    Icons.Rounded.PhoneAndroid
+                                },
+                                contentDescription = stringResource(R.string.cd_desktop_mode),
+                                tint = if (desktopMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = { showCookiesDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.testTag("task_browser_cookies_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cookie,
+                                    contentDescription = stringResource(R.string.task_cookies_title),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.task_cookies_short),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onCloseOverlay,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("task_browser_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.action_close),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    if (pageProgress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { pageProgress / 100f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // Live Task WebView
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                key(webViewSessionKey) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("task_browser_webview"),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                val wv = this
+                                CookieManager.getInstance().apply {
+                                    setAcceptCookie(true)
+                                    setAcceptThirdPartyCookies(wv, true)
+                                }
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    databaseEnabled = true
+                                    allowContentAccess = true
+                                    allowFileAccess = false
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = desktopMode
+                                    builtInZoomControls = true
+                                    displayZoomControls = false
+                                    setSupportZoom(true)
+                                    javaScriptCanOpenWindowsAutomatically = true
+                                    setSupportMultipleWindows(false)
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    cacheMode = WebSettings.LOAD_DEFAULT
+                                }
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        pageProgress = newProgress
+                                    }
+
+                                    override fun onReceivedTitle(view: WebView?, title: String?) {
+                                        onUrlOrTitleChanged(
+                                            view?.url.orEmpty(),
+                                            title.orEmpty()
+                                        )
+                                    }
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        controller.setPageLoading(true)
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                        if (!url.isNullOrBlank()) {
+                                            urlDraft = url
+                                            onUrlOrTitleChanged(url, view?.title.orEmpty())
+                                        }
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        controller.setPageLoading(false)
+                                        controller.flushCookies()
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                        if (!url.isNullOrBlank()) {
+                                            urlDraft = url
+                                            onUrlOrTitleChanged(url, view?.title.orEmpty())
+                                        }
+                                    }
+
+                                    override fun doUpdateVisitedHistory(
+                                        view: WebView?,
+                                        url: String?,
+                                        isReload: Boolean
+                                    ) {
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                        if (!url.isNullOrBlank()) {
+                                            urlDraft = url
+                                            onUrlOrTitleChanged(url, view?.title.orEmpty())
+                                        }
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        (view?.parent as? ViewGroup)?.removeView(view)
+                                        view?.destroy()
+                                        webViewInstance = null
+                                        webViewSessionKey += 1
+                                        return true
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val scheme = request?.url?.scheme?.lowercase() ?: return false
+                                        return scheme != "http" &&
+                                            scheme != "https" &&
+                                            scheme != "about" &&
+                                            scheme != "data" &&
+                                            scheme != "blob"
+                                    }
+                                }
+
+                                controller.attach(this, desktopMode = desktopMode)
+                                loadUrl("https://www.google.com")
+                                webViewInstance = this
+                            }
+                        }
+                    )
+                }
+            }
+
+            // Bottom Task Control Bar inside the separate browser
+            if (taskState.isRunning || taskState.isPaused) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    taskState.isPaused -> taskState.pauseReason
+                                        ?: stringResource(R.string.task_paused_human_default)
+                                    else -> "3.8 Flash (${taskState.stepCount}/${taskState.maxSteps}): ${taskState.currentSubgoal}"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = if (taskState.isPaused) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (taskState.isPaused) {
+                                Button(
+                                    onClick = onResumeAgent,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_browser_resume_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.task_action_resume))
+                                }
+                            } else if (taskState.isRunning) {
+                                OutlinedButton(
+                                    onClick = onPauseAgent,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_browser_pause_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.task_action_take_over))
+                                }
+                            }
+                            IconButton(
+                                onClick = onStopAgent,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = stringResource(R.string.cd_stop),
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCookiesDialog) {
+        TaskCookiesDialog(
+            currentUrl = taskState.currentUrl.ifBlank { urlDraft },
+            controller = controller,
+            onDismiss = { showCookiesDialog = false },
+            onShowMessage = onShowMessage
+        )
+    }
+}
+
+@Composable
+private fun TaskCookiesDialog(
+    currentUrl: String,
+    controller: TaskBrowserController,
+    onDismiss: () -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    var existingCookies by remember(currentUrl) {
+        mutableStateOf(controller.getCookiesForUrl(currentUrl))
+    }
+    var customCookiesInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.task_cookies_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.task_cookies_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = currentUrl,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val count = existingCookies.split(';').count { it.contains('=') }
+                        Text(
+                            text = if (count > 0) {
+                                stringResource(R.string.task_cookies_active_count, count)
+                            } else {
+                                stringResource(R.string.task_cookies_none)
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                HorizontalDivider()
+
+                OutlinedTextField(
+                    value = customCookiesInput,
+                    onValueChange = { customCookiesInput = it },
+                    label = { Text(stringResource(R.string.task_cookies_paste_label)) },
+                    placeholder = { Text("session_id=abc123; cf_clearance=...") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            controller.flushCookies()
+                            onShowMessage(currentUrl.let { "Cookies сохранены на диск" })
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(stringResource(R.string.task_cookies_save_flush), maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cleared = controller.clearCookiesForUrl(currentUrl)
+                            existingCookies = controller.getCookiesForUrl(currentUrl)
+                            onShowMessage("Очищено cookie: $cleared")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(stringResource(R.string.task_cookies_clear_site), maxLines = 1)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val count = controller.applyCookiesToUrl(currentUrl, customCookiesInput)
+                    if (count > 0) {
+                        existingCookies = controller.getCookiesForUrl(currentUrl)
+                        onShowMessage("Применено cookies: $count")
+                        onDismiss()
+                    } else {
+                        controller.flushCookies()
+                        onDismiss()
+                    }
+                }
+            ) {
+                Text(
+                    if (customCookiesInput.isNotBlank()) stringResource(R.string.task_cookies_apply)
+                    else stringResource(R.string.action_close)
+                )
+            }
+        },
+        dismissButton = {
+            if (customCookiesInput.isNotBlank()) {
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        }
+    )
+}

@@ -9,6 +9,7 @@ import com.example.data.GeminiApiClient
 import com.example.data.GeminiStreamEvent
 import com.example.data.SettingsRepository
 import com.example.data.StudioPreferences
+import com.example.data.TaskAgentRunner
 import com.example.model.AppThemeMode
 import com.example.model.ChatAttachment
 import com.example.model.ChatAttachmentMeta
@@ -18,10 +19,14 @@ import com.example.model.ChatSession
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
+import com.example.model.TaskAgentPhase
+import com.example.model.TaskAgentState
+import com.example.model.TaskStepLog
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.model.VisitedPage
 import com.example.ui.webview.StudioWebViewController
+import com.example.ui.webview.TaskBrowserController
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,6 +69,7 @@ data class StudioUiState(
     val isStreaming: Boolean = false,
     val statusNotice: String? = null,
     val isBuildMode: Boolean = false,
+    val taskAgentState: TaskAgentState = TaskAgentState(),
     val isInitialized: Boolean = false
 )
 
@@ -72,8 +78,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepository = SettingsRepository(application.applicationContext)
     private val chatHistoryRepository = ChatHistoryRepository(application.applicationContext)
     val webViewController = StudioWebViewController()
+    val taskBrowserController = TaskBrowserController()
 
     private var activeStreamJob: Job? = null
+    private var activeTaskJob: Job? = null
     private var autoSyncJob: Job? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
 
@@ -95,11 +103,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     initialUrl = startUrl,
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
+                    taskAgentState = it.taskAgentState.copy(
+                        hasActiveBrowserSession = initialPrefs.taskModeEnabled
+                    ),
                     isInitialized = true
                 )
             }
             settingsRepository.preferencesFlow.collect { prefs ->
-                _uiState.update { it.copy(preferences = prefs) }
+                _uiState.update {
+                    it.copy(
+                        preferences = prefs,
+                        taskAgentState = it.taskAgentState.copy(
+                            hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || prefs.taskModeEnabled
+                        )
+                    )
+                }
             }
         }
     }
@@ -226,6 +244,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startNewChat() {
         activeStreamJob?.cancel()
+        activeTaskJob?.cancel()
+        activeTaskJob = null
         lastUserAttachments = emptyList()
         _uiState.update {
             it.copy(
@@ -235,7 +255,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 pendingAttachments = emptyList(),
                 isStreaming = false,
                 statusNotice = null,
-                isBuildMode = false
+                isBuildMode = false,
+                taskAgentState = TaskAgentState(
+                    hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
+                    currentUrl = it.taskAgentState.currentUrl,
+                    pageTitle = it.taskAgentState.pageTitle
+                )
             )
         }
     }
@@ -243,6 +268,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun selectChatSession(sessionId: String) {
         val target = _uiState.value.chatSessions.firstOrNull { it.id == sessionId } ?: return
         activeStreamJob?.cancel()
+        activeTaskJob?.cancel()
+        activeTaskJob = null
         lastUserAttachments = emptyList()
         _uiState.update {
             it.copy(
@@ -255,7 +282,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isBuildMode = false,
                 activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
                 activeTab = StudioTab.STUDIO,
-                isTopBarExpanded = false
+                isTopBarExpanded = false,
+                taskAgentState = TaskAgentState(
+                    hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
+                    currentUrl = it.taskAgentState.currentUrl,
+                    pageTitle = it.taskAgentState.pageTitle
+                )
             )
         }
         viewModelScope.launch {
@@ -569,6 +601,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun stopStreaming() {
         activeStreamJob?.cancel()
         activeStreamJob = null
+        if (_uiState.value.taskAgentState.isRunning || _uiState.value.taskAgentState.isPaused || activeTaskJob != null) {
+            stopTaskAgent()
+            return
+        }
         _uiState.update { state ->
             val updated = state.chatMessages.map { msg ->
                 if (msg.isStreaming) msg.copy(isStreaming = false) else msg
@@ -584,7 +620,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun sendGeminiMessage() {
         val state = _uiState.value
-        if (state.isStreaming) return
+        if (state.isStreaming || state.taskAgentState.isRunning) return
         val rawText = state.composerText.trim()
         val attachments = state.pendingAttachments
         if (rawText.isEmpty() && attachments.isEmpty()) return
@@ -631,12 +667,260 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        launchStreamForMessage(
-            modelPlaceholderId = modelPlaceholderId,
-            history = historySnapshot,
-            userText = promptToSend,
-            attachments = attachments
+        if (state.preferences.taskModeEnabled && attachments.isEmpty()) {
+            startTaskAgent(goal = promptToSend, targetMessageId = modelPlaceholderId)
+        } else {
+            launchStreamForMessage(
+                modelPlaceholderId = modelPlaceholderId,
+                history = historySnapshot,
+                userText = promptToSend,
+                attachments = attachments
+            )
+        }
+    }
+
+    // ---------- Gemini Task Mode (Hydrogen High Commander + 3.8 Flash Medium Browser) ----------
+
+    fun setTaskModeEnabled(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                preferences = state.preferences.copy(taskModeEnabled = enabled),
+                taskAgentState = state.taskAgentState.copy(
+                    hasActiveBrowserSession = state.taskAgentState.hasActiveBrowserSession || enabled
+                )
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.setTaskModeEnabled(enabled)
+        }
+    }
+
+    fun openTaskBrowser() {
+        _uiState.update { state ->
+            state.copy(
+                taskAgentState = state.taskAgentState.copy(
+                    hasActiveBrowserSession = true,
+                    isBrowserVisible = true
+                )
+            )
+        }
+    }
+
+    fun closeTaskBrowser() {
+        taskBrowserController.flushCookies()
+        _uiState.update { state ->
+            state.copy(
+                taskAgentState = state.taskAgentState.copy(isBrowserVisible = false)
+            )
+        }
+    }
+
+    fun onTaskBrowserUrlOrTitleChanged(url: String, title: String) {
+        _uiState.update { state ->
+            val current = state.taskAgentState
+            state.copy(
+                taskAgentState = current.copy(
+                    currentUrl = url.ifBlank { current.currentUrl },
+                    pageTitle = title.ifBlank { current.pageTitle }
+                )
+            )
+        }
+    }
+
+    fun pauseTaskAgent() {
+        activeTaskJob?.cancel()
+        activeTaskJob = null
+        taskBrowserController.stopLoading()
+        taskBrowserController.flushCookies()
+        _uiState.update { state ->
+            val current = state.taskAgentState
+            if (!current.isRunning && current.phase != TaskAgentPhase.PAUSED_FOR_HUMAN) {
+                return@update state.copy(
+                    taskAgentState = current.copy(
+                        hasActiveBrowserSession = true,
+                        isBrowserVisible = true
+                    )
+                )
+            }
+            val nextLogs = current.stepLogs + TaskStepLog(
+                stepNumber = current.stepCount,
+                actor = "Вы",
+                summary = "Пауза — ручное управление браузером",
+                url = current.currentUrl,
+                isPauseOrError = true
+            )
+            state.copy(
+                isStreaming = false,
+                statusNotice = null,
+                taskAgentState = current.copy(
+                    phase = TaskAgentPhase.PAUSED_BY_USER,
+                    isBrowserVisible = true,
+                    pauseReason = "Пауза: войдите на сайт или примите куки, затем нажмите «Продолжить».",
+                    stepLogs = nextLogs
+                )
+            )
+        }
+    }
+
+    fun resumeTaskAgent() {
+        val stateSnapshot = _uiState.value
+        val currentTask = stateSnapshot.taskAgentState
+        if (!currentTask.isPaused || currentTask.goal.isBlank()) return
+        val targetMsgId = currentTask.targetMessageId ?: return
+
+        taskBrowserController.flushCookies()
+        val resumedState = currentTask.copy(
+            phase = TaskAgentPhase.EXECUTING_STEP,
+            isBrowserVisible = false,
+            pauseReason = null,
+            stepLogs = currentTask.stepLogs + TaskStepLog(
+                stepNumber = currentTask.stepCount,
+                actor = "Вы",
+                summary = "Управление возвращено агенту",
+                url = currentTask.currentUrl
+            )
         )
+        _uiState.update {
+            it.copy(
+                isStreaming = true,
+                statusNotice = null,
+                taskAgentState = resumedState
+            )
+        }
+        launchTaskRunner(initialState = resumedState, isResuming = true, targetMessageId = targetMsgId)
+    }
+
+    fun stopTaskAgent() {
+        activeTaskJob?.cancel()
+        activeTaskJob = null
+        taskBrowserController.stopLoading()
+        taskBrowserController.flushCookies()
+        _uiState.update { state ->
+            val currentTask = state.taskAgentState
+            val updatedMsgs = state.chatMessages.map { msg ->
+                if (msg.isStreaming || msg.id == currentTask.targetMessageId) {
+                    val stoppedText = msg.text.ifBlank {
+                        "Выполнение Task-агента остановлено на шаге ${currentTask.stepCount} (${currentTask.currentUrl})."
+                    }
+                    msg.copy(text = stoppedText, isStreaming = false)
+                } else {
+                    msg
+                }
+            }
+            state.copy(
+                chatMessages = updatedMsgs,
+                isStreaming = false,
+                statusNotice = null,
+                taskAgentState = currentTask.copy(
+                    phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
+                    isBrowserVisible = false,
+                    pauseReason = null
+                )
+            )
+        }
+        persistActiveSession()
+    }
+
+    private fun startTaskAgent(goal: String, targetMessageId: String) {
+        activeTaskJob?.cancel()
+        val currentBrowser = _uiState.value.taskAgentState
+        val initialTask = TaskAgentState(
+            phase = TaskAgentPhase.PLANNING,
+            goal = goal,
+            commanderModelId = "gemini-4-hydrogen",
+            commanderThinking = ThinkingLevel.HIGH,
+            executorModelId = "gemini-3.8-flash",
+            executorThinking = ThinkingLevel.MEDIUM,
+            currentUrl = currentBrowser.currentUrl,
+            pageTitle = currentBrowser.pageTitle,
+            hasActiveBrowserSession = true,
+            isBrowserVisible = false,
+            targetMessageId = targetMessageId
+        )
+        _uiState.update { it.copy(taskAgentState = initialTask) }
+        launchTaskRunner(initialState = initialTask, isResuming = false, targetMessageId = targetMessageId)
+    }
+
+    private fun launchTaskRunner(
+        initialState: TaskAgentState,
+        isResuming: Boolean,
+        targetMessageId: String
+    ) {
+        val apiKey = _uiState.value.preferences.geminiApiKey
+        activeTaskJob = viewModelScope.launch {
+            TaskAgentRunner.run(
+                apiKey = apiKey,
+                initialState = initialState,
+                isResuming = isResuming,
+                browserController = taskBrowserController,
+                onStateChange = { updatedTask ->
+                    _uiState.update { state ->
+                        val stopStreamingSpinner = updatedTask.isPaused
+                        state.copy(
+                            isStreaming = if (stopStreamingSpinner) false else state.isStreaming,
+                            taskAgentState = updatedTask.copy(
+                                isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible
+                            )
+                        )
+                    }
+                },
+                onThoughtDelta = { delta ->
+                    _uiState.update { state ->
+                        val updated = state.chatMessages.map { msg ->
+                            if (msg.id == targetMessageId) {
+                                msg.copy(thinkingText = msg.thinkingText + delta)
+                            } else {
+                                msg
+                            }
+                        }
+                        state.copy(chatMessages = updated)
+                    }
+                },
+                onStatusNotice = { notice ->
+                    _uiState.update { it.copy(statusNotice = notice) }
+                },
+                onCompleted = { finalAnswer, finalState ->
+                    _uiState.update { state ->
+                        val updated = state.chatMessages.map { msg ->
+                            if (msg.id == targetMessageId) {
+                                msg.copy(text = finalAnswer, isStreaming = false, isError = false)
+                            } else {
+                                msg
+                            }
+                        }
+                        state.copy(
+                            chatMessages = updated,
+                            isStreaming = false,
+                            statusNotice = null,
+                            taskAgentState = finalState.copy(isBrowserVisible = false)
+                        )
+                    }
+                    persistActiveSession()
+                },
+                onError = { errMsg, finalState ->
+                    _uiState.update { state ->
+                        val updated = state.chatMessages.map { msg ->
+                            if (msg.id == targetMessageId) {
+                                msg.copy(
+                                    text = if (msg.text.isBlank()) errMsg else "${msg.text}\n\n$errMsg",
+                                    isStreaming = false,
+                                    isError = true
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                        state.copy(
+                            chatMessages = updated,
+                            isStreaming = false,
+                            statusNotice = null,
+                            taskAgentState = finalState
+                        )
+                    }
+                    persistActiveSession()
+                }
+            )
+        }
     }
 
     fun regenerateLastResponse() {
