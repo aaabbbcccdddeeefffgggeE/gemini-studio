@@ -7,18 +7,24 @@ import android.util.Base64
 import com.example.model.ChatAttachment
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
+import com.example.model.GroundingSource
 import com.example.model.StudioCatalog
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -26,6 +32,7 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -34,6 +41,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class GeminiStreamEvent {
     data class Delta(val text: String) : GeminiStreamEvent()
+    data class ThoughtDelta(val text: String) : GeminiStreamEvent()
+    data class StatusNotice(val message: String) : GeminiStreamEvent()
+    data class GroundingUpdate(
+        val queries: List<String>,
+        val sources: List<GroundingSource>
+    ) : GeminiStreamEvent()
     data class Error(val message: String) : GeminiStreamEvent()
     data object Completed : GeminiStreamEvent()
 }
@@ -43,11 +56,34 @@ sealed class ApiKeyCheckResult {
     data class Invalid(val reason: String) : ApiKeyCheckResult()
 }
 
+data class UploadedGeminiFile(
+    val fileUri: String,
+    val mimeType: String,
+    val isVideo: Boolean
+)
+
+data class ParsedSseChunk(
+    val textDelta: String? = null,
+    val thoughtDelta: String? = null,
+    val searchQueries: List<String> = emptyList(),
+    val groundingSources: List<GroundingSource> = emptyList()
+)
+
+data class GeminiHttpResult(
+    val statusCode: Int,
+    val sseBodyLines: List<String>? = null,
+    val errorBody: String = ""
+)
+
 object GeminiApiClient {
 
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    private const val UPLOAD_BASE_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
     private const val LIVE_WS_BASE_URL =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    private const val INLINE_BYTE_THRESHOLD = 3_500_000L
+    private const val MAX_504_RETRIES = 3
+    internal const val RETRY_504_DELAY_MS = 5_000L
 
     private val wsClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -57,14 +93,28 @@ object GeminiApiClient {
             .build()
     }
 
+    private val uploadHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
     fun streamGenerateContent(
         apiKey: String,
         modelId: String,
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?,
+        latestAttachment: ChatAttachment? = null,
+        latestAttachments: List<ChatAttachment> = listOfNotNull(latestAttachment),
         systemInstruction: String,
-        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH
+        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH,
+        videoProcessingMode: VideoProcessingMode = VideoProcessingMode.NORMAL,
+        enableGoogleSearch: Boolean = true,
+        enableUrlContext: Boolean = true,
+        enableCodeExecution: Boolean = true,
+        includeThoughts: Boolean = true
     ): Flow<GeminiStreamEvent> {
         val modelOption = StudioCatalog.modelById(modelId)
         val effectiveLevel = resolveEffectiveThinkingLevel(modelOption.id, thinkingLevel)
@@ -74,9 +124,10 @@ object GeminiApiClient {
                 modelId = modelId,
                 history = history,
                 latestUserText = latestUserText,
-                latestAttachment = latestAttachment,
+                latestAttachments = latestAttachments,
                 systemInstruction = systemInstruction,
-                thinkingLevel = effectiveLevel
+                thinkingLevel = effectiveLevel,
+                videoProcessingMode = videoProcessingMode
             )
         } else {
             streamSseGenerateContent(
@@ -84,9 +135,14 @@ object GeminiApiClient {
                 modelId = modelId,
                 history = history,
                 latestUserText = latestUserText,
-                latestAttachment = latestAttachment,
+                latestAttachments = latestAttachments,
                 systemInstruction = systemInstruction,
-                thinkingLevel = effectiveLevel
+                thinkingLevel = effectiveLevel,
+                videoProcessingMode = videoProcessingMode,
+                enableGoogleSearch = enableGoogleSearch,
+                enableUrlContext = enableUrlContext,
+                enableCodeExecution = enableCodeExecution,
+                includeThoughts = includeThoughts
             )
         }
     }
@@ -108,9 +164,14 @@ object GeminiApiClient {
         modelId: String,
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?,
+        latestAttachments: List<ChatAttachment>,
         systemInstruction: String,
-        thinkingLevel: ThinkingLevel
+        thinkingLevel: ThinkingLevel,
+        videoProcessingMode: VideoProcessingMode,
+        enableGoogleSearch: Boolean,
+        enableUrlContext: Boolean,
+        enableCodeExecution: Boolean,
+        includeThoughts: Boolean
     ): Flow<GeminiStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -118,94 +179,282 @@ object GeminiApiClient {
             return@flow
         }
 
+        val uploadedFilesMap = mutableMapOf<Int, UploadedGeminiFile>()
+        val attachmentsRequiringUpload = latestAttachments.withIndex().filter { (_, att) ->
+            requiresFilesApiUpload(att)
+        }
+        if (attachmentsRequiringUpload.isNotEmpty()) {
+            emit(GeminiStreamEvent.StatusNotice("Загрузка видео/файлов в Gemini Files API…"))
+            for ((idx, att) in attachmentsRequiringUpload) {
+                val uploaded = uploadAttachmentToFilesApi(cleanKey, att)
+                if (uploaded == null) {
+                    emit(GeminiStreamEvent.Error("Не удалось загрузить файл «${att.fileName}» в Gemini Files API."))
+                    return@flow
+                }
+                uploadedFilesMap[idx] = uploaded
+            }
+        }
+
         val endpoint = "$BASE_URL/models/${modelId}:streamGenerateContent?alt=sse"
         val payload = buildRequestPayload(
             history = history,
             latestUserText = latestUserText,
-            latestAttachment = latestAttachment,
+            latestAttachments = latestAttachments,
+            uploadedFiles = uploadedFilesMap,
             systemInstruction = systemInstruction,
-            thinkingLevel = thinkingLevel
+            thinkingLevel = thinkingLevel,
+            videoProcessingMode = videoProcessingMode,
+            enableGoogleSearch = enableGoogleSearch,
+            enableUrlContext = enableUrlContext,
+            enableCodeExecution = enableCodeExecution,
+            includeThoughts = includeThoughts
         )
+        val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
 
-        var connection: HttpURLConnection? = null
-        try {
-            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 20_000
-                readTimeout = 90_000
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("Accept", "text/event-stream")
-                setRequestProperty("x-goog-api-key", cleanKey)
+        streamSseWithRetry(
+            retryDelayMs = RETRY_504_DELAY_MS,
+            openAndStream = { onChunk ->
+                var connection: HttpURLConnection? = null
+                try {
+                    connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 25_000
+                        readTimeout = 120_000
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                        setRequestProperty("Accept", "text/event-stream")
+                        setRequestProperty("x-goog-api-key", cleanKey)
+                    }
+
+                    connection.outputStream.use { out ->
+                        out.write(payloadBytes)
+                        out.flush()
+                    }
+
+                    val code = connection.responseCode
+                    if (code !in 200..299) {
+                        val errorBody = runCatching {
+                            connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        }.getOrNull().orEmpty()
+                        return@streamSseWithRetry GeminiHttpResult(statusCode = code, errorBody = errorBody)
+                    }
+
+                    BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
+                        val dataBuffer = StringBuilder()
+                        while (currentCoroutineContext().isActive) {
+                            val line = reader.readLine() ?: break
+                            if (line.startsWith("data:")) {
+                                val jsonPart = line.removePrefix("data:").trim()
+                                if (jsonPart == "[DONE]") continue
+                                if (dataBuffer.isNotEmpty()) dataBuffer.append('\n')
+                                dataBuffer.append(jsonPart)
+                            } else if (line.isBlank() && dataBuffer.isNotEmpty()) {
+                                val rawChunk = dataBuffer.toString()
+                                dataBuffer.setLength(0)
+                                onChunk(rawChunk)
+                            }
+                        }
+                        if (dataBuffer.isNotEmpty()) {
+                            onChunk(dataBuffer.toString())
+                        }
+                    }
+                    GeminiHttpResult(statusCode = code)
+                } finally {
+                    connection?.disconnect()
+                }
             }
+        ).collect { event ->
+            emit(event)
+        }
+    }.flowOn(Dispatchers.IO)
 
-            connection.outputStream.use { out ->
-                out.write(payload.toString().toByteArray(Charsets.UTF_8))
-                out.flush()
-            }
+    internal fun streamSseWithRetry(
+        retryDelayMs: Long = RETRY_504_DELAY_MS,
+        maxRetries: Int = MAX_504_RETRIES,
+        openAndStream: suspend (onChunk: suspend (String) -> Unit) -> GeminiHttpResult
+    ): Flow<GeminiStreamEvent> = flow {
+        var attempt = 0
+        while (attempt <= maxRetries) {
+            var receivedAnyOutput = false
+            val accumulatedQueries = LinkedHashSet<String>()
+            val accumulatedSources = linkedMapOf<String, GroundingSource>()
 
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                val errorBody = runCatching {
-                    connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                }.getOrNull().orEmpty()
-                emit(GeminiStreamEvent.Error(parseApiErrorMessage(code, errorBody)))
-                return@flow
-            }
-
-            var receivedAnyText = false
-            BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
-                val dataBuffer = StringBuilder()
-                while (currentCoroutineContext().isActive) {
-                    val line = reader.readLine() ?: break
-                    if (line.startsWith("data:")) {
-                        val jsonPart = line.removePrefix("data:").trim()
-                        if (jsonPart == "[DONE]") continue
-                        if (dataBuffer.isNotEmpty()) dataBuffer.append('\n')
-                        dataBuffer.append(jsonPart)
-                    } else if (line.isBlank() && dataBuffer.isNotEmpty()) {
-                        val chunkText = extractTextFromChunk(dataBuffer.toString())
-                        dataBuffer.setLength(0)
-                        if (!chunkText.isNullOrEmpty()) {
-                            receivedAnyText = true
-                            emit(GeminiStreamEvent.Delta(chunkText))
+            val result = try {
+                openAndStream { rawChunk ->
+                    val parsed = parseSseChunk(rawChunk)
+                    if (parsed != null) {
+                        if (!parsed.thoughtDelta.isNullOrEmpty()) {
+                            receivedAnyOutput = true
+                            emit(GeminiStreamEvent.ThoughtDelta(parsed.thoughtDelta))
+                        }
+                        if (!parsed.textDelta.isNullOrEmpty()) {
+                            receivedAnyOutput = true
+                            emit(GeminiStreamEvent.Delta(parsed.textDelta))
+                        }
+                        if (parsed.searchQueries.isNotEmpty() || parsed.groundingSources.isNotEmpty()) {
+                            accumulatedQueries.addAll(parsed.searchQueries)
+                            parsed.groundingSources.forEach { src ->
+                                accumulatedSources.putIfAbsent(src.url, src)
+                            }
+                            emit(
+                                GeminiStreamEvent.GroundingUpdate(
+                                    queries = accumulatedQueries.toList(),
+                                    sources = accumulatedSources.values.toList()
+                                )
+                            )
                         }
                     }
                 }
-                if (dataBuffer.isNotEmpty()) {
-                    val chunkText = extractTextFromChunk(dataBuffer.toString())
-                    if (!chunkText.isNullOrEmpty()) {
-                        receivedAnyText = true
-                        emit(GeminiStreamEvent.Delta(chunkText))
-                    }
+            } catch (t: Throwable) {
+                emit(
+                    GeminiStreamEvent.Error(
+                        t.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: "Ошибка сети при обращении к Gemini API"
+                    )
+                )
+                return@flow
+            }
+
+            if (result.statusCode == 504) {
+                if (attempt < maxRetries) {
+                    val retrySec = (retryDelayMs / 1000L).coerceAtLeast(1L)
+                    emit(
+                        GeminiStreamEvent.StatusNotice(
+                            "Error 504: Модель сейчас используется слишком часто (высокая нагрузка / таймаут шлюза). Повтор через $retrySec секунд… (${attempt + 1}/$maxRetries)"
+                        )
+                    )
+                    delay(retryDelayMs)
+                    attempt++
+                    continue
+                } else {
+                    emit(
+                        GeminiStreamEvent.Error(
+                            "Error 504: Модель сейчас перегружена (высокая нагрузка) после $maxRetries попыток повтора. Попробуйте чуть позже."
+                        )
+                    )
+                    return@flow
                 }
             }
 
-            if (!receivedAnyText) {
+            if (result.statusCode !in 200..299) {
+                emit(GeminiStreamEvent.Error(parseApiErrorMessage(result.statusCode, result.errorBody)))
+                return@flow
+            }
+
+            if (!receivedAnyOutput) {
                 emit(GeminiStreamEvent.Error("Модель вернула пустой ответ. Попробуйте переформулировать запрос."))
             } else {
                 emit(GeminiStreamEvent.Completed)
             }
-        } catch (t: Throwable) {
-            emit(
-                GeminiStreamEvent.Error(
-                    t.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "Ошибка сети при обращении к Gemini API"
-                )
-            )
-        } finally {
-            connection?.disconnect()
+            return@flow
         }
-    }.flowOn(Dispatchers.IO)
+    }
+
+    private fun requiresFilesApiUpload(att: ChatAttachment): Boolean {
+        if (att.isVideo) return true
+        val localSize = att.localPath?.let { File(it).takeIf(File::exists)?.length() } ?: att.sizeBytes
+        return localSize > INLINE_BYTE_THRESHOLD || att.base64Data.isBlank()
+    }
+
+    private suspend fun uploadAttachmentToFilesApi(
+        apiKey: String,
+        att: ChatAttachment
+    ): UploadedGeminiFile? {
+        val localFile = att.localPath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
+        val bytesFallback = if (localFile == null && att.base64Data.isNotBlank()) {
+            runCatching { Base64.decode(att.base64Data, Base64.DEFAULT) }.getOrNull()
+        } else {
+            null
+        }
+        val contentLength = localFile?.length() ?: bytesFallback?.size?.toLong() ?: return null
+        val mime = att.mimeType.ifBlank { if (att.isVideo) "video/mp4" else "application/octet-stream" }
+
+        // Step 1: Initiate resumable upload
+        val startMetaJson = JSONObject()
+            .put("file", JSONObject().put("display_name", att.fileName))
+            .toString()
+
+        val startReq = Request.Builder()
+            .url(UPLOAD_BASE_URL)
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("X-Goog-Upload-Protocol", "resumable")
+            .addHeader("X-Goog-Upload-Command", "start")
+            .addHeader("X-Goog-Upload-Header-Content-Length", contentLength.toString())
+            .addHeader("X-Goog-Upload-Header-Content-Type", mime)
+            .post(startMetaJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val uploadUrl = uploadHttpClient.newCall(startReq).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            resp.header("X-Goog-Upload-URL")
+        } ?: return null
+
+        // Step 2: Upload bytes and finalize
+        val body = if (localFile != null) {
+            localFile.asRequestBody(mime.toMediaType())
+        } else {
+            bytesFallback!!.toRequestBody(mime.toMediaType())
+        }
+
+        val uploadReq = Request.Builder()
+            .url(uploadUrl)
+            .addHeader("X-Goog-Upload-Offset", "0")
+            .addHeader("X-Goog-Upload-Command", "upload, finalize")
+            .post(body)
+            .build()
+
+        val fileObj = uploadHttpClient.newCall(uploadReq).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string().orEmpty()
+            runCatching { JSONObject(raw).optJSONObject("file") ?: JSONObject(raw) }.getOrNull()
+        } ?: return null
+
+        var fileName = fileObj.optString("name")
+        var fileUri = fileObj.optString("uri")
+        var state = fileObj.optString("state", "ACTIVE")
+
+        // Step 3: Poll until video / large file finishes processing
+        var pollCount = 0
+        while (state.equals("PROCESSING", ignoreCase = true) && pollCount < 60 && fileName.isNotBlank()) {
+            delay(1_200L)
+            pollCount++
+            val pollReq = Request.Builder()
+                .url("$BASE_URL/$fileName")
+                .addHeader("x-goog-api-key", apiKey)
+                .get()
+                .build()
+            val polled = uploadHttpClient.newCall(pollReq).execute().use { resp ->
+                if (!resp.isSuccessful) null
+                else runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+            }
+            if (polled != null) {
+                val target = polled.optJSONObject("file") ?: polled
+                state = target.optString("state", state)
+                fileUri = target.optString("uri").ifBlank { fileUri }
+                fileName = target.optString("name").ifBlank { fileName }
+            }
+        }
+
+        if (state.equals("FAILED", ignoreCase = true) || fileUri.isBlank()) {
+            return null
+        }
+
+        return UploadedGeminiFile(
+            fileUri = fileUri,
+            mimeType = mime,
+            isVideo = att.isVideo
+        )
+    }
 
     private fun streamLiveWebSocket(
         apiKey: String,
         modelId: String,
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?,
+        latestAttachments: List<ChatAttachment>,
         systemInstruction: String,
-        thinkingLevel: ThinkingLevel
+        thinkingLevel: ThinkingLevel,
+        videoProcessingMode: VideoProcessingMode
     ): Flow<GeminiStreamEvent> = callbackFlow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -231,7 +480,8 @@ object GeminiApiClient {
         val clientContentJson = buildLiveClientContentPayload(
             history = history,
             latestUserText = latestUserText,
-            latestAttachment = latestAttachment
+            latestAttachments = latestAttachments,
+            videoProcessingMode = videoProcessingMode
         ).toString()
 
         val webSocket = wsClient.newWebSocket(
@@ -283,12 +533,15 @@ object GeminiApiClient {
                     if (parts != null) {
                         for (i in 0 until parts.length()) {
                             val part = parts.optJSONObject(i) ?: continue
-                            if (!part.optBoolean("thought", false)) {
-                                val text = part.optString("text", "")
-                                if (text.isNotEmpty() && transcriptText.isEmpty()) {
+                            val text = part.optString("text", "")
+                            if (part.optBoolean("thought", false)) {
+                                if (text.isNotEmpty()) {
                                     receivedAnyText.set(true)
-                                    trySend(GeminiStreamEvent.Delta(text))
+                                    trySend(GeminiStreamEvent.ThoughtDelta(text))
                                 }
+                            } else if (text.isNotEmpty() && transcriptText.isEmpty()) {
+                                receivedAnyText.set(true)
+                                trySend(GeminiStreamEvent.Delta(text))
                             }
                             val inlineData = part.optJSONObject("inlineData")
                             if (inlineData != null) {
@@ -399,13 +652,16 @@ object GeminiApiClient {
             )
             .put(
                 "thinkingConfig",
-                JSONObject().put("thinkingLevel", thinkingLevel)
+                JSONObject()
+                    .put("thinkingLevel", thinkingLevel)
+                    .put("includeThoughts", true)
             )
 
         val setup = JSONObject()
             .put("model", fullModelName)
             .put("generationConfig", generationConfig)
             .put("outputAudioTranscription", JSONObject())
+            .put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
 
         if (systemInstruction.isNotBlank()) {
             setup.put(
@@ -423,12 +679,16 @@ object GeminiApiClient {
     internal fun buildLiveClientContentPayload(
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?
+        latestAttachment: ChatAttachment? = null,
+        latestAttachments: List<ChatAttachment> = listOfNotNull(latestAttachment),
+        videoProcessingMode: VideoProcessingMode = VideoProcessingMode.NORMAL
     ): JSONObject {
         val turns = buildConversationContents(
             history = history,
             latestUserText = latestUserText,
-            latestAttachment = latestAttachment
+            latestAttachments = latestAttachments,
+            uploadedFiles = emptyMap(),
+            videoProcessingMode = videoProcessingMode
         )
         return JSONObject().put(
             "clientContent",
@@ -441,25 +701,52 @@ object GeminiApiClient {
     internal fun buildRequestPayload(
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?,
+        latestAttachment: ChatAttachment? = null,
+        latestAttachments: List<ChatAttachment> = listOfNotNull(latestAttachment),
+        uploadedFiles: Map<Int, UploadedGeminiFile> = emptyMap(),
         systemInstruction: String,
-        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH
+        thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH,
+        videoProcessingMode: VideoProcessingMode = VideoProcessingMode.NORMAL,
+        enableGoogleSearch: Boolean = true,
+        enableUrlContext: Boolean = true,
+        enableCodeExecution: Boolean = true,
+        includeThoughts: Boolean = true
     ): JSONObject {
         val contents = buildConversationContents(
             history = history,
             latestUserText = latestUserText,
-            latestAttachment = latestAttachment
+            latestAttachments = latestAttachments,
+            uploadedFiles = uploadedFiles,
+            videoProcessingMode = videoProcessingMode
         )
+
+        val thinkingConfig = JSONObject()
+            .put("thinkingLevel", thinkingLevel.apiValue)
+        if (includeThoughts) {
+            thinkingConfig.put("includeThoughts", true)
+        }
 
         val root = JSONObject()
             .put("contents", contents)
             .put(
                 "generationConfig",
-                JSONObject().put(
-                    "thinkingConfig",
-                    JSONObject().put("thinkingLevel", thinkingLevel.apiValue)
-                )
+                JSONObject().put("thinkingConfig", thinkingConfig)
             )
+
+        val tools = JSONArray()
+        if (enableGoogleSearch) {
+            tools.put(JSONObject().put("googleSearch", JSONObject()))
+        }
+        if (enableUrlContext) {
+            tools.put(JSONObject().put("urlContext", JSONObject()))
+        }
+        if (enableCodeExecution) {
+            tools.put(JSONObject().put("codeExecution", JSONObject()))
+        }
+        if (tools.length() > 0) {
+            root.put("tools", tools)
+        }
+
         if (systemInstruction.isNotBlank()) {
             root.put(
                 "systemInstruction",
@@ -475,7 +762,9 @@ object GeminiApiClient {
     private fun buildConversationContents(
         history: List<ChatMessage>,
         latestUserText: String,
-        latestAttachment: ChatAttachment?
+        latestAttachments: List<ChatAttachment>,
+        uploadedFiles: Map<Int, UploadedGeminiFile>,
+        videoProcessingMode: VideoProcessingMode
     ): JSONArray {
         val contents = JSONArray()
 
@@ -492,37 +781,66 @@ object GeminiApiClient {
         }
 
         val currentParts = JSONArray()
-        if (latestAttachment != null) {
-            if (latestAttachment.isImage) {
-                currentParts.put(
-                    JSONObject().put(
-                        "inlineData",
+        latestAttachments.forEachIndexed { idx, att ->
+            val uploaded = uploadedFiles[idx]
+            when {
+                uploaded != null -> {
+                    val partObj = JSONObject().put(
+                        "fileData",
                         JSONObject()
-                            .put("mimeType", latestAttachment.mimeType)
-                            .put("data", latestAttachment.base64Data)
+                            .put("mimeType", uploaded.mimeType)
+                            .put("fileUri", uploaded.fileUri)
                     )
-                )
-            } else {
-                val decodedText = runCatching {
-                    String(
-                        Base64.decode(latestAttachment.base64Data, Base64.DEFAULT),
-                        Charsets.UTF_8
-                    )
-                }.getOrNull()
-                if (!decodedText.isNullOrBlank()) {
-                    currentParts.put(
-                        JSONObject().put(
-                            "text",
-                            "Прикреплённый файл (${latestAttachment.fileName}):\n```\n$decodedText\n```"
+                    if (uploaded.isVideo || att.isVideo) {
+                        partObj.put(
+                            "videoMetadata",
+                            JSONObject().put("mediaProcessing", videoProcessingMode.apiMediaProcessing)
                         )
-                    )
+                    }
+                    currentParts.put(partObj)
+                }
+
+                att.isImage || att.isVideo || att.isAudio -> {
+                    if (att.base64Data.isNotBlank()) {
+                        val partObj = JSONObject().put(
+                            "inlineData",
+                            JSONObject()
+                                .put("mimeType", att.mimeType)
+                                .put("data", att.base64Data)
+                        )
+                        if (att.isVideo) {
+                            partObj.put(
+                                "videoMetadata",
+                                JSONObject().put("mediaProcessing", videoProcessingMode.apiMediaProcessing)
+                            )
+                        }
+                        currentParts.put(partObj)
+                    }
+                }
+
+                else -> {
+                    val decodedText = runCatching {
+                        String(
+                            Base64.decode(att.base64Data, Base64.DEFAULT),
+                            Charsets.UTF_8
+                        )
+                    }.getOrNull()
+                    if (!decodedText.isNullOrBlank()) {
+                        currentParts.put(
+                            JSONObject().put(
+                                "text",
+                                "Прикреплённый файл (${att.fileName}):\n```\n$decodedText\n```"
+                            )
+                        )
+                    }
                 }
             }
         }
+
         if (latestUserText.isNotBlank()) {
             currentParts.put(JSONObject().put("text", latestUserText))
         } else if (currentParts.length() > 0) {
-            currentParts.put(JSONObject().put("text", "Проанализируй вложение."))
+            currentParts.put(JSONObject().put("text", "Проанализируй вложения."))
         }
 
         contents.put(
@@ -534,24 +852,122 @@ object GeminiApiClient {
         return contents
     }
 
-    internal fun extractTextFromChunk(rawJson: String): String? {
+    internal fun parseSseChunk(rawJson: String): ParsedSseChunk? {
         return runCatching {
             val json = JSONObject(rawJson)
             val candidates = json.optJSONArray("candidates") ?: return@runCatching null
             if (candidates.length() == 0) return@runCatching null
-            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return@runCatching null
-            val parts = content.optJSONArray("parts") ?: return@runCatching null
-            val sb = StringBuilder()
-            for (i in 0 until parts.length()) {
-                val part = parts.optJSONObject(i) ?: continue
-                if (!part.optBoolean("thought", false)) {
+            val firstCandidate = candidates.optJSONObject(0) ?: return@runCatching null
+            val content = firstCandidate.optJSONObject("content")
+            val parts = content?.optJSONArray("parts")
+
+            val textSb = StringBuilder()
+            val thoughtSb = StringBuilder()
+
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    val isThought = part.optBoolean("thought", false)
+
                     val txt = part.optString("text", "")
-                    if (txt.isNotEmpty()) sb.append(txt)
+                    if (txt.isNotEmpty()) {
+                        if (isThought) {
+                            thoughtSb.append(txt)
+                        } else {
+                            textSb.append(txt)
+                        }
+                    }
+
+                    val execCode = part.optJSONObject("executableCode")
+                    if (execCode != null) {
+                        val lang = execCode.optString("language", "python").lowercase()
+                        val code = execCode.optString("code", "").trimEnd()
+                        if (code.isNotEmpty()) {
+                            if (textSb.isNotEmpty() && !textSb.endsWith("\n")) textSb.append('\n')
+                            textSb.append("\n```").append(lang).append('\n').append(code).append("\n```\n")
+                        }
+                    }
+
+                    val execResult = part.optJSONObject("codeExecutionResult")
+                    if (execResult != null) {
+                        val outcome = execResult.optString("outcome", "OUTCOME_OK")
+                        val output = execResult.optString("output", "").trimEnd()
+                        val outcomeLabel = when (outcome) {
+                            "OUTCOME_OK" -> "Код выполнен"
+                            "OUTCOME_FAILED" -> "Ошибка выполнения кода"
+                            "OUTCOME_DEADLINE_EXCEEDED" -> "Превышено время выполнения"
+                            else -> outcome
+                        }
+                        if (textSb.isNotEmpty() && !textSb.endsWith("\n")) textSb.append('\n')
+                        if (output.isNotEmpty()) {
+                            textSb.append("\n> **$outcomeLabel:**\n```text\n").append(output).append("\n```\n")
+                        } else {
+                            textSb.append("\n> **$outcomeLabel**\n")
+                        }
+                    }
                 }
             }
-            sb.toString().takeIf { it.isNotEmpty() }
+
+            val queries = mutableListOf<String>()
+            val sources = mutableListOf<GroundingSource>()
+
+            val groundingMeta = firstCandidate.optJSONObject("groundingMetadata")
+            if (groundingMeta != null) {
+                val webQueries = groundingMeta.optJSONArray("webSearchQueries")
+                if (webQueries != null) {
+                    for (q in 0 until webQueries.length()) {
+                        val query = webQueries.optString(q).trim()
+                        if (query.isNotEmpty()) queries += query
+                    }
+                }
+                val chunks = groundingMeta.optJSONArray("groundingChunks")
+                if (chunks != null) {
+                    for (c in 0 until chunks.length()) {
+                        val web = chunks.optJSONObject(c)?.optJSONObject("web") ?: continue
+                        val url = web.optString("uri").trim()
+                        if (url.isNotEmpty()) {
+                            val title = web.optString("title").trim().ifBlank { url }
+                            sources += GroundingSource(title = title, url = url, isUrlContext = false)
+                        }
+                    }
+                }
+            }
+
+            val urlContextMeta = firstCandidate.optJSONObject("urlContextMetadata")
+            val urlMetadataArr = urlContextMeta?.optJSONArray("urlMetadata")
+            if (urlMetadataArr != null) {
+                for (u in 0 until urlMetadataArr.length()) {
+                    val item = urlMetadataArr.optJSONObject(u) ?: continue
+                    val retrievedUrl = item.optString("retrievedUrl").trim()
+                    if (retrievedUrl.isNotEmpty()) {
+                        val status = item.optString("urlRetrievalStatus")
+                        val label = if (status.contains("SUCCESS", ignoreCase = true) || status.isBlank()) {
+                            retrievedUrl
+                        } else {
+                            "$retrievedUrl ($status)"
+                        }
+                        sources += GroundingSource(title = label, url = retrievedUrl, isUrlContext = true)
+                    }
+                }
+            }
+
+            val textOut = textSb.toString().takeIf { it.isNotEmpty() }
+            val thoughtOut = thoughtSb.toString().takeIf { it.isNotEmpty() }
+            if (textOut == null && thoughtOut == null && queries.isEmpty() && sources.isEmpty()) {
+                null
+            } else {
+                ParsedSseChunk(
+                    textDelta = textOut,
+                    thoughtDelta = thoughtOut,
+                    searchQueries = queries,
+                    groundingSources = sources
+                )
+            }
         }.getOrNull()
     }
+
+    internal fun extractTextFromChunk(rawJson: String): String? =
+        parseSseChunk(rawJson)?.textDelta
 
     private fun parseApiErrorMessage(statusCode: Int, rawBody: String): String {
         val apiMessage = runCatching {
@@ -565,6 +981,8 @@ object GeminiApiClient {
                 "Доступ отклонён ($statusCode). Проверьте валидность API-ключа в aistudio.google.com/apikey."
             statusCode == 429 ->
                 "Превышен лимит запросов (429). Подождите немного или переключитесь на бесплатную модель 4 Hydrogen."
+            statusCode == 504 ->
+                "Error 504: Модель сейчас перегружена (высокая нагрузка / таймаут шлюза)."
             apiMessage != null -> "Ошибка Gemini API ($statusCode): $apiMessage"
             else -> "Ошибка Gemini API (HTTP $statusCode)"
         }

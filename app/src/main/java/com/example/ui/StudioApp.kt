@@ -55,6 +55,7 @@ import com.example.export.ExportedDocument
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
+import com.example.ui.screens.ArenaChatScreen
 import com.example.ui.screens.GeminiChatScreen
 import com.example.ui.screens.PromptHelperScreen
 import com.example.ui.screens.SectionsScreen
@@ -129,7 +130,7 @@ fun StudioApp(
 
     val handleBack = uiState.isZenMode ||
         uiState.isFindBarOpen ||
-        (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
+        uiState.isTopBarExpanded ||
         uiState.activeTab != StudioTab.STUDIO ||
         (uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack)
 
@@ -137,8 +138,9 @@ fun StudioApp(
         when {
             uiState.isZenMode -> viewModel.setZenMode(false)
             uiState.isFindBarOpen -> viewModel.closeFindBar()
+            uiState.isTopBarExpanded && (uiState.activeTab == StudioTab.STUDIO || uiState.activeTab == StudioTab.ARENA) ->
+                viewModel.setTopBarExpanded(false)
             uiState.activeTab != StudioTab.STUDIO -> viewModel.selectTab(StudioTab.STUDIO)
-            uiState.isTopBarExpanded -> viewModel.setTopBarExpanded(false)
             uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack ->
                 viewModel.webViewController.goBack()
         }
@@ -155,7 +157,8 @@ fun StudioApp(
         topBar = {
             if (!uiState.isZenMode) {
                 StudioTopBar(
-                    isExpanded = uiState.isTopBarExpanded || uiState.activeTab != StudioTab.STUDIO,
+                    isExpanded = uiState.isTopBarExpanded ||
+                        (uiState.activeTab != StudioTab.STUDIO && uiState.activeTab != StudioTab.ARENA),
                     activeTab = uiState.activeTab,
                     activeWorkspaceMode = uiState.activeWorkspaceMode,
                     currentUrl = uiState.currentUrl,
@@ -170,7 +173,7 @@ fun StudioApp(
                     findActiveMatch = uiState.findActiveMatch,
                     findTotalMatches = uiState.findTotalMatches,
                     onToggleExpanded = {
-                        if (uiState.activeTab != StudioTab.STUDIO) {
+                        if (uiState.activeTab != StudioTab.STUDIO && uiState.activeTab != StudioTab.ARENA) {
                             viewModel.selectTab(StudioTab.STUDIO)
                         } else {
                             viewModel.toggleTopBarExpanded()
@@ -235,20 +238,26 @@ fun StudioApp(
                     )
                 }
 
-                // Gemini App mode (native API-key chat, edge drawer history, & Build preview)
+                // Gemini App mode (native API-key chat, edge drawer history, multimodal & tools)
                 if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
                     GeminiChatScreen(
                         apiKey = uiState.preferences.geminiApiKey,
                         selectedModelId = uiState.preferences.selectedModelId,
                         thinkingLevel = uiState.preferences.thinkingLevel,
+                        videoProcessingMode = uiState.preferences.videoProcessingMode,
+                        googleSearchEnabled = uiState.preferences.googleSearchEnabled,
+                        urlContextEnabled = uiState.preferences.urlContextEnabled,
+                        codeExecutionEnabled = uiState.preferences.codeExecutionEnabled,
+                        showThinkingInChat = uiState.preferences.showThinkingInChat,
                         customSystemInstruction = uiState.preferences.customSystemInstruction,
                         messages = uiState.chatMessages,
                         chatSessions = uiState.chatSessions,
                         activeChatId = uiState.activeChatId,
                         hasOpenedWebStudio = uiState.hasOpenedWebStudio,
                         composerText = uiState.composerText,
-                        pendingAttachment = uiState.pendingAttachment,
+                        pendingAttachments = uiState.pendingAttachments,
                         isStreaming = uiState.isStreaming,
+                        statusNotice = uiState.statusNotice,
                         onComposerChange = viewModel::updateComposerText,
                         onSendMessage = viewModel::sendGeminiMessage,
                         onStopStreaming = viewModel::stopStreaming,
@@ -256,6 +265,11 @@ fun StudioApp(
                         onRegenerateLast = viewModel::regenerateLastResponse,
                         onSelectModel = viewModel::setSelectedModelId,
                         onSelectThinkingLevel = viewModel::setThinkingLevel,
+                        onSelectVideoProcessingMode = viewModel::setVideoProcessingMode,
+                        onToggleGoogleSearch = viewModel::setGoogleSearchEnabled,
+                        onToggleUrlContext = viewModel::setUrlContextEnabled,
+                        onToggleCodeExecution = viewModel::setCodeExecutionEnabled,
+                        onToggleShowThinking = viewModel::setShowThinkingInChat,
                         onSaveApiKey = { key ->
                             viewModel.setGeminiApiKey(key)
                             showMessage(
@@ -264,7 +278,8 @@ fun StudioApp(
                             )
                         },
                         onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
-                        onSelectAttachment = viewModel::setPendingAttachment,
+                        onAddAttachments = viewModel::addAttachments,
+                        onRemoveAttachment = viewModel::removeAttachment,
                         onApplyStarterPrompt = viewModel::applyStarterPrompt,
                         onSelectSession = viewModel::selectChatSession,
                         onDeleteSession = viewModel::deleteChatSession,
@@ -287,6 +302,7 @@ fun StudioApp(
                         onSwitchToWebStudio = { url ->
                             viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
                         },
+                        onOpenUrl = viewModel::openUrl,
                         onCopyText = { text -> copyToClipboard(text) },
                         onExportDocument = ::saveAndOpenDocument,
                         onShowMessage = ::showMessage
@@ -312,6 +328,35 @@ fun StudioApp(
                     color = MaterialTheme.colorScheme.background
                 ) {
                     when (uiState.activeTab) {
+                        StudioTab.ARENA -> ArenaChatScreen(
+                            arenaApiKey = uiState.preferences.arenaApiKey,
+                            arenaModelId = uiState.preferences.arenaModelId,
+                            messages = uiState.arenaMessages,
+                            composerText = uiState.arenaComposerText,
+                            pendingAttachments = uiState.arenaPendingAttachments,
+                            isStreaming = uiState.isArenaStreaming,
+                            statusNotice = uiState.arenaStatusNotice,
+                            onComposerChange = viewModel::updateArenaComposerText,
+                            onSendMessage = viewModel::sendArenaMessage,
+                            onStopStreaming = viewModel::stopArenaStreaming,
+                            onNewChat = viewModel::startNewArenaChat,
+                            onRegenerateLast = viewModel::regenerateLastArenaResponse,
+                            onSaveArenaApiKey = { key ->
+                                viewModel.setArenaApiKey(key)
+                                showMessage(
+                                    if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
+                                    else context.getString(R.string.msg_api_key_cleared)
+                                )
+                            },
+                            onSaveArenaModelId = viewModel::setArenaModelId,
+                            onAddAttachments = viewModel::addArenaAttachments,
+                            onRemoveAttachment = viewModel::removeArenaAttachment,
+                            onOpenPlatformPage = {
+                                viewModel.openUrl(StudioCatalog.ARENA_PLATFORM_URL)
+                            },
+                            onCopyText = { text -> copyToClipboard(text) },
+                            onShowMessage = ::showMessage
+                        )
                         StudioTab.SECTIONS -> SectionsScreen(
                             currentUrl = uiState.currentUrl,
                             recentPages = uiState.recentPages,
@@ -355,6 +400,11 @@ fun StudioApp(
                             },
                             onSelectModelId = viewModel::setSelectedModelId,
                             onSelectThinkingLevel = viewModel::setThinkingLevel,
+                            onSelectVideoProcessingMode = viewModel::setVideoProcessingMode,
+                            onToggleGoogleSearch = viewModel::setGoogleSearchEnabled,
+                            onToggleUrlContext = viewModel::setUrlContextEnabled,
+                            onToggleCodeExecution = viewModel::setCodeExecutionEnabled,
+                            onToggleShowThinking = viewModel::setShowThinkingInChat,
                             onOpenGetApiKeyPage = {
                                 viewModel.openUrl(StudioCatalog.API_KEY_URL)
                             },

@@ -3,6 +3,8 @@ package com.example.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ArenaApiClient
+import com.example.data.ArenaStreamEvent
 import com.example.data.ChatHistoryImporter
 import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
@@ -11,6 +13,7 @@ import com.example.data.SettingsRepository
 import com.example.data.StudioPreferences
 import com.example.model.AppThemeMode
 import com.example.model.ChatAttachment
+import com.example.model.ChatAttachmentMeta
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
@@ -18,6 +21,7 @@ import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import com.example.model.VisitedPage
 import com.example.ui.webview.StudioWebViewController
 import kotlinx.coroutines.Job
@@ -55,9 +59,15 @@ data class StudioUiState(
     val activeChatId: String = UUID.randomUUID().toString(),
     val hasOpenedWebStudio: Boolean = false,
     val composerText: String = "",
-    val pendingAttachment: ChatAttachment? = null,
+    val pendingAttachments: List<ChatAttachment> = emptyList(),
     val isStreaming: Boolean = false,
+    val statusNotice: String? = null,
     val isBuildMode: Boolean = false,
+    val arenaMessages: List<ChatMessage> = emptyList(),
+    val arenaComposerText: String = "",
+    val arenaPendingAttachments: List<ChatAttachment> = emptyList(),
+    val isArenaStreaming: Boolean = false,
+    val arenaStatusNotice: String? = null,
     val isInitialized: Boolean = false
 )
 
@@ -68,7 +78,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val webViewController = StudioWebViewController()
 
     private var activeStreamJob: Job? = null
-    private var lastUserAttachment: ChatAttachment? = null
+    private var lastUserAttachments: List<ChatAttachment> = emptyList()
+
+    private var activeArenaStreamJob: Job? = null
+    private var lastArenaUserAttachments: List<ChatAttachment> = emptyList()
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -77,6 +90,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val initialPrefs = settingsRepository.preferencesFlow.first()
             val savedSessions = chatHistoryRepository.loadSessions()
+            val savedArenaMessages = chatHistoryRepository.loadArenaMessages()
             val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
 
             _uiState.update {
@@ -85,6 +99,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
                     hasOpenedWebStudio = false,
                     chatSessions = savedSessions,
+                    arenaMessages = savedArenaMessages,
                     initialUrl = startUrl,
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
@@ -109,7 +124,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 activeTab = tab,
-                isTopBarExpanded = tab != StudioTab.STUDIO
+                isTopBarExpanded = tab != StudioTab.STUDIO && tab != StudioTab.ARENA
             )
         }
     }
@@ -171,8 +186,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(composerText = text) }
     }
 
-    fun setPendingAttachment(attachment: ChatAttachment?) {
-        _uiState.update { it.copy(pendingAttachment = attachment) }
+    fun addAttachments(attachments: List<ChatAttachment>) {
+        if (attachments.isEmpty()) return
+        _uiState.update { state ->
+            val merged = (state.pendingAttachments + attachments)
+                .take(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
+            state.copy(pendingAttachments = merged)
+        }
+    }
+
+    fun removeAttachment(index: Int) {
+        _uiState.update { state ->
+            if (index !in state.pendingAttachments.indices) return@update state
+            val mutable = state.pendingAttachments.toMutableList()
+            mutable.removeAt(index)
+            state.copy(pendingAttachments = mutable)
+        }
     }
 
     fun setBuildMode(enabled: Boolean) {
@@ -193,14 +222,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startNewChat() {
         activeStreamJob?.cancel()
-        lastUserAttachment = null
+        lastUserAttachments = emptyList()
         _uiState.update {
             it.copy(
                 activeChatId = UUID.randomUUID().toString(),
                 chatMessages = emptyList(),
                 composerText = "",
-                pendingAttachment = null,
+                pendingAttachments = emptyList(),
                 isStreaming = false,
+                statusNotice = null,
                 isBuildMode = false
             )
         }
@@ -209,14 +239,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun selectChatSession(sessionId: String) {
         val target = _uiState.value.chatSessions.firstOrNull { it.id == sessionId } ?: return
         activeStreamJob?.cancel()
-        lastUserAttachment = null
+        lastUserAttachments = emptyList()
         _uiState.update {
             it.copy(
                 activeChatId = target.id,
                 chatMessages = target.messages,
                 composerText = "",
-                pendingAttachment = null,
+                pendingAttachments = emptyList(),
                 isStreaming = false,
+                statusNotice = null,
                 isBuildMode = false,
                 activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
                 activeTab = StudioTab.STUDIO,
@@ -238,7 +269,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chatSessions = filtered,
                     activeChatId = UUID.randomUUID().toString(),
                     chatMessages = emptyList(),
-                    isStreaming = false
+                    isStreaming = false,
+                    statusNotice = null
                 )
             } else {
                 state.copy(chatSessions = filtered)
@@ -262,7 +294,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (importedResults.isEmpty()) return emptyList()
 
         activeStreamJob?.cancel()
-        lastUserAttachment = null
+        lastUserAttachments = emptyList()
 
         val importedSessions = importedResults.map { it.session }
         val primarySession = importedSessions.first()
@@ -279,8 +311,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 chatSessions = updatedSessions,
                 isBuildMode = false,
                 isStreaming = false,
+                statusNotice = null,
                 composerText = "",
-                pendingAttachment = null,
+                pendingAttachments = emptyList(),
                 activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false
@@ -315,7 +348,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val updated = state.chatMessages.map { msg ->
                 if (msg.isStreaming) msg.copy(isStreaming = false) else msg
             }
-            state.copy(chatMessages = updated, isStreaming = false)
+            state.copy(
+                chatMessages = updated,
+                isStreaming = false,
+                statusNotice = null
+            )
         }
         persistActiveSession()
     }
@@ -324,18 +361,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.isStreaming) return
         val rawText = state.composerText.trim()
-        val attachment = state.pendingAttachment
-        if (rawText.isEmpty() && attachment == null) return
+        val attachments = state.pendingAttachments
+        if (rawText.isEmpty() && attachments.isEmpty()) return
 
-        val promptToSend = rawText.ifEmpty { "Проанализируй вложение." }
-        lastUserAttachment = attachment
+        val promptToSend = rawText.ifEmpty { "Проанализируй вложения." }
+        lastUserAttachments = attachments
         val historySnapshot = state.chatMessages
+
+        val attachmentMetas = attachments.map { att ->
+            ChatAttachmentMeta(
+                fileName = att.fileName,
+                mimeType = att.mimeType,
+                localPath = att.localPath,
+                isImage = att.isImage,
+                isVideo = att.isVideo,
+                isAudio = att.isAudio
+            )
+        }
 
         val userMessage = ChatMessage(
             id = UUID.randomUUID().toString(),
             role = ChatRole.USER,
             text = promptToSend,
-            attachmentName = attachment?.fileName,
+            attachmentName = attachments.firstOrNull()?.fileName,
+            attachments = attachmentMetas,
             isBuildMode = state.isBuildMode
         )
         val modelPlaceholderId = UUID.randomUUID().toString()
@@ -351,8 +400,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 chatMessages = it.chatMessages + userMessage + modelPlaceholder,
                 composerText = "",
-                pendingAttachment = null,
-                isStreaming = true
+                pendingAttachments = emptyList(),
+                isStreaming = true,
+                statusNotice = null
             )
         }
 
@@ -360,8 +410,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             modelPlaceholderId = modelPlaceholderId,
             history = historySnapshot,
             userText = promptToSend,
-            attachment = attachment,
-            isBuildMode = state.isBuildMode
+            attachments = attachments
         )
     }
 
@@ -385,7 +434,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 chatMessages = priorHistory + lastUserMsg + modelPlaceholder,
-                isStreaming = true
+                isStreaming = true,
+                statusNotice = null
             )
         }
 
@@ -393,8 +443,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             modelPlaceholderId = modelPlaceholderId,
             history = priorHistory,
             userText = lastUserMsg.text,
-            attachment = lastUserAttachment,
-            isBuildMode = lastUserMsg.isBuildMode
+            attachments = lastUserAttachments
         )
     }
 
@@ -402,8 +451,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         modelPlaceholderId: String,
         history: List<ChatMessage>,
         userText: String,
-        attachment: ChatAttachment?,
-        isBuildMode: Boolean
+        attachments: List<ChatAttachment>
     ) {
         val prefs = _uiState.value.preferences
         val combinedSystemInstruction = buildList {
@@ -422,9 +470,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 modelId = prefs.selectedModelId,
                 history = history,
                 latestUserText = userText,
-                latestAttachment = attachment,
+                latestAttachments = attachments,
                 systemInstruction = combinedSystemInstruction,
-                thinkingLevel = prefs.thinkingLevel
+                thinkingLevel = prefs.thinkingLevel,
+                videoProcessingMode = prefs.videoProcessingMode,
+                enableGoogleSearch = prefs.googleSearchEnabled,
+                enableUrlContext = prefs.urlContextEnabled,
+                enableCodeExecution = prefs.codeExecutionEnabled,
+                includeThoughts = prefs.showThinkingInChat
             ).collect { event ->
                 when (event) {
                     is GeminiStreamEvent.Delta -> {
@@ -436,7 +489,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     msg
                                 }
                             }
-                            current.copy(chatMessages = updated)
+                            current.copy(chatMessages = updated, statusNotice = null)
+                        }
+                    }
+                    is GeminiStreamEvent.ThoughtDelta -> {
+                        _uiState.update { current ->
+                            val updated = current.chatMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(thinkingText = msg.thinkingText + event.text)
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(chatMessages = updated, statusNotice = null)
+                        }
+                    }
+                    is GeminiStreamEvent.StatusNotice -> {
+                        _uiState.update { current ->
+                            current.copy(statusNotice = event.message)
+                        }
+                    }
+                    is GeminiStreamEvent.GroundingUpdate -> {
+                        _uiState.update { current ->
+                            val updated = current.chatMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(
+                                        searchQueries = event.queries,
+                                        groundingSources = event.sources
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(chatMessages = updated, statusNotice = null)
                         }
                     }
                     is GeminiStreamEvent.Error -> {
@@ -452,7 +537,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     msg
                                 }
                             }
-                            current.copy(chatMessages = updated, isStreaming = false)
+                            current.copy(
+                                chatMessages = updated,
+                                isStreaming = false,
+                                statusNotice = null
+                            )
                         }
                         persistActiveSession()
                     }
@@ -465,7 +554,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     msg
                                 }
                             }
-                            current.copy(chatMessages = updated, isStreaming = false)
+                            current.copy(
+                                chatMessages = updated,
+                                isStreaming = false,
+                                statusNotice = null
+                            )
                         }
                         persistActiveSession()
                     }
@@ -503,6 +596,248 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---------- Native Arena (Claude 5.5 High) ----------
+
+    fun updateArenaComposerText(text: String) {
+        _uiState.update { it.copy(arenaComposerText = text) }
+    }
+
+    fun addArenaAttachments(attachments: List<ChatAttachment>) {
+        if (attachments.isEmpty()) return
+        _uiState.update { state ->
+            val merged = (state.arenaPendingAttachments + attachments)
+                .take(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
+            state.copy(arenaPendingAttachments = merged)
+        }
+    }
+
+    fun removeArenaAttachment(index: Int) {
+        _uiState.update { state ->
+            if (index !in state.arenaPendingAttachments.indices) return@update state
+            val mutable = state.arenaPendingAttachments.toMutableList()
+            mutable.removeAt(index)
+            state.copy(arenaPendingAttachments = mutable)
+        }
+    }
+
+    fun startNewArenaChat() {
+        activeArenaStreamJob?.cancel()
+        lastArenaUserAttachments = emptyList()
+        _uiState.update {
+            it.copy(
+                arenaMessages = emptyList(),
+                arenaComposerText = "",
+                arenaPendingAttachments = emptyList(),
+                isArenaStreaming = false,
+                arenaStatusNotice = null
+            )
+        }
+        viewModelScope.launch {
+            chatHistoryRepository.saveArenaMessages(emptyList())
+        }
+    }
+
+    fun stopArenaStreaming() {
+        activeArenaStreamJob?.cancel()
+        activeArenaStreamJob = null
+        _uiState.update { state ->
+            val updated = state.arenaMessages.map { msg ->
+                if (msg.isStreaming) msg.copy(isStreaming = false) else msg
+            }
+            state.copy(
+                arenaMessages = updated,
+                isArenaStreaming = false,
+                arenaStatusNotice = null
+            )
+        }
+        persistArenaMessages()
+    }
+
+    fun sendArenaMessage() {
+        val state = _uiState.value
+        if (state.isArenaStreaming) return
+        val rawText = state.arenaComposerText.trim()
+        val attachments = state.arenaPendingAttachments
+        if (rawText.isEmpty() && attachments.isEmpty()) return
+
+        val promptToSend = rawText.ifEmpty { "Проанализируй изображение." }
+        lastArenaUserAttachments = attachments
+        val historySnapshot = state.arenaMessages
+
+        val attachmentMetas = attachments.map { att ->
+            ChatAttachmentMeta(
+                fileName = att.fileName,
+                mimeType = att.mimeType,
+                localPath = att.localPath,
+                isImage = att.isImage,
+                isVideo = att.isVideo,
+                isAudio = att.isAudio
+            )
+        }
+
+        val userMessage = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            role = ChatRole.USER,
+            text = promptToSend,
+            attachmentName = attachments.firstOrNull()?.fileName,
+            attachments = attachmentMetas
+        )
+        val modelPlaceholderId = UUID.randomUUID().toString()
+        val modelPlaceholder = ChatMessage(
+            id = modelPlaceholderId,
+            role = ChatRole.MODEL,
+            text = "",
+            isStreaming = true
+        )
+
+        _uiState.update {
+            it.copy(
+                arenaMessages = it.arenaMessages + userMessage + modelPlaceholder,
+                arenaComposerText = "",
+                arenaPendingAttachments = emptyList(),
+                isArenaStreaming = true,
+                arenaStatusNotice = null
+            )
+        }
+
+        launchArenaStream(
+            modelPlaceholderId = modelPlaceholderId,
+            history = historySnapshot,
+            userText = promptToSend,
+            attachments = attachments
+        )
+    }
+
+    fun regenerateLastArenaResponse() {
+        val state = _uiState.value
+        if (state.isArenaStreaming) return
+        val lastUserIdx = state.arenaMessages.indexOfLast { it.role == ChatRole.USER }
+        if (lastUserIdx < 0) return
+
+        val lastUserMsg = state.arenaMessages[lastUserIdx]
+        val priorHistory = state.arenaMessages.take(lastUserIdx)
+        val modelPlaceholderId = UUID.randomUUID().toString()
+        val modelPlaceholder = ChatMessage(
+            id = modelPlaceholderId,
+            role = ChatRole.MODEL,
+            text = "",
+            isStreaming = true
+        )
+
+        _uiState.update {
+            it.copy(
+                arenaMessages = priorHistory + lastUserMsg + modelPlaceholder,
+                isArenaStreaming = true,
+                arenaStatusNotice = null
+            )
+        }
+
+        launchArenaStream(
+            modelPlaceholderId = modelPlaceholderId,
+            history = priorHistory,
+            userText = lastUserMsg.text,
+            attachments = lastArenaUserAttachments
+        )
+    }
+
+    private fun launchArenaStream(
+        modelPlaceholderId: String,
+        history: List<ChatMessage>,
+        userText: String,
+        attachments: List<ChatAttachment>
+    ) {
+        val prefs = _uiState.value.preferences
+        activeArenaStreamJob?.cancel()
+        activeArenaStreamJob = viewModelScope.launch {
+            ArenaApiClient.streamChatCompletion(
+                apiKey = prefs.arenaApiKey,
+                modelId = prefs.arenaModelId,
+                history = history,
+                latestUserText = userText,
+                latestAttachments = attachments
+            ).collect { event ->
+                when (event) {
+                    is ArenaStreamEvent.Delta -> {
+                        _uiState.update { current ->
+                            val updated = current.arenaMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(text = msg.text + event.text)
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(arenaMessages = updated, arenaStatusNotice = null)
+                        }
+                    }
+                    is ArenaStreamEvent.ThoughtDelta -> {
+                        _uiState.update { current ->
+                            val updated = current.arenaMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(thinkingText = msg.thinkingText + event.text)
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(arenaMessages = updated, arenaStatusNotice = null)
+                        }
+                    }
+                    is ArenaStreamEvent.StatusNotice -> {
+                        _uiState.update { current ->
+                            current.copy(arenaStatusNotice = event.message)
+                        }
+                    }
+                    is ArenaStreamEvent.Error -> {
+                        _uiState.update { current ->
+                            val updated = current.arenaMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(
+                                        text = if (msg.text.isBlank()) event.message else "${msg.text}\n\n${event.message}",
+                                        isStreaming = false,
+                                        isError = true
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(
+                                arenaMessages = updated,
+                                isArenaStreaming = false,
+                                arenaStatusNotice = null
+                            )
+                        }
+                        persistArenaMessages()
+                    }
+                    is ArenaStreamEvent.Completed -> {
+                        _uiState.update { current ->
+                            val updated = current.arenaMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(isStreaming = false)
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(
+                                arenaMessages = updated,
+                                isArenaStreaming = false,
+                                arenaStatusNotice = null
+                            )
+                        }
+                        persistArenaMessages()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistArenaMessages() {
+        val clean = _uiState.value.arenaMessages.map { it.copy(isStreaming = false) }
+        viewModelScope.launch {
+            chatHistoryRepository.saveArenaMessages(clean)
+        }
+    }
+
+    // ---------- Settings & Preferences ----------
+
     fun setGeminiApiKey(apiKey: String) {
         viewModelScope.launch { settingsRepository.setGeminiApiKey(apiKey) }
     }
@@ -514,6 +849,42 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setThinkingLevel(level: ThinkingLevel) {
         _uiState.update { it.copy(preferences = it.preferences.copy(thinkingLevel = level)) }
         viewModelScope.launch { settingsRepository.setThinkingLevel(level) }
+    }
+
+    fun setVideoProcessingMode(mode: VideoProcessingMode) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(videoProcessingMode = mode)) }
+        viewModelScope.launch { settingsRepository.setVideoProcessingMode(mode) }
+    }
+
+    fun setGoogleSearchEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(googleSearchEnabled = enabled)) }
+        viewModelScope.launch { settingsRepository.setGoogleSearchEnabled(enabled) }
+    }
+
+    fun setUrlContextEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(urlContextEnabled = enabled)) }
+        viewModelScope.launch { settingsRepository.setUrlContextEnabled(enabled) }
+    }
+
+    fun setCodeExecutionEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(codeExecutionEnabled = enabled)) }
+        viewModelScope.launch { settingsRepository.setCodeExecutionEnabled(enabled) }
+    }
+
+    fun setShowThinkingInChat(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(showThinkingInChat = enabled)) }
+        viewModelScope.launch { settingsRepository.setShowThinkingInChat(enabled) }
+    }
+
+    fun setArenaApiKey(apiKey: String) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(arenaApiKey = apiKey.trim())) }
+        viewModelScope.launch { settingsRepository.setArenaApiKey(apiKey) }
+    }
+
+    fun setArenaModelId(modelId: String) {
+        val clean = modelId.trim().ifBlank { StudioCatalog.ARENA_CLAUDE_MODEL_ID }
+        _uiState.update { it.copy(preferences = it.preferences.copy(arenaModelId = clean)) }
+        viewModelScope.launch { settingsRepository.setArenaModelId(clean) }
     }
 
     fun setCustomSystemInstruction(instruction: String) {

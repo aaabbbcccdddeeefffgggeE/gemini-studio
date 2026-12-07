@@ -3,6 +3,7 @@
 
     <!-- Navigation Tabs -->
     <string name="nav_studio">AI</string>
+    <string name="nav_arena">Arena</string>
     <string name="nav_sections">Разделы</string>
     <string name="nav_prompts">Промпты</string>
     <string name="nav_tools">Утилиты</string>
@@ -29,15 +30,40 @@
     <string name="gemini_suggestions_header">Попробуйте прямо сейчас</string>
     <string name="gemini_thinking">Gemini думает…</string>
     <string name="gemini_live_thinking">Live Extended Thinking (звук + текст)…</string>
+    <string name="gemini_uploading_media">Загрузка медиафайлов в Gemini…</string>
+    <string name="gemini_retry_504">Error 504: Модель сейчас перегружена (высокая нагрузка), повтор через 5 секунд…</string>
     <string name="badge_api_key_needed">Ключ API</string>
     <string name="action_configure_api_key">Настроить API-ключ</string>
     <string name="action_new_chat">Новый чат</string>
     <string name="action_send">Отправить</string>
     <string name="action_regenerate">Повторить ответ</string>
     <string name="action_attach">Прикрепить</string>
+    <string name="attach_media_multi">Фото и видео (до 10)</string>
+    <string name="attach_take_photo">Сделать фото (Камера)</string>
+    <string name="attach_record_audio">Записать аудио</string>
     <string name="attach_image">Фото (Галерея)</string>
     <string name="attach_file">Файл кода или текста</string>
     <string name="msg_attachment_error">Не удалось прочитать вложение</string>
+    <string name="msg_media_limit_reached">Можно прикрепить максимум 10 фото/видео к одному запросу</string>
+    <string name="msg_camera_denied">Доступ к камере отклонён</string>
+    <string name="msg_audio_record_error">Не удалось записать аудио</string>
+    <string name="recording_audio_label">Запись аудио</string>
+    <string name="cd_stop_recording">Прикрепить запись</string>
+    <string name="cd_cancel_recording">Отменить запись</string>
+    <string name="gemini_tools_title">Инструменты и видео</string>
+    <string name="gemini_video_mode_label">Режим видео</string>
+    <string name="tool_google_search">Google Search (поиск)</string>
+    <string name="tool_url_context">URL Context (чтение ссылок)</string>
+    <string name="tool_code_execution">Code Execution (Python)</string>
+    <string name="tool_show_thoughts">Показывать размышления</string>
+    <string name="thinking_drawer_label">Размышления модели</string>
+    <string name="sources_header_label">Источники</string>
+    <string name="arena_header_subtitle">Claude 5.5 High · platform.arena.ai</string>
+    <string name="arena_api_key_title">Arena API-ключ</string>
+    <string name="arena_api_key_where_steps">1. Откройте platform.arena.ai и войдите в аккаунт.\n2. Создайте API-ключ (API Keys) и вставьте его сюда.\nПримечание: веб-чат arena.ai бесплатный, но для вызова Claude 5.5 High через api.arena.ai обычно нужен баланс в workspace (стартовые кредиты привязаны к coding-router-preview).</string>
+    <string name="arena_input_placeholder">Спросите Claude 5.5 High…</string>
+    <string name="arena_thinking">Claude 5.5 High думает…</string>
+    <string name="arena_model_override_label">ID модели Arena API</string>
 
     <string name="api_key_dialog_title">Gemini API-ключ</string>
     <string name="api_key_card_title">Подключите ваш Gemini API-ключ</string>

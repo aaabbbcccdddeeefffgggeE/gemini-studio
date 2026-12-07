@@ -177,10 +177,10 @@ object ChatHistoryImporter {
             val now = System.currentTimeMillis()
             val pairMsgs = buildList {
                 if (promptText != null) {
-                    add(ChatMessage(UUID.randomUUID().toString(), ChatRole.USER, promptText, now))
+                    add(ChatMessage(id = UUID.randomUUID().toString(), role = ChatRole.USER, text = promptText, timestampMillis = now))
                 }
                 if (responseText != null) {
-                    add(ChatMessage(UUID.randomUUID().toString(), ChatRole.MODEL, responseText, now + 1))
+                    add(ChatMessage(id = UUID.randomUUID().toString(), role = ChatRole.MODEL, text = responseText, timestampMillis = now + 1))
                 }
             }
             if (pairMsgs.isNotEmpty()) {

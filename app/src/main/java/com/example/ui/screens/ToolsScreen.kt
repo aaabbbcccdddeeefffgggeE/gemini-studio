@@ -73,8 +73,8 @@ import com.example.R
 import com.example.data.StudioPreferences
 import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
-import com.example.model.StudioWorkspaceMode
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import com.example.ui.components.ApiKeySetupDialog
 import kotlin.math.roundToInt
 
@@ -84,6 +84,11 @@ fun ToolsScreen(
     onSaveApiKey: (String) -> Unit,
     onSelectModelId: (String) -> Unit,
     onSelectThinkingLevel: (ThinkingLevel) -> Unit,
+    onSelectVideoProcessingMode: (VideoProcessingMode) -> Unit,
+    onToggleGoogleSearch: (Boolean) -> Unit,
+    onToggleUrlContext: (Boolean) -> Unit,
+    onToggleCodeExecution: (Boolean) -> Unit,
+    onToggleShowThinking: (Boolean) -> Unit,
     onOpenGetApiKeyPage: () -> Unit,
     onDesktopModeChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
@@ -253,6 +258,59 @@ fun ToolsScreen(
                                     selected = preferences.thinkingLevel == level,
                                     onClick = { onSelectThinkingLevel(level) },
                                     label = { Text(level.label) }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = stringResource(R.string.gemini_video_mode_label),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(VideoProcessingMode.entries, key = { it.id }) { mode ->
+                                FilterChip(
+                                    selected = preferences.videoProcessingMode == mode,
+                                    onClick = { onSelectVideoProcessingMode(mode) },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = stringResource(R.string.gemini_tools_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            item {
+                                FilterChip(
+                                    selected = preferences.googleSearchEnabled,
+                                    onClick = { onToggleGoogleSearch(!preferences.googleSearchEnabled) },
+                                    label = { Text("Google Search") }
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = preferences.urlContextEnabled,
+                                    onClick = { onToggleUrlContext(!preferences.urlContextEnabled) },
+                                    label = { Text("URL Context") }
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = preferences.codeExecutionEnabled,
+                                    onClick = { onToggleCodeExecution(!preferences.codeExecutionEnabled) },
+                                    label = { Text("Code Execution") }
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = preferences.showThinkingInChat,
+                                    onClick = { onToggleShowThinking(!preferences.showThinkingInChat) },
+                                    label = { Text("Размышления") }
                                 )
                             }
                         }

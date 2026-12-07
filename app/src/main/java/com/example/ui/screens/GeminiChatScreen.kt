@@ -1,16 +1,16 @@
 package com.example.ui.screens
 
-import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
-import android.util.Base64
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,29 +38,37 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PermMedia
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,8 +80,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -84,6 +94,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -91,38 +102,55 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.export.ExportedDocument
 import com.example.model.ChatAttachment
+import com.example.model.ChatAttachmentMeta
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
 import com.example.model.StudioCatalog
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import com.example.ui.components.ApiKeySetupDialog
+import com.example.ui.components.AudioRecorderController
+import com.example.ui.components.DetectedExportModule
 import com.example.ui.components.GeminiEdgeDrawerSheet
 import com.example.ui.components.GeminiFormattedResponse
 import com.example.ui.components.GeminiTwoStarsIcon
+import com.example.ui.components.GroundingSourcesRow
 import com.example.ui.components.ImportHistoryDialog
+import com.example.ui.components.MediaAttachmentHelper
+import com.example.ui.components.MediaImagePreviewDialog
+import com.example.ui.components.PreviewImagePayload
 import com.example.ui.components.SystemInstructionDialog
+import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
-import kotlinx.coroutines.Dispatchers
+import com.example.ui.components.rememberAttachmentThumbnail
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun GeminiChatScreen(
     apiKey: String,
     selectedModelId: String,
     thinkingLevel: ThinkingLevel,
+    videoProcessingMode: VideoProcessingMode,
+    googleSearchEnabled: Boolean,
+    urlContextEnabled: Boolean,
+    codeExecutionEnabled: Boolean,
+    showThinkingInChat: Boolean,
     customSystemInstruction: String,
     messages: List<ChatMessage>,
     chatSessions: List<ChatSession>,
     activeChatId: String,
     hasOpenedWebStudio: Boolean,
     composerText: String,
-    pendingAttachment: ChatAttachment?,
+    pendingAttachments: List<ChatAttachment>,
     isStreaming: Boolean,
+    statusNotice: String?,
     onComposerChange: (String) -> Unit,
     onSendMessage: () -> Unit,
     onStopStreaming: () -> Unit,
@@ -130,15 +158,22 @@ fun GeminiChatScreen(
     onRegenerateLast: () -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThinkingLevel: (ThinkingLevel) -> Unit,
+    onSelectVideoProcessingMode: (VideoProcessingMode) -> Unit,
+    onToggleGoogleSearch: (Boolean) -> Unit,
+    onToggleUrlContext: (Boolean) -> Unit,
+    onToggleCodeExecution: (Boolean) -> Unit,
+    onToggleShowThinking: (Boolean) -> Unit,
     onSaveApiKey: (String) -> Unit,
     onSaveSystemInstruction: (String) -> Unit,
-    onSelectAttachment: (ChatAttachment?) -> Unit,
+    onAddAttachments: (List<ChatAttachment>) -> Unit,
+    onRemoveAttachment: (Int) -> Unit,
     onApplyStarterPrompt: (prompt: String) -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> List<ChatSession>,
     onImportFromWebStudio: () -> Unit,
     onSwitchToWebStudio: (url: String?) -> Unit,
+    onOpenUrl: (String) -> Unit,
     onCopyText: (String) -> Unit,
     onExportDocument: (ExportedDocument) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -151,10 +186,35 @@ fun GeminiChatScreen(
 
     var showModelMenu by remember { mutableStateOf(false) }
     var showThinkingMenu by remember { mutableStateOf(false) }
+    var showToolsMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showSystemDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var previewImagePayload by remember { mutableStateOf<PreviewImagePayload?>(null) }
+
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    val audioRecorder = remember(context) { AudioRecorderController(context) }
+    var isRecordingAudio by remember { mutableStateOf(false) }
+    var recordingSeconds by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(audioRecorder) {
+        onDispose {
+            if (isRecordingAudio) {
+                audioRecorder.cancelRecording()
+            }
+        }
+    }
+
+    LaunchedEffect(isRecordingAudio) {
+        if (isRecordingAudio) {
+            recordingSeconds = 0
+            while (isRecordingAudio) {
+                delay(1000L)
+                recordingSeconds++
+            }
+        }
+    }
 
     val selectedModel = remember(selectedModelId) { StudioCatalog.modelById(selectedModelId) }
     val effectiveThinkingLabel = remember(thinkingLevel, selectedModel) {
@@ -170,17 +230,27 @@ fun GeminiChatScreen(
         scope.launch { drawerState.close() }
     }
 
-    // Zero-permission Photo Picker per Google Play policy
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
+    // Zero-permission multi-visual media picker (up to 10 photos/videos)
+    val multiMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             scope.launch {
-                val attachment = readAttachmentFromUri(context, uri, forceImage = true)
-                if (attachment != null) {
-                    onSelectAttachment(attachment)
-                } else {
+                val loaded = uris.mapNotNull { uri ->
+                    MediaAttachmentHelper.readAttachmentFromUri(context, uri)
+                }
+                if (loaded.isEmpty()) {
                     onShowMessage(context.getString(R.string.msg_attachment_error))
+                } else {
+                    val remaining = StudioCatalog.MAX_MEDIA_ATTACHMENTS - pendingAttachments.size
+                    if (remaining <= 0) {
+                        onShowMessage(context.getString(R.string.msg_media_limit_reached))
+                    } else {
+                        if (loaded.size > remaining) {
+                            onShowMessage(context.getString(R.string.msg_media_limit_reached))
+                        }
+                        onAddAttachments(loaded.take(remaining))
+                    }
                 }
             }
         }
@@ -191,9 +261,13 @@ fun GeminiChatScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val attachment = readAttachmentFromUri(context, uri, forceImage = false)
-                if (attachment != null) {
-                    onSelectAttachment(attachment)
+                if (pendingAttachments.size >= StudioCatalog.MAX_MEDIA_ATTACHMENTS) {
+                    onShowMessage(context.getString(R.string.msg_media_limit_reached))
+                    return@launch
+                }
+                val att = MediaAttachmentHelper.readAttachmentFromUri(context, uri)
+                if (att != null) {
+                    onAddAttachments(listOf(att))
                 } else {
                     onShowMessage(context.getString(R.string.msg_attachment_error))
                 }
@@ -201,8 +275,96 @@ fun GeminiChatScreen(
         }
     }
 
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (saved && file != null) {
+            scope.launch {
+                val att = MediaAttachmentHelper.readCapturedCameraFile(context, file)
+                if (att != null) {
+                    if (pendingAttachments.size >= StudioCatalog.MAX_MEDIA_ATTACHMENTS) {
+                        onShowMessage(context.getString(R.string.msg_media_limit_reached))
+                    } else {
+                        onAddAttachments(listOf(att))
+                    }
+                } else {
+                    onShowMessage(context.getString(R.string.msg_attachment_error))
+                }
+            }
+        } else {
+            file?.delete()
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val (uri, file) = MediaAttachmentHelper.createCameraTempTarget(context)
+            pendingCameraFile = file
+            takePictureLauncher.launch(uri)
+        } else {
+            onShowMessage(context.getString(R.string.msg_camera_denied))
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (audioRecorder.startRecording()) {
+                isRecordingAudio = true
+            } else {
+                onShowMessage(context.getString(R.string.msg_audio_record_error))
+            }
+        } else {
+            onShowMessage(context.getString(R.string.msg_mic_denied))
+        }
+    }
+
+    fun launchCameraCapture() {
+        if (pendingAttachments.size >= StudioCatalog.MAX_MEDIA_ATTACHMENTS) {
+            onShowMessage(context.getString(R.string.msg_media_limit_reached))
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            val (uri, file) = MediaAttachmentHelper.createCameraTempTarget(context)
+            pendingCameraFile = file
+            takePictureLauncher.launch(uri)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun startAudioRecording() {
+        if (pendingAttachments.size >= StudioCatalog.MAX_MEDIA_ATTACHMENTS) {
+            onShowMessage(context.getString(R.string.msg_media_limit_reached))
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (audioRecorder.startRecording()) {
+                isRecordingAudio = true
+            } else {
+                onShowMessage(context.getString(R.string.msg_audio_record_error))
+            }
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val lastMessageLength = messages.lastOrNull()?.text?.length ?: 0
-    LaunchedEffect(messages.size, lastMessageLength) {
+    val lastThoughtLength = messages.lastOrNull()?.thinkingText?.length ?: 0
+    LaunchedEffect(messages.size, lastMessageLength, lastThoughtLength) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -223,508 +385,726 @@ fun GeminiChatScreen(
             )
         }
     ) {
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        // Sleek Gemini App Top Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
         ) {
+            // Sleek Gemini App Top Bar
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(
-                    onClick = { scope.launch { drawerState.open() } },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("gemini_menu_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Menu,
-                        contentDescription = stringResource(R.string.cd_expand_bar)
-                    )
+                    IconButton(
+                        onClick = { scope.launch { drawerState.open() } },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("gemini_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = stringResource(R.string.cd_expand_bar)
+                        )
+                    }
+
+                    Box {
+                        Surface(
+                            onClick = { showModelMenu = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.testTag("gemini_model_selector")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                GeminiTwoStarsIcon(size = 18.dp)
+                                Text(
+                                    text = "Gemini",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = selectedModel.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showModelMenu,
+                            onDismissRequest = { showModelMenu = false }
+                        ) {
+                            StudioCatalog.geminiModels.forEach { model ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Gemini ${model.label}",
+                                                    style = MaterialTheme.typography.titleSmall
+                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = model.badge,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = model.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    },
+                                    trailingIcon = if (model.id == selectedModelId) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        onSelectModel(model.id)
+                                        showModelMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
 
-                Box {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Surface(
-                        onClick = { showModelMenu = true },
+                        onClick = { showApiKeyDialog = true },
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.testTag("gemini_model_selector")
+                        color = if (hasApiKey) {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        modifier = Modifier.testTag("gemini_api_key_pill")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            GeminiTwoStarsIcon(size = 18.dp)
-                            Text(
-                                text = "Gemini",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = selectedModel.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (hasApiKey) {
+                                            MaterialTheme.colorScheme.secondary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        }
+                                    )
                             )
                             Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = stringResource(R.string.action_configure_api_key),
+                                modifier = Modifier.size(15.dp),
+                                tint = if (hasApiKey) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                }
                             )
+                            if (!hasApiKey) {
+                                Text(
+                                    text = stringResource(R.string.badge_api_key_needed),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
                         }
                     }
 
-                    DropdownMenu(
-                        expanded = showModelMenu,
-                        onDismissRequest = { showModelMenu = false }
+                    IconButton(
+                        onClick = onNewChat,
+                        enabled = messages.isNotEmpty() || composerText.isNotEmpty() || pendingAttachments.isNotEmpty(),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("gemini_new_chat_button")
                     ) {
-                        StudioCatalog.geminiModels.forEach { model ->
-                            DropdownMenuItem(
-                                text = {
-                                    Column {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Icon(
+                            imageVector = Icons.Rounded.EditNote,
+                            contentDescription = stringResource(R.string.action_new_chat)
+                        )
+                    }
+                }
+            }
+
+            // Main Body: Welcome Greeting or Chat History
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                if (messages.isEmpty()) {
+                    GeminiWelcomeView(
+                        hasApiKey = hasApiKey,
+                        onSaveInlineKey = onSaveApiKey,
+                        onOpenGetKeyPage = { onSwitchToWebStudio(StudioCatalog.API_KEY_URL) },
+                        onSelectStarter = onApplyStarterPrompt,
+                        onOpenApiKeyDialog = { showApiKeyDialog = true },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 780.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 780.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        items(messages, key = { it.id }) { msg ->
+                            if (msg.role == ChatRole.USER) {
+                                UserMessageBubble(
+                                    message = msg,
+                                    onPreviewImage = { previewImagePayload = it }
+                                )
+                            } else {
+                                val isLastModel = msg.id == messages.lastOrNull { it.role == ChatRole.MODEL }?.id
+                                ModelMessageBlock(
+                                    message = msg,
+                                    isLastModelMessage = isLastModel,
+                                    isStreaming = isStreaming,
+                                    isLiveModel = selectedModel.isLive,
+                                    statusNotice = if (isLastModel) statusNotice else null,
+                                    onCopy = onCopyText,
+                                    onRegenerate = onRegenerateLast,
+                                    onOpenSourceUrl = onOpenUrl,
+                                    onExportModule = { module ->
+                                        val doc = module.buildDocument()
+                                        if (doc != null) {
+                                            onExportDocument(doc)
+                                        } else {
+                                            onShowMessage(context.getString(R.string.msg_download_error))
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating Gemini Bottom Composer Pill
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(26.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    tonalElevation = 2.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 780.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        // Up to 10 pending media/file attachments with clickable image preview
+                        AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Вложения: ${pendingAttachments.size}/${StudioCatalog.MAX_MEDIA_ATTACHMENTS}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 2.dp)
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    pendingAttachments.forEachIndexed { index, att ->
+                                        ComposerAttachmentChip(
+                                            attachment = att,
+                                            onClickImage = {
+                                                previewImagePayload = PreviewImagePayload(
+                                                    title = att.fileName,
+                                                    localPath = att.localPath,
+                                                    base64Data = att.base64Data
+                                                )
+                                            },
+                                            onRemove = { onRemoveAttachment(index) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Audio recording indicator bar
+                        AnimatedVisibility(visible = isRecordingAudio) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("audio_recording_bar")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.error)
+                                        )
+                                        Text(
+                                            text = "${stringResource(R.string.recording_audio_label)} · ${formatDuration(recordingSeconds)}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        IconButton(
+                                            onClick = {
+                                                audioRecorder.cancelRecording()
+                                                isRecordingAudio = false
+                                            },
+                                            modifier = Modifier.size(32.dp)
                                         ) {
-                                            Text(
-                                                text = "Gemini ${model.label}",
-                                                style = MaterialTheme.typography.titleSmall
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = stringResource(R.string.cd_cancel_recording),
+                                                tint = MaterialTheme.colorScheme.onErrorContainer
                                             )
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.primaryContainer
-                                            ) {
-                                                Text(
-                                                    text = model.badge,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                scope.launch {
+                                                    isRecordingAudio = false
+                                                    val att = audioRecorder.stopAndCreateAttachment()
+                                                    if (att != null) {
+                                                        onAddAttachments(listOf(att))
+                                                    } else {
+                                                        onShowMessage(context.getString(R.string.msg_audio_record_error))
+                                                    }
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .testTag("audio_record_attach_button")
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = stringResource(R.string.cd_stop_recording),
+                                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                                    modifier = Modifier.size(18.dp)
                                                 )
                                             }
                                         }
-                                        Text(
-                                            text = model.description,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
                                     }
-                                },
-                                trailingIcon = if (model.id == selectedModelId) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                } else null,
-                                onClick = {
-                                    onSelectModel(model.id)
-                                    showModelMenu = false
                                 }
-                            )
+                            }
                         }
-                    }
-                }
-            }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Surface(
-                    onClick = { showApiKeyDialog = true },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (hasApiKey) {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    } else {
-                        MaterialTheme.colorScheme.primaryContainer
-                    },
-                    modifier = Modifier.testTag("gemini_api_key_pill")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (hasApiKey) {
-                                        MaterialTheme.colorScheme.secondary
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    }
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            if (composerText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.gemini_input_placeholder),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = stringResource(R.string.action_configure_api_key),
-                            modifier = Modifier.size(15.dp),
-                            tint = if (hasApiKey) {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.onPrimaryContainer
                             }
-                        )
-                        if (!hasApiKey) {
-                            Text(
-                                text = stringResource(R.string.badge_api_key_needed),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            BasicTextField(
+                                value = composerText,
+                                onValueChange = onComposerChange,
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                maxLines = 6,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gemini_composer_input")
                             )
                         }
-                    }
-                }
 
-                IconButton(
-                    onClick = onNewChat,
-                    enabled = messages.isNotEmpty() || composerText.isNotEmpty(),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("gemini_new_chat_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.EditNote,
-                        contentDescription = stringResource(R.string.action_new_chat)
-                    )
-                }
-            }
-        }
-
-        // Main Body: Welcome Greeting or Chat History
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            if (messages.isEmpty()) {
-                GeminiWelcomeView(
-                    hasApiKey = hasApiKey,
-                    onSaveInlineKey = onSaveApiKey,
-                    onOpenGetKeyPage = { onSwitchToWebStudio(StudioCatalog.API_KEY_URL) },
-                    onOpenImportHistory = { showImportDialog = true },
-                    onSelectStarter = onApplyStarterPrompt,
-                    onOpenApiKeyDialog = { showApiKeyDialog = true },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 780.dp)
-                )
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 780.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)
-                ) {
-                    items(messages, key = { it.id }) { msg ->
-                        if (msg.role == ChatRole.USER) {
-                            UserMessageBubble(message = msg)
-                        } else {
-                            ModelMessageBlock(
-                                message = msg,
-                                isLastModelMessage = msg.id == messages.lastOrNull { it.role == ChatRole.MODEL }?.id,
-                                isStreaming = isStreaming,
-                                isLiveModel = selectedModel.isLive,
-                                onCopy = onCopyText,
-                                onRegenerate = onRegenerateLast,
-                                onExportModule = { module ->
-                                    val doc = module.buildDocument()
-                                    if (doc != null) {
-                                        onExportDocument(doc)
-                                    } else {
-                                        onShowMessage(context.getString(R.string.msg_download_error))
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Floating Gemini Bottom Composer Pill
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant
-                ),
-                tonalElevation = 2.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 780.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AnimatedVisibility(visible = pendingAttachment != null) {
-                        pendingAttachment?.let { att ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (att.isImage) Icons.Rounded.Image else Icons.Rounded.AttachFile,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = att.fileName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
+                                Box {
                                     IconButton(
-                                        onClick = { onSelectAttachment(null) },
-                                        modifier = Modifier.size(20.dp)
+                                        onClick = { showAttachMenu = true },
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .testTag("gemini_attach_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = stringResource(R.string.action_close),
-                                            modifier = Modifier.size(14.dp)
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = stringResource(R.string.action_attach)
                                         )
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                    ) {
-                        if (composerText.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.gemini_input_placeholder),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        BasicTextField(
-                            value = composerText,
-                            onValueChange = onComposerChange,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            maxLines = 6,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("gemini_composer_input")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Box {
-                                IconButton(
-                                    onClick = { showAttachMenu = true },
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .testTag("gemini_attach_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = stringResource(R.string.action_attach)
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showAttachMenu,
-                                    onDismissRequest = { showAttachMenu = false }
-                                ) {
-                                    DropdownMenuItem(
-                                        leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
-                                        text = { Text(stringResource(R.string.attach_image)) },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            photoPickerLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
-                                        text = { Text(stringResource(R.string.attach_file)) },
-                                        onClick = {
-                                            showAttachMenu = false
-                                            documentPickerLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
-                                        }
-                                    )
-                                }
-                            }
-
-                            Box {
-                                AssistChip(
-                                    onClick = { showThinkingMenu = true },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Psychology,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    label = { Text(effectiveThinkingLabel) },
-                                    trailingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    },
-                                    modifier = Modifier.testTag("gemini_thinking_level_chip")
-                                )
-                                DropdownMenu(
-                                    expanded = showThinkingMenu,
-                                    onDismissRequest = { showThinkingMenu = false }
-                                ) {
-                                    ThinkingLevel.entries.forEach { level ->
-                                        val isCurrent = level == thinkingLevel
+                                    DropdownMenu(
+                                        expanded = showAttachMenu,
+                                        onDismissRequest = { showAttachMenu = false }
+                                    ) {
                                         DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = level.label,
-                                                            style = MaterialTheme.typography.titleSmall
-                                                        )
-                                                        if (level == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
-                                                            Text(
-                                                                text = stringResource(R.string.thinking_xhigh_note),
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                        }
-                                                    }
-                                                    Text(
-                                                        text = level.subtitle,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            },
-                                            trailingIcon = if (isCurrent) {
-                                                {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.CheckCircle,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            } else null,
+                                            leadingIcon = { Icon(Icons.Rounded.PermMedia, contentDescription = null) },
+                                            text = { Text(stringResource(R.string.attach_media_multi)) },
                                             onClick = {
-                                                onSelectThinkingLevel(level)
-                                                showThinkingMenu = false
+                                                showAttachMenu = false
+                                                multiMediaPickerLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                                )
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null) },
+                                            text = { Text(stringResource(R.string.attach_take_photo)) },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                launchCameraCapture()
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Rounded.Mic, contentDescription = null) },
+                                            text = { Text(stringResource(R.string.attach_record_audio)) },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                startAudioRecording()
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Rounded.AttachFile, contentDescription = null) },
+                                            text = { Text(stringResource(R.string.attach_file)) },
+                                            onClick = {
+                                                showAttachMenu = false
+                                                documentPickerLauncher.launch(arrayOf("text/*", "application/json", "audio/*", "*/*"))
                                             }
                                         )
                                     }
                                 }
-                            }
 
-                            IconButton(
-                                onClick = { showSystemDialog = true },
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .testTag("gemini_system_instruction_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Tune,
-                                    contentDescription = stringResource(R.string.system_instruction_title),
-                                    tint = if (customSystemInstruction.isNotBlank()) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-                            }
-                        }
-
-                        val canSend = composerText.isNotBlank() || pendingAttachment != null
-                        Surface(
-                            onClick = {
-                                if (isStreaming) {
-                                    onStopStreaming()
-                                } else if (canSend) {
-                                    onSendMessage()
+                                IconButton(
+                                    onClick = { launchCameraCapture() },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("gemini_camera_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CameraAlt,
+                                        contentDescription = stringResource(R.string.attach_take_photo),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp)
+                                    )
                                 }
-                            },
-                            shape = CircleShape,
-                            color = when {
-                                isStreaming -> MaterialTheme.colorScheme.errorContainer
-                                canSend -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
-                            modifier = Modifier
-                                .size(40.dp)
-                                .testTag("gemini_send_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isStreaming) {
-                                        Icons.Rounded.Stop
-                                    } else {
-                                        Icons.AutoMirrored.Rounded.Send
+
+                                IconButton(
+                                    onClick = {
+                                        if (isRecordingAudio) {
+                                            scope.launch {
+                                                isRecordingAudio = false
+                                                val att = audioRecorder.stopAndCreateAttachment()
+                                                if (att != null) onAddAttachments(listOf(att))
+                                            }
+                                        } else {
+                                            startAudioRecording()
+                                        }
                                     },
-                                    contentDescription = stringResource(
-                                        if (isStreaming) R.string.cd_stop else R.string.action_send
-                                    ),
-                                    tint = when {
-                                        isStreaming -> MaterialTheme.colorScheme.onErrorContainer
-                                        canSend -> MaterialTheme.colorScheme.onPrimary
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(19.dp)
-                                )
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("gemini_mic_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = stringResource(R.string.attach_record_audio),
+                                        tint = if (isRecordingAudio) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+
+                                Box {
+                                    AssistChip(
+                                        onClick = { showThinkingMenu = true },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Psychology,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        label = { Text(effectiveThinkingLabel) },
+                                        modifier = Modifier.testTag("gemini_thinking_level_chip")
+                                    )
+                                    DropdownMenu(
+                                        expanded = showThinkingMenu,
+                                        onDismissRequest = { showThinkingMenu = false }
+                                    ) {
+                                        ThinkingLevel.entries.forEach { level ->
+                                            val isCurrent = level == thinkingLevel
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                        ) {
+                                                            Text(level.label, style = MaterialTheme.typography.titleSmall)
+                                                            if (level == ThinkingLevel.XHIGH && !selectedModel.supportsXHighThinking) {
+                                                                Text(
+                                                                    text = stringResource(R.string.thinking_xhigh_note),
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                                )
+                                                            }
+                                                        }
+                                                        Text(
+                                                            text = level.subtitle,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                },
+                                                trailingIcon = if (isCurrent) {
+                                                    {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                } else null,
+                                                onClick = {
+                                                    onSelectThinkingLevel(level)
+                                                    showThinkingMenu = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Box {
+                                    AssistChip(
+                                        onClick = { showToolsMenu = true },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.VideoSettings,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp),
+                                                tint = if (videoProcessingMode == VideoProcessingMode.AGENTIC) {
+                                                    MaterialTheme.colorScheme.secondary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        },
+                                        label = { Text(videoProcessingMode.shortLabel) },
+                                        modifier = Modifier.testTag("gemini_tools_video_chip")
+                                    )
+                                    DropdownMenu(
+                                        expanded = showToolsMenu,
+                                        onDismissRequest = { showToolsMenu = false }
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.gemini_video_mode_label),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        )
+                                        VideoProcessingMode.entries.forEach { vMode ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(vMode.label, style = MaterialTheme.typography.titleSmall)
+                                                        Text(
+                                                            text = vMode.description,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                },
+                                                trailingIcon = if (videoProcessingMode == vMode) {
+                                                    {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                } else null,
+                                                onClick = {
+                                                    onSelectVideoProcessingMode(vMode)
+                                                }
+                                            )
+                                        }
+                                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                        Text(
+                                            text = stringResource(R.string.gemini_tools_title),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tool_google_search)) },
+                                            trailingIcon = {
+                                                Checkbox(checked = googleSearchEnabled, onCheckedChange = null)
+                                            },
+                                            onClick = { onToggleGoogleSearch(!googleSearchEnabled) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tool_url_context)) },
+                                            trailingIcon = {
+                                                Checkbox(checked = urlContextEnabled, onCheckedChange = null)
+                                            },
+                                            onClick = { onToggleUrlContext(!urlContextEnabled) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tool_code_execution)) },
+                                            trailingIcon = {
+                                                Checkbox(checked = codeExecutionEnabled, onCheckedChange = null)
+                                            },
+                                            onClick = { onToggleCodeExecution(!codeExecutionEnabled) }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tool_show_thoughts)) },
+                                            trailingIcon = {
+                                                Checkbox(checked = showThinkingInChat, onCheckedChange = null)
+                                            },
+                                            onClick = { onToggleShowThinking(!showThinkingInChat) }
+                                        )
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = { showSystemDialog = true },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("gemini_system_instruction_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tune,
+                                        contentDescription = stringResource(R.string.system_instruction_title),
+                                        tint = if (customSystemInstruction.isNotBlank()) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(6.dp))
+
+                            val canSend = composerText.isNotBlank() || pendingAttachments.isNotEmpty()
+                            Surface(
+                                onClick = {
+                                    if (isStreaming) {
+                                        onStopStreaming()
+                                    } else if (canSend) {
+                                        onSendMessage()
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = when {
+                                    isStreaming -> MaterialTheme.colorScheme.errorContainer
+                                    canSend -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .testTag("gemini_send_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isStreaming) {
+                                            Icons.Rounded.Stop
+                                        } else {
+                                            Icons.AutoMirrored.Rounded.Send
+                                        },
+                                        contentDescription = stringResource(
+                                            if (isStreaming) R.string.cd_stop else R.string.action_send
+                                        ),
+                                        tint = when {
+                                            isStreaming -> MaterialTheme.colorScheme.onErrorContainer
+                                            canSend -> MaterialTheme.colorScheme.onPrimary
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
     }
 
     if (showApiKeyDialog) {
@@ -774,6 +1154,109 @@ fun GeminiChatScreen(
             onDismiss = { showImportDialog = false }
         )
     }
+
+    previewImagePayload?.let { payload ->
+        MediaImagePreviewDialog(
+            payload = payload,
+            onDismiss = { previewImagePayload = null }
+        )
+    }
+}
+
+@Composable
+private fun ComposerAttachmentChip(
+    attachment: ChatAttachment,
+    onClickImage: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val thumb = rememberAttachmentThumbnail(
+        localPath = attachment.localPath,
+        base64Data = attachment.base64Data,
+        isVideo = attachment.isVideo
+    )
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Row(
+            modifier = Modifier.padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            when {
+                attachment.isImage && thumb != null -> {
+                    Image(
+                        bitmap = thumb,
+                        contentDescription = attachment.fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .clickable(onClick = onClickImage)
+                    )
+                }
+                attachment.isVideo -> {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = attachment.fileName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.PlayCircle,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                attachment.isAudio -> {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                else -> {
+                    Icon(
+                        imageVector = Icons.Rounded.AttachFile,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = attachment.fileName,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 100.dp)
+            )
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier.size(20.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_close),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -781,7 +1264,6 @@ private fun GeminiWelcomeView(
     hasApiKey: Boolean,
     onSaveInlineKey: (String) -> Unit,
     onOpenGetKeyPage: () -> Unit,
-    onOpenImportHistory: () -> Unit,
     onSelectStarter: (prompt: String) -> Unit,
     onOpenApiKeyDialog: () -> Unit,
     modifier: Modifier = Modifier
@@ -947,26 +1429,14 @@ private fun GeminiWelcomeView(
                 }
             }
         }
-
-        OutlinedButton(
-            onClick = onOpenImportHistory,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("welcome_import_history_button")
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.FileUpload,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(text = stringResource(R.string.drawer_import_history))
-        }
     }
 }
 
 @Composable
-private fun UserMessageBubble(message: ChatMessage) {
+private fun UserMessageBubble(
+    message: ChatMessage,
+    onPreviewImage: (PreviewImagePayload) -> Unit
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End
@@ -978,34 +1448,79 @@ private fun UserMessageBubble(message: ChatMessage) {
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (!message.attachmentName.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                val visualMetas = message.attachments.filter { it.isImage || it.isVideo }
+                val nonVisualMetas = message.attachments.filterNot { it.isImage || it.isVideo }
+
+                if (visualMetas.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AttachFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(13.dp),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        visualMetas.forEach { att ->
+                            val thumb = rememberAttachmentThumbnail(
+                                localPath = att.localPath,
+                                isVideo = att.isVideo
                             )
-                            Text(
-                                text = message.attachmentName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(78.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                                    .then(
+                                        if (att.isImage) {
+                                            Modifier.clickable {
+                                                onPreviewImage(
+                                                    PreviewImagePayload(
+                                                        title = att.fileName,
+                                                        localPath = att.localPath
+                                                    )
+                                                )
+                                            }
+                                        } else Modifier
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = att.fileName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                if (att.isVideo) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayCircle,
+                                        contentDescription = att.fileName,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+
+                if (nonVisualMetas.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        nonVisualMetas.forEach { att ->
+                            AttachmentMetaPill(att)
+                        }
+                    }
+                } else if (message.attachments.isEmpty() && !message.attachmentName.isNullOrBlank()) {
+                    AttachmentMetaPill(
+                        ChatAttachmentMeta(
+                            fileName = message.attachmentName,
+                            mimeType = "application/octet-stream"
+                        )
+                    )
+                }
+
                 Text(
                     text = message.text,
                     style = MaterialTheme.typography.bodyLarge,
@@ -1017,14 +1532,44 @@ private fun UserMessageBubble(message: ChatMessage) {
 }
 
 @Composable
+private fun AttachmentMetaPill(meta: ChatAttachmentMeta) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = if (meta.isAudio) Icons.Rounded.AudioFile else Icons.Rounded.AttachFile,
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Text(
+                text = meta.fileName,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun ModelMessageBlock(
     message: ChatMessage,
     isLastModelMessage: Boolean,
     isStreaming: Boolean,
     isLiveModel: Boolean,
+    statusNotice: String?,
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
-    onExportModule: (com.example.ui.components.DetectedExportModule) -> Unit
+    onOpenSourceUrl: (String) -> Unit,
+    onExportModule: (DetectedExportModule) -> Unit
 ) {
     val exportModules = remember(message.text, message.isStreaming) {
         if (!message.isStreaming) detectExportableModules(message.text) else emptyList()
@@ -1043,7 +1588,30 @@ private fun ModelMessageBlock(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (message.isStreaming && message.text.isBlank()) {
+            if (!statusNotice.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Text(
+                        text = statusNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            if (message.thinkingText.isNotBlank()) {
+                ThinkingDisclosureCard(
+                    thinkingText = message.thinkingText,
+                    isStreaming = message.isStreaming && message.text.isBlank(),
+                    onCopy = onCopy
+                )
+            }
+
+            if (message.isStreaming && message.text.isBlank() && message.thinkingText.isBlank() && statusNotice.isNullOrBlank()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1057,11 +1625,19 @@ private fun ModelMessageBlock(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-            } else {
+            } else if (message.text.isNotBlank()) {
                 GeminiFormattedResponse(
                     text = message.text,
                     isError = message.isError,
                     onCopyCode = onCopy
+                )
+            }
+
+            if (message.searchQueries.isNotEmpty() || message.groundingSources.isNotEmpty()) {
+                GroundingSourcesRow(
+                    queries = message.searchQueries,
+                    sources = message.groundingSources,
+                    onOpenUrl = onOpenSourceUrl
                 )
             }
 
@@ -1119,31 +1695,8 @@ private fun ModelMessageBlock(
     }
 }
 
-private suspend fun readAttachmentFromUri(
-    context: Context,
-    uri: Uri,
-    forceImage: Boolean
-): ChatAttachment? = withContext(Dispatchers.IO) {
-    runCatching {
-        val resolver = context.contentResolver
-        val rawMime = resolver.getType(uri) ?: if (forceImage) "image/jpeg" else "text/plain"
-        val isImg = forceImage || rawMime.startsWith("image/")
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        } ?: if (isImg) "image.jpg" else "attachment.txt"
-
-        val maxBytes = 4_000_000
-        val bytes = resolver.openInputStream(uri)?.use { stream ->
-            val raw = stream.readBytes()
-            if (raw.size > maxBytes) raw.copyOf(maxBytes) else raw
-        } ?: return@runCatching null
-
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        ChatAttachment(
-            fileName = name,
-            mimeType = rawMime,
-            base64Data = b64,
-            isImage = isImg
-        )
-    }.getOrNull()
+private fun formatDuration(totalSeconds: Int): String {
+    val mins = totalSeconds / 60
+    val secs = totalSeconds % 60
+    return "%02d:%02d".format(mins, secs)
 }

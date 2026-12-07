@@ -12,6 +12,7 @@ import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
 import com.example.model.StudioWorkspaceMode
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -30,7 +31,14 @@ data class StudioPreferences(
     val geminiApiKey: String = "",
     val selectedModelId: String = StudioCatalog.geminiModels.first().id,
     val thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH,
-    val customSystemInstruction: String = ""
+    val customSystemInstruction: String = "",
+    val videoProcessingMode: VideoProcessingMode = VideoProcessingMode.NORMAL,
+    val googleSearchEnabled: Boolean = true,
+    val urlContextEnabled: Boolean = true,
+    val codeExecutionEnabled: Boolean = true,
+    val showThinkingInChat: Boolean = true,
+    val arenaApiKey: String = "",
+    val arenaModelId: String = StudioCatalog.ARENA_CLAUDE_MODEL_ID
 )
 
 class SettingsRepository(private val context: Context) {
@@ -47,6 +55,13 @@ class SettingsRepository(private val context: Context) {
         val SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
         val THINKING_LEVEL = stringPreferencesKey("thinking_level")
         val CUSTOM_SYSTEM_INSTRUCTION = stringPreferencesKey("custom_system_instruction")
+        val VIDEO_PROCESSING_MODE = stringPreferencesKey("video_processing_mode")
+        val GOOGLE_SEARCH_ENABLED = booleanPreferencesKey("google_search_enabled")
+        val URL_CONTEXT_ENABLED = booleanPreferencesKey("url_context_enabled")
+        val CODE_EXECUTION_ENABLED = booleanPreferencesKey("code_execution_enabled")
+        val SHOW_THINKING_IN_CHAT = booleanPreferencesKey("show_thinking_in_chat")
+        val ARENA_API_KEY = stringPreferencesKey("arena_api_key")
+        val ARENA_MODEL_ID = stringPreferencesKey("arena_model_id")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -70,7 +85,15 @@ class SettingsRepository(private val context: Context) {
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
             selectedModelId = resolvedModel,
             thinkingLevel = ThinkingLevel.fromApiValue(prefs[Keys.THINKING_LEVEL]),
-            customSystemInstruction = prefs[Keys.CUSTOM_SYSTEM_INSTRUCTION] ?: ""
+            customSystemInstruction = prefs[Keys.CUSTOM_SYSTEM_INSTRUCTION] ?: "",
+            videoProcessingMode = VideoProcessingMode.fromId(prefs[Keys.VIDEO_PROCESSING_MODE]),
+            googleSearchEnabled = prefs[Keys.GOOGLE_SEARCH_ENABLED] ?: true,
+            urlContextEnabled = prefs[Keys.URL_CONTEXT_ENABLED] ?: true,
+            codeExecutionEnabled = prefs[Keys.CODE_EXECUTION_ENABLED] ?: true,
+            showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true,
+            arenaApiKey = prefs[Keys.ARENA_API_KEY] ?: "",
+            arenaModelId = prefs[Keys.ARENA_MODEL_ID]?.takeIf { it.isNotBlank() }
+                ?: StudioCatalog.ARENA_CLAUDE_MODEL_ID
         )
     }
 
@@ -116,5 +139,33 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setCustomSystemInstruction(instruction: String) {
         context.studioDataStore.edit { it[Keys.CUSTOM_SYSTEM_INSTRUCTION] = instruction }
+    }
+
+    suspend fun setVideoProcessingMode(mode: VideoProcessingMode) {
+        context.studioDataStore.edit { it[Keys.VIDEO_PROCESSING_MODE] = mode.id }
+    }
+
+    suspend fun setGoogleSearchEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.GOOGLE_SEARCH_ENABLED] = enabled }
+    }
+
+    suspend fun setUrlContextEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.URL_CONTEXT_ENABLED] = enabled }
+    }
+
+    suspend fun setCodeExecutionEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.CODE_EXECUTION_ENABLED] = enabled }
+    }
+
+    suspend fun setShowThinkingInChat(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.SHOW_THINKING_IN_CHAT] = enabled }
+    }
+
+    suspend fun setArenaApiKey(apiKey: String) {
+        context.studioDataStore.edit { it[Keys.ARENA_API_KEY] = apiKey.trim() }
+    }
+
+    suspend fun setArenaModelId(modelId: String) {
+        context.studioDataStore.edit { it[Keys.ARENA_MODEL_ID] = modelId.trim() }
     }
 }

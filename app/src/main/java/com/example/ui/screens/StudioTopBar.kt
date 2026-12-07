@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,13 +34,14 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
@@ -54,11 +56,11 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -68,6 +70,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
@@ -87,6 +90,13 @@ private val TopNavItems = listOf(
         selectedIcon = Icons.Rounded.AutoAwesome,
         unselectedIcon = Icons.Outlined.AutoAwesome,
         testTag = "nav_tab_studio"
+    ),
+    TopNavItem(
+        tab = StudioTab.ARENA,
+        labelRes = R.string.nav_arena,
+        selectedIcon = Icons.Rounded.Forum,
+        unselectedIcon = Icons.Outlined.Forum,
+        testTag = "nav_tab_arena"
     ),
     TopNavItem(
         tab = StudioTab.SECTIONS,
@@ -110,6 +120,9 @@ private val TopNavItems = listOf(
         testTag = "nav_tab_tools"
     )
 )
+
+private val ArenaOrangeBg = Color(0xFFFFF7ED)
+private val ArenaOrangeInk = Color(0xFFEA580C)
 
 @Composable
 fun StudioTopBar(
@@ -182,27 +195,50 @@ fun StudioTopBar(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                if (activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
-                                    com.example.ui.components.GeminiTwoStarsIcon(size = 12.dp)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(10.dp)
-                                    )
+                                when {
+                                    activeTab == StudioTab.ARENA -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(9.dp)
+                                                .clip(CircleShape)
+                                                .background(ArenaOrangeInk)
+                                        )
+                                        Text(
+                                            text = "Arena · Claude 5.5 High",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP -> {
+                                        com.example.ui.components.GeminiTwoStarsIcon(size = 12.dp)
+                                        Text(
+                                            text = activeWorkspaceMode.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    else -> {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Text(
+                                            text = activeWorkspaceMode.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
-                                Text(
-                                    text = activeWorkspaceMode.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
-                                )
                             }
 
-                            if (activeWorkspaceMode.isWebWorkspace) {
+                            if (activeTab == StudioTab.STUDIO && activeWorkspaceMode.isWebWorkspace) {
                                 Text(
                                     text = if (desktopMode) {
                                         stringResource(R.string.badge_desktop)
@@ -233,10 +269,10 @@ fun StudioTopBar(
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(
-                                    if (isLoading && activeWorkspaceMode.isWebWorkspace) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.outline
+                                    when {
+                                        activeTab == StudioTab.ARENA -> ArenaOrangeInk
+                                        isLoading && activeWorkspaceMode.isWebWorkspace -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.outline
                                     }
                                 )
                         )
@@ -250,49 +286,49 @@ fun StudioTopBar(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             TopNavItems.forEach { item ->
                                 val selected = activeTab == item.tab
+                                val isArenaSelected = selected && item.tab == StudioTab.ARENA
+                                val bgColor = when {
+                                    isArenaSelected -> ArenaOrangeBg
+                                    selected -> MaterialTheme.colorScheme.primaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceContainer
+                                }
+                                val fgColor = when {
+                                    isArenaSelected -> ArenaOrangeInk
+                                    selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+
                                 Surface(
                                     onClick = { onSelectTab(item.tab) },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainer
-                                    },
+                                    color = bgColor,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(42.dp)
+                                        .height(46.dp)
                                         .testTag(item.testTag)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
                                         Icon(
                                             imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
                                             contentDescription = null,
-                                            tint = if (selected) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
+                                            tint = fgColor,
                                             modifier = Modifier.size(16.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Spacer(modifier = Modifier.height(2.dp))
                                         Text(
                                             text = stringResource(item.labelRes),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = if (selected) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                            color = fgColor,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -303,7 +339,7 @@ fun StudioTopBar(
                             IconButton(
                                 onClick = onToggleExpanded,
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(38.dp)
                                     .testTag("top_collapse_button")
                             ) {
                                 Icon(
@@ -557,7 +593,7 @@ fun StudioTopBar(
                 }
             }
 
-            if (activeWorkspaceMode.isWebWorkspace && isLoading && loadProgress in 1..99) {
+            if (activeTab == StudioTab.STUDIO && activeWorkspaceMode.isWebWorkspace && isLoading && loadProgress in 1..99) {
                 LinearProgressIndicator(
                     progress = { loadProgress / 100f },
                     modifier = Modifier

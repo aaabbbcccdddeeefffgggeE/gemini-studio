@@ -2,14 +2,19 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.ArenaApiClient
 import com.example.data.ChatHistoryImporter
 import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
+import com.example.data.GeminiHttpResult
+import com.example.data.GeminiStreamEvent
+import com.example.model.ChatAttachment
 import com.example.model.ChatRole
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.ThinkingLevel
+import com.example.model.VideoProcessingMode
 import androidx.compose.ui.graphics.Color
 import com.example.ui.StudioViewModel
 import com.example.ui.components.LatexMathRenderer
@@ -429,5 +434,201 @@ class ExampleRobolectricTest {
 
         vm.setThinkingLevel(ThinkingLevel.HIGH)
         assertEquals(ThinkingLevel.HIGH, vm.uiState.value.preferences.thinkingLevel)
+    }
+
+    @Test
+    fun `geminiApiClient serializes up to 10 attachments, videoMetadata mode, tools, and includeThoughts`() {
+        val attachments = (1..10).map { idx ->
+            if (idx <= 2) {
+                ChatAttachment(
+                    fileName = "clip_$idx.mp4",
+                    mimeType = "video/mp4",
+                    base64Data = "AAAA",
+                    isVideo = true
+                )
+            } else {
+                ChatAttachment(
+                    fileName = "photo_$idx.jpg",
+                    mimeType = "image/jpeg",
+                    base64Data = "BBBB",
+                    isImage = true
+                )
+            }
+        }
+
+        val payloadAgentic = GeminiApiClient.buildRequestPayload(
+            history = emptyList(),
+            latestUserText = "Разбери видео и фото",
+            latestAttachments = attachments,
+            systemInstruction = "",
+            thinkingLevel = ThinkingLevel.HIGH,
+            videoProcessingMode = VideoProcessingMode.AGENTIC,
+            enableGoogleSearch = true,
+            enableUrlContext = true,
+            enableCodeExecution = true,
+            includeThoughts = true
+        )
+
+        val parts = payloadAgentic
+            .getJSONArray("contents")
+            .getJSONObject(0)
+            .getJSONArray("parts")
+        assertEquals(11, parts.length()) // 10 media + 1 text prompt
+
+        val videoPart = parts.getJSONObject(0)
+        assertEquals("AGENTIC", videoPart.getJSONObject("videoMetadata").getString("mediaProcessing"))
+
+        val payloadNormal = GeminiApiClient.buildRequestPayload(
+            history = emptyList(),
+            latestUserText = "Видео",
+            latestAttachments = listOf(attachments.first()),
+            systemInstruction = "",
+            videoProcessingMode = VideoProcessingMode.NORMAL
+        )
+        val normalVideoPart = payloadNormal
+            .getJSONArray("contents")
+            .getJSONObject(0)
+            .getJSONArray("parts")
+            .getJSONObject(0)
+        assertEquals("STATIC", normalVideoPart.getJSONObject("videoMetadata").getString("mediaProcessing"))
+
+        val thinkingConfig = payloadAgentic
+            .getJSONObject("generationConfig")
+            .getJSONObject("thinkingConfig")
+        assertTrue(thinkingConfig.getBoolean("includeThoughts"))
+
+        val tools = payloadAgentic.getJSONArray("tools")
+        val toolKeys = (0 until tools.length()).flatMap { i ->
+            tools.getJSONObject(i).keys().asSequence().toList()
+        }.toSet()
+        assertTrue("googleSearch" in toolKeys)
+        assertTrue("urlContext" in toolKeys)
+        assertTrue("codeExecution" in toolKeys)
+    }
+
+    @Test
+    fun `geminiApiClient parseSseChunk extracts thoughts, executableCode, codeExecutionResult, search grounding and urlContext`() {
+        val rawChunk = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [
+                    {"text": "Проверю сумму через Python.", "thought": true},
+                    {"executableCode": {"language": "PYTHON", "code": "print(2 + 2)"}},
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4"}},
+                    {"text": "Ответ равен 4."}
+                  ]
+                },
+                "groundingMetadata": {
+                  "webSearchQueries": ["android 16 compose release"],
+                  "groundingChunks": [
+                    {"web": {"uri": "https://developer.android.com/compose", "title": "Jetpack Compose"}}
+                  ]
+                },
+                "urlContextMetadata": {
+                  "urlMetadata": [
+                    {"retrievedUrl": "https://example.org/spec", "urlRetrievalStatus": "URL_RETRIEVAL_STATUS_SUCCESS"}
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiApiClient.parseSseChunk(rawChunk)
+        assertNotNull(parsed)
+        assertEquals("Проверю сумму через Python.", parsed!!.thoughtDelta)
+        val deltaText = parsed.textDelta!!
+        assertTrue(deltaText.contains("```python"))
+        assertTrue(deltaText.contains("print(2 + 2)"))
+        assertTrue(deltaText.contains("Код выполнен"))
+        assertTrue(deltaText.contains("Ответ равен 4."))
+        assertEquals(listOf("android 16 compose release"), parsed.searchQueries)
+        assertEquals(2, parsed.groundingSources.size)
+        assertEquals("https://developer.android.com/compose", parsed.groundingSources[0].url)
+        assertFalse(parsed.groundingSources[0].isUrlContext)
+        assertEquals("https://example.org/spec", parsed.groundingSources[1].url)
+        assertTrue(parsed.groundingSources[1].isUrlContext)
+    }
+
+    @Test
+    fun `geminiApiClient streamSseWithRetry retries on 504 after notice and succeeds on second attempt`() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        val events = mutableListOf<GeminiStreamEvent>()
+
+        GeminiApiClient.streamSseWithRetry(
+            retryDelayMs = 10L,
+            maxRetries = 2
+        ) { onChunk ->
+            calls++
+            if (calls == 1) {
+                GeminiHttpResult(statusCode = 504)
+            } else {
+                onChunk("""{"candidates":[{"content":{"parts":[{"text":"Готово!"}]}}]}""")
+                GeminiHttpResult(statusCode = 200)
+            }
+        }.collect { event ->
+            events += event
+        }
+
+        assertEquals(2, calls)
+        assertTrue(events.any { it is GeminiStreamEvent.StatusNotice && it.message.contains("504") })
+        assertTrue(events.any { it is GeminiStreamEvent.Delta && it.text == "Готово!" })
+        assertTrue(events.last() is GeminiStreamEvent.Completed)
+    }
+
+    @Test
+    fun `arenaApiClient resolves claude 5_5 high, builds reasoning_effort payload, and parses chunks`() {
+        val modelsJson = """
+            {"data":[{"id":"gpt-5"},{"id":"claude-opus-5-5-high"},{"id":"gemini-4-hydrogen"}]}
+        """.trimIndent()
+        assertEquals("claude-opus-5-5-high", ArenaApiClient.resolveClaude55HighFromModelsJson(modelsJson))
+
+        val payload = ArenaApiClient.buildChatCompletionsPayload(
+            modelId = StudioCatalog.ARENA_CLAUDE_MODEL_ID,
+            history = emptyList(),
+            latestUserText = "Опиши UI",
+            latestAttachments = listOf(
+                ChatAttachment(
+                    fileName = "shot.jpg",
+                    mimeType = "image/jpeg",
+                    base64Data = "QUJD",
+                    isImage = true
+                )
+            )
+        )
+        assertEquals("claude-opus-5-5-high", payload.getString("model"))
+        assertEquals("high", payload.getString("reasoning_effort"))
+        assertTrue(payload.getBoolean("stream"))
+        assertEquals(1, payload.getJSONArray("messages").length())
+
+        val sseJson = """
+            {"choices":[{"delta":{"reasoning_content":"Анализирую...","content":"Привет от Claude!"}}]}
+        """.trimIndent()
+        val parsed = ArenaApiClient.parseSseChunk(sseJson)
+        assertNotNull(parsed)
+        assertEquals("Анализирую...", parsed!!.thoughtDelta)
+        assertEquals("Привет от Claude!", parsed.textDelta)
+    }
+
+    @Test
+    fun `viewModel caps pending attachments at 10 and supports Arena tab collapse`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        val twelve = (1..12).map { i ->
+            ChatAttachment(fileName = "img_$i.jpg", mimeType = "image/jpeg", base64Data = "AA", isImage = true)
+        }
+        vm.addAttachments(twelve)
+        assertEquals(StudioCatalog.MAX_MEDIA_ATTACHMENTS, vm.uiState.value.pendingAttachments.size)
+
+        vm.removeAttachment(0)
+        assertEquals(9, vm.uiState.value.pendingAttachments.size)
+
+        vm.selectTab(StudioTab.ARENA)
+        assertEquals(StudioTab.ARENA, vm.uiState.value.activeTab)
+        assertFalse(vm.uiState.value.isTopBarExpanded)
+
+        vm.setVideoProcessingMode(VideoProcessingMode.AGENTIC)
+        assertEquals(VideoProcessingMode.AGENTIC, vm.uiState.value.preferences.videoProcessingMode)
     }
 }

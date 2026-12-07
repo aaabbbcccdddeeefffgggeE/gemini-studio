@@ -2,6 +2,7 @@ package com.example.model
 
 enum class StudioTab {
     STUDIO,
+    ARENA,
     SECTIONS,
     PROMPTS,
     TOOLS
@@ -65,6 +66,34 @@ enum class ThinkingLevel(
     }
 }
 
+enum class VideoProcessingMode(
+    val id: String,
+    val apiMediaProcessing: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    NORMAL(
+        id = "normal",
+        apiMediaProcessing = "STATIC",
+        label = "Обычное (1 FPS)",
+        shortLabel = "1 FPS",
+        description = "Стандартный статичный разбор видео с фиксированной частотой кадров (экономит токены)"
+    ),
+    AGENTIC(
+        id = "agentic",
+        apiMediaProcessing = "AGENTIC",
+        label = "Agentic Video",
+        shortLabel = "Agentic",
+        description = "Адаптивное агентное зрение как в AI Studio: модель сама выбирает ключевые фрагменты и кадры"
+    );
+
+    companion object {
+        fun fromId(id: String?): VideoProcessingMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: NORMAL
+    }
+}
+
 data class GeminiModelOption(
     val id: String,
     val label: String,
@@ -77,16 +106,42 @@ data class GeminiModelOption(
 data class ChatAttachment(
     val fileName: String,
     val mimeType: String,
-    val base64Data: String,
-    val isImage: Boolean
+    val base64Data: String = "",
+    val isImage: Boolean = false,
+    val isVideo: Boolean = false,
+    val isAudio: Boolean = false,
+    val localPath: String? = null,
+    val sizeBytes: Long = 0L
+) {
+    val isVisualMedia: Boolean
+        get() = isImage || isVideo
+}
+
+data class ChatAttachmentMeta(
+    val fileName: String,
+    val mimeType: String,
+    val localPath: String? = null,
+    val isImage: Boolean = false,
+    val isVideo: Boolean = false,
+    val isAudio: Boolean = false
+)
+
+data class GroundingSource(
+    val title: String,
+    val url: String,
+    val isUrlContext: Boolean = false
 )
 
 data class ChatMessage(
     val id: String,
     val role: ChatRole,
     val text: String,
+    val thinkingText: String = "",
     val timestampMillis: Long = System.currentTimeMillis(),
     val attachmentName: String? = null,
+    val attachments: List<ChatAttachmentMeta> = emptyList(),
+    val groundingSources: List<GroundingSource> = emptyList(),
+    val searchQueries: List<String> = emptyList(),
     val isStreaming: Boolean = false,
     val isError: Boolean = false,
     val isBuildMode: Boolean = false
@@ -153,6 +208,10 @@ object StudioCatalog {
     const val BUILD_APPS_URL = "https://aistudio.google.com/apps"
     const val ARENA_URL = "https://arena.ai/"
     const val ARENA_PLATFORM_URL = "https://platform.arena.ai"
+    const val ARENA_API_BASE_URL = "https://api.arena.ai/v1"
+    const val ARENA_CLAUDE_MODEL_ID = "claude-opus-5-5-high"
+    const val ARENA_CLAUDE_MODEL_LABEL = "Claude 5.5 High"
+    const val MAX_MEDIA_ATTACHMENTS = 10
 
     val geminiModels: List<GeminiModelOption> = listOf(
         GeminiModelOption(
@@ -205,9 +264,9 @@ object StudioCatalog {
         ),
         GeminiStarterPrompt(
             id = "starter_code",
-            title = "Написать и объяснить код",
-            subtitle = "Kotlin / Python скрипт с разбором",
-            prompt = "Напиши чистый и хорошо прокомментированный пример на Kotlin Coroutines для параллельной загрузки нескольких запросов с таймаутом и обработкой ошибок."
+            title = "Написать и выполнить код",
+            subtitle = "Python-вычисления и разбор алгоритма",
+            prompt = "Выполни Python-код, чтобы рассчитать сложные проценты по месяцам за 5 лет при ставке 14% годовых и ежемесячном пополнении 10 000 ₽, и покажи таблицу по годам."
         ),
         GeminiStarterPrompt(
             id = "starter_slides",
@@ -216,17 +275,17 @@ object StudioCatalog {
             prompt = "Сделай презентацию на 6 слайдов на тему: «Будущее мобильного ИИ» в формате [[SLIDES_START]]...[[SLIDES_END]] с фото из Википедии."
         ),
         GeminiStarterPrompt(
-            id = "starter_explain",
-            title = "Объяснить простыми словами",
-            subtitle = "Кратко, структурно и на примерах",
-            prompt = "Объясни простыми словами и на наглядном примере, как работают трансформеры и механизм внимания (Attention) в современных LLM."
+            id = "starter_search",
+            title = "Найти актуальные факты",
+            subtitle = "Поиск в Google + разбор ссылок",
+            prompt = "Найди актуальные новости и факты из Google Search по теме: ключевые релизы Android 16 и Jetpack Compose за последний год. Приведи ссылки на источники."
         )
     )
 
     val aiStudioSections: List<StudioSection> = listOf(
         StudioSection(
             id = "apikey",
-            title = "Получить API-ключ",
+            title = "Получить Gemini API-ключ",
             subtitle = "Создать бесплатный Gemini API key в Google AI Studio",
             url = API_KEY_URL,
             badge = "Keys",
@@ -243,7 +302,7 @@ object StudioCatalog {
         StudioSection(
             id = "arena_platform",
             title = "Arena Platform (API Keys)",
-            subtitle = "Панель platform.arena.ai для получения API-ключа Arena",
+            subtitle = "Панель platform.arena.ai для получения API-ключа Arena (Claude 5.5 High)",
             url = ARENA_PLATFORM_URL,
             badge = "Arena API",
             kind = SectionKind.API_KEYS
