@@ -19,9 +19,6 @@ class ChatHistoryRepository(private val context: Context) {
     private val historyFile: File
         get() = File(context.filesDir, HISTORY_FILE_NAME)
 
-    private val arenaHistoryFile: File
-        get() = File(context.filesDir, ARENA_HISTORY_FILE_NAME)
-
     suspend fun loadSessions(): List<ChatSession> = withContext(Dispatchers.IO) {
         runCatching {
             if (!historyFile.exists()) return@runCatching emptyList()
@@ -41,25 +38,8 @@ class ChatHistoryRepository(private val context: Context) {
         }
     }
 
-    suspend fun loadArenaMessages(): List<ChatMessage> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (!arenaHistoryFile.exists()) return@runCatching emptyList()
-            val raw = arenaHistoryFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) return@runCatching emptyList()
-            decodeMessagesArray(JSONArray(raw), defaultBuildMode = false)
-        }.getOrDefault(emptyList())
-    }
-
-    suspend fun saveArenaMessages(messages: List<ChatMessage>) = withContext(Dispatchers.IO) {
-        runCatching {
-            val clean = messages.map { it.copy(isStreaming = false) }
-            arenaHistoryFile.writeText(encodeMessagesArray(clean).toString(), Charsets.UTF_8)
-        }
-    }
-
     companion object {
         private const val HISTORY_FILE_NAME = "gemini_chat_history.json"
-        private const val ARENA_HISTORY_FILE_NAME = "arena_chat_history.json"
         private const val MAX_SAVED_SESSIONS = 50
 
         internal fun encodeSessionsJson(sessions: List<ChatSession>): String {
@@ -72,6 +52,7 @@ class ChatHistoryRepository(private val context: Context) {
                         .put("modelId", session.modelId)
                         .put("isBuildMode", session.isBuildMode)
                         .put("updatedAtMillis", session.updatedAtMillis)
+                        .put("sourceUrl", session.sourceUrl)
                         .put("messages", encodeMessagesArray(session.messages))
                 )
             }
@@ -89,6 +70,7 @@ class ChatHistoryRepository(private val context: Context) {
                 val modelId = StudioCatalog.modelById(rawModel).id
                 val isBuild = obj.optBoolean("isBuildMode", false)
                 val updatedAt = obj.optLong("updatedAtMillis", System.currentTimeMillis())
+                val sourceUrl = obj.optString("sourceUrl").takeIf { it.isNotBlank() && it != "null" }
                 val msgArr = obj.optJSONArray("messages") ?: JSONArray()
                 val messages = decodeMessagesArray(msgArr, defaultBuildMode = isBuild, fallbackTimestamp = updatedAt)
                 if (messages.isNotEmpty()) {
@@ -98,7 +80,8 @@ class ChatHistoryRepository(private val context: Context) {
                         modelId = modelId,
                         isBuildMode = isBuild,
                         updatedAtMillis = updatedAt,
-                        messages = messages
+                        messages = messages,
+                        sourceUrl = sourceUrl
                     )
                 }
             }

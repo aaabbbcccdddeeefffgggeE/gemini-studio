@@ -166,6 +166,7 @@ class StudioWebViewController {
         val script = """
             (function() {
                 var pageTitle = (document.title || '').trim();
+                var currentUrl = (window.location && window.location.href) ? String(window.location.href) : '';
                 var turns = [];
 
                 function queryAllDeep(root, selector, out) {
@@ -184,11 +185,57 @@ class StudioWebViewController {
 
                 function isInsideComposerOrChrome(el) {
                     if (!el) return true;
-                    if (el.closest('nav, aside, header, footer, form, [contenteditable="true"]')) return true;
+                    if (el.closest(
+                        'nav, aside, header, footer, form, [contenteditable="true"], iframe, ' +
+                        'pre.xterm, .xterm, mat-expansion-panel, ' +
+                        '[class*="terminal" i], [class*="console" i], [class*="build-log" i], ' +
+                        '[class*="file-tree" i], [class*="file-explorer" i], [class*="preview-pane" i], ' +
+                        '[class*="artifact" i], [class*="checkpoint" i], [class*="tool-call" i], ' +
+                        '[class*="tool-result" i], [class*="tool-output" i]'
+                    )) return true;
                     if (el.querySelector('textarea, [contenteditable="true"]')) return true;
                     var roleAttr = (el.getAttribute && el.getAttribute('role')) || '';
                     if (roleAttr === 'navigation' || roleAttr === 'banner') return true;
                     return false;
+                }
+
+                function isBuildTelemetryLine(line) {
+                    var t = (line || '').trim();
+                    if (!t) return false;
+                    if (/^>?\s*Task\s*:\s*[A-Za-z0-9_:-]+(\s+(UP-TO-DATE|NO-SOURCE|FROM-CACHE|SKIPPED|FAILED))?$/i.test(t)) return true;
+                    if (/^BUILD\s+(SUCCESSFUL|FAILED)\s+in\b/i.test(t)) return true;
+                    if (/^Build\s+successful\.?$/i.test(t)) return true;
+                    if (/^\d+\s+actionable\s+tasks?:/i.test(t)) return true;
+                    if (/^Configuration\s+cache\s+entry\b/i.test(t)) return true;
+                    if (/^Environment\s+variables\s+updated\./i.test(t)) return true;
+                    if (/^Dev\s+server\s+(not\s+)?running\.?$/i.test(t)) return true;
+                    if (/^Render\s+(Start|End)$/i.test(t)) return true;
+                    if (/^Checkpoint(\s+.*)?$/i.test(t)) return true;
+                    if (/AIS_METADATA_SECTION_(START|END)/.test(t)) return true;
+                    if (/\/\.aistudio\/artifacts\//.test(t)) return true;
+                    if (/step_\d+_media_\d+/i.test(t)) return true;
+                    if (/^Starting a Gradle Daemon\b/i.test(t)) return true;
+                    return false;
+                }
+
+                function stripBuildNoiseLines(text) {
+                    if (!text) return '';
+                    var lines = text.split(/\r?\n/);
+                    var kept = [];
+                    var skippedCount = 0;
+                    for (var i = 0; i < lines.length; i++) {
+                        if (isBuildTelemetryLine(lines[i])) {
+                            skippedCount++;
+                        } else {
+                            kept.push(lines[i]);
+                        }
+                    }
+                    var joined = kept.join('\n').trim();
+                    if (!joined) return '';
+                    if (skippedCount > 0 && kept.length <= 2 && joined.length < 80) {
+                        if (/^(File Manager|Studio Dock|Edit|Write|Delete|Compile)/i.test(joined)) return '';
+                    }
+                    return joined;
                 }
 
                 function isUiNoiseText(txt) {
@@ -197,10 +244,12 @@ class StudioWebViewController {
                     var exactNoise = [
                         'chat', 'preview', 'artifacts', 'retry', 'canceled', 'built',
                         'more_vert', 'content_copy', 'thumb_up', 'thumb_down',
-                        'edit', 'delete', 'refresh', 'copy', 'share', 'default'
+                        'edit', 'delete', 'refresh', 'copy', 'share', 'default', 'checkpoint',
+                        'render end', 'render start', 'build successful.'
                     ];
                     if (exactNoise.indexOf(low) !== -1) return true;
                     if (/^(gemini\s+[0-9.]+.*ran for|gemini\s+[0-9.]+.*canceled|built\s*\d*)$/i.test(low)) return true;
+                    if (isBuildTelemetryLine(txt)) return true;
                     return false;
                 }
 
@@ -208,9 +257,14 @@ class StudioWebViewController {
                     if (!el) return '';
                     var clone = el.cloneNode(true);
                     var noise = clone.querySelectorAll(
-                        'button, mat-icon, [role="button"], textarea, input, .turn-actions, .actions-container, ' +
-                        '.turn-footer, ms-thought-chunk, .thought-container, .thinking-panel, ' +
-                        'mat-expansion-panel-header, .mat-mdc-button-touch-target, svg, script, style'
+                        'button, mat-icon, [role="button"], textarea, input, select, ' +
+                        '.turn-actions, .actions-container, .turn-footer, ' +
+                        'ms-thought-chunk, .thought-container, .thinking-panel, ' +
+                        'mat-expansion-panel, mat-expansion-panel-header, ' +
+                        '[class*="tool-call" i], [class*="tool-result" i], [class*="tool-use" i], ' +
+                        '[class*="terminal" i], [class*="console" i], [class*="checkpoint" i], ' +
+                        '[class*="build-log" i], [class*="status-badge" i], ' +
+                        '.mat-mdc-button-touch-target, svg, script, style'
                     );
                     for (var n = 0; n < noise.length; n++) {
                         if (noise[n] && noise[n].parentNode) {
@@ -229,17 +283,19 @@ class StudioWebViewController {
                                 '.turn-content, .user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown'
                             );
                             if (parentMatched) continue;
-                            var txt = (blk.innerText || blk.textContent || '').trim();
-                            if (txt.length > 0 && !isUiNoiseText(txt)) parts.push(txt);
+                            var rawBlock = (blk.innerText || blk.textContent || '').trim();
+                            var cleanedBlock = stripBuildNoiseLines(rawBlock);
+                            if (cleanedBlock.length > 0 && !isUiNoiseText(cleanedBlock)) parts.push(cleanedBlock);
                         }
                         if (parts.length > 0) {
                             return parts.join('\n\n').trim();
                         }
                     }
-                    return (clone.innerText || clone.textContent || '').trim();
+                    var rawFallback = (clone.innerText || clone.textContent || '').trim();
+                    return stripBuildNoiseLines(rawFallback);
                 }
 
-                function detectRole(el, index) {
+                function detectRole(el, allowIndexFallback, index) {
                     var roleAttr = (
                         (el.getAttribute && (
                             el.getAttribute('data-turn-role') ||
@@ -266,40 +322,43 @@ class StudioWebViewController {
                         }
                     } catch (e) {}
 
-                    return index % 2 === 0 ? 'user' : 'model';
+                    return allowIndexFallback ? (index % 2 === 0 ? 'user' : 'model') : null;
                 }
 
                 var seenTexts = {};
-                function pushTurn(el, index) {
+                function pushTurn(el, index, allowIndexFallback) {
                     if (!el || isInsideComposerOrChrome(el)) return;
+                    var role = detectRole(el, allowIndexFallback, index);
+                    if (!role) return;
                     var text = cleanText(el);
                     if (!text || text.length === 0 || isUiNoiseText(text)) return;
                     text = text.replace(/^(User|Model|Gemini|Assistant|You)\s*\n+/i, '').trim();
+                    text = stripBuildNoiseLines(text);
                     if (!text || isUiNoiseText(text)) return;
                     var sig = text.slice(0, 180) + '|' + text.length;
                     if (seenTexts[sig]) return;
                     seenTexts[sig] = true;
-                    turns.push({ role: detectRole(el, index), text: text });
+                    turns.push({ role: role, text: text });
                 }
 
                 // 1. Google AI Studio primary turn elements (including inside Shadow DOM)
                 var aiTurns = queryAllDeep(document, 'ms-chat-turn');
                 for (var i = 0; i < aiTurns.length; i++) {
-                    pushTurn(aiTurns[i], i);
+                    pushTurn(aiTurns[i], i, true);
                 }
 
-                // 2. Role-tagged containers (AI Studio / Arena / modern chat apps) without nested duplicates
+                // 2. Role-tagged containers (AI Studio / modern chat apps) without nested duplicates
                 if (turns.length === 0) {
-                    var roleSelector = '[data-turn-role], [data-message-author-role], [data-message-id], .chat-turn-container, [data-testid*="message"], [data-testid*="turn"]';
+                    var roleSelector = '[data-turn-role], [data-message-author-role], [data-message-id], .chat-turn-container';
                     var candidates = queryAllDeep(document, roleSelector);
                     for (var j = 0; j < candidates.length; j++) {
                         var el = candidates[j];
                         if (el.parentElement && el.parentElement.closest(roleSelector)) continue;
-                        pushTurn(el, turns.length);
+                        pushTurn(el, turns.length, false);
                     }
                 }
 
-                // 3. AI Studio Build / App Builder & Arena visual chat bubble fallback
+                // 3. Fallback chat bubbles only when explicit role signals & at least one user turn exist
                 if (turns.length === 0) {
                     var bubbleSelector = '[class*="turn" i], [class*="message" i], [class*="bubble" i], ms-prompt-chunk, .markdown-body, .prose, .markdown';
                     var rootArea = document.querySelector('main') || document.body;
@@ -307,33 +366,16 @@ class StudioWebViewController {
                     for (var b = 0; b < bubbles.length; b++) {
                         var bel = bubbles[b];
                         if (isInsideComposerOrChrome(bel)) continue;
-                        // Prefer top-level message wrapper so we don't duplicate child elements
                         var parentBubble = bel.parentElement && bel.parentElement.closest(bubbleSelector);
                         if (parentBubble && !isInsideComposerOrChrome(parentBubble)) continue;
-                        pushTurn(bel, turns.length);
+                        pushTurn(bel, turns.length, false);
                     }
-                }
-
-                // 4. Last structural fallback: walk non-composer blocks inside scrollable main feed
-                if (turns.length === 0) {
-                    var containers = document.querySelectorAll('ms-autoscroll-container, [class*="scroll" i], [class*="thread" i], [class*="chat" i], main');
-                    for (var s = 0; s < containers.length; s++) {
-                        var box = containers[s];
-                        if (!box || box.closest('nav, aside, header, footer')) continue;
-                        var children = box.children || [];
-                        for (var k = 0; k < children.length; k++) {
-                            if (!isInsideComposerOrChrome(children[k])) {
-                                var grandchildren = children[k].children;
-                                if (grandchildren && grandchildren.length >= 2 && grandchildren.length <= 80) {
-                                    for (var g = 0; g < grandchildren.length; g++) {
-                                        pushTurn(grandchildren[g], turns.length);
-                                    }
-                                } else {
-                                    pushTurn(children[k], turns.length);
-                                }
-                            }
-                        }
-                        if (turns.length > 0) break;
+                    var hasUser = false;
+                    for (var u = 0; u < turns.length; u++) {
+                        if (turns[u].role === 'user') { hasUser = true; break; }
+                    }
+                    if (!hasUser) {
+                        turns = [];
                     }
                 }
 
@@ -345,9 +387,9 @@ class StudioWebViewController {
                 }
 
                 if (turns.length === 0) {
-                    return JSON.stringify({ title: pageTitle, messages: [] });
+                    return JSON.stringify({ url: currentUrl, title: pageTitle, messages: [] });
                 }
-                var out = { title: pageTitle, messages: turns };
+                var out = { url: currentUrl, title: pageTitle, messages: turns };
                 if (sysText.length > 0) out.systemInstruction = sysText;
                 return JSON.stringify(out);
             })();

@@ -36,9 +36,7 @@ data class StudioPreferences(
     val googleSearchEnabled: Boolean = true,
     val urlContextEnabled: Boolean = true,
     val codeExecutionEnabled: Boolean = true,
-    val showThinkingInChat: Boolean = true,
-    val arenaApiKey: String = "",
-    val arenaModelId: String = StudioCatalog.ARENA_CLAUDE_MODEL_ID
+    val showThinkingInChat: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -60,8 +58,6 @@ class SettingsRepository(private val context: Context) {
         val URL_CONTEXT_ENABLED = booleanPreferencesKey("url_context_enabled")
         val CODE_EXECUTION_ENABLED = booleanPreferencesKey("code_execution_enabled")
         val SHOW_THINKING_IN_CHAT = booleanPreferencesKey("show_thinking_in_chat")
-        val ARENA_API_KEY = stringPreferencesKey("arena_api_key")
-        val ARENA_MODEL_ID = stringPreferencesKey("arena_model_id")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -90,10 +86,7 @@ class SettingsRepository(private val context: Context) {
             googleSearchEnabled = prefs[Keys.GOOGLE_SEARCH_ENABLED] ?: true,
             urlContextEnabled = prefs[Keys.URL_CONTEXT_ENABLED] ?: true,
             codeExecutionEnabled = prefs[Keys.CODE_EXECUTION_ENABLED] ?: true,
-            showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true,
-            arenaApiKey = prefs[Keys.ARENA_API_KEY] ?: "",
-            arenaModelId = prefs[Keys.ARENA_MODEL_ID]?.takeIf { it.isNotBlank() }
-                ?: StudioCatalog.ARENA_CLAUDE_MODEL_ID
+            showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true
         )
     }
 
@@ -159,13 +152,5 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShowThinkingInChat(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.SHOW_THINKING_IN_CHAT] = enabled }
-    }
-
-    suspend fun setArenaApiKey(apiKey: String) {
-        context.studioDataStore.edit { it[Keys.ARENA_API_KEY] = apiKey.trim() }
-    }
-
-    suspend fun setArenaModelId(modelId: String) {
-        context.studioDataStore.edit { it[Keys.ARENA_MODEL_ID] = modelId.trim() }
     }
 }

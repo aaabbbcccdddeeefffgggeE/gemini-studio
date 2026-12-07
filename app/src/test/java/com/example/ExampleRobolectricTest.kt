@@ -2,7 +2,6 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.example.data.ArenaApiClient
 import com.example.data.ChatHistoryImporter
 import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
@@ -27,6 +26,7 @@ import com.example.ui.components.parseMessageSegments
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -97,10 +97,10 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `catalog keeps api key sections, removes web chat and arena web from sections, and exposes gemini 4 and 3_8 live models`() {
+    fun `catalog keeps api key section, removes arena_platform and web chat from sections, and exposes gemini 4 and 3_8 live models`() {
         assertTrue(StudioCatalog.sections.any { it.id == "apikey" && it.url == StudioCatalog.API_KEY_URL })
-        assertTrue(StudioCatalog.sections.any { it.id == "arena_platform" && it.url == StudioCatalog.ARENA_PLATFORM_URL })
-        assertTrue(StudioCatalog.sections.none { it.id == "new_chat" || it.id == "arena_web" })
+        assertTrue(StudioCatalog.sections.none { it.id == "new_chat" || it.id == "arena_web" || it.id == "arena_platform" })
+        assertEquals(listOf(StudioTab.STUDIO, StudioTab.SECTIONS, StudioTab.PROMPTS, StudioTab.TOOLS), StudioTab.entries)
         assertEquals(listOf("Gemini", "AI Studio", "Arena AI"), StudioWorkspaceMode.entries.map { it.label })
         assertTrue(StudioCatalog.geminiModels.isNotEmpty())
         assertEquals("gemini-4-hydrogen", StudioCatalog.geminiModels.first().id)
@@ -577,41 +577,64 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `arenaApiClient resolves claude 5_5 high, builds reasoning_effort payload, and parses chunks`() {
-        val modelsJson = """
-            {"data":[{"id":"gpt-5"},{"id":"claude-opus-5-5-high"},{"id":"gemini-4-hydrogen"}]}
+    fun `geminiApiClient exposes real 429 reason on 4 Hydrogen and retries transient 429`() = kotlinx.coroutines.runBlocking {
+        val searchQuotaBody = """
+            {
+              "error": {
+                "code": 429,
+                "message": "Quota exceeded for quota metric 'search_grounding_requests', limit: 0.",
+                "details": [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaMetric": "search_grounding_requests", "quotaValue": "0"}]
+                  }
+                ]
+              }
+            }
         """.trimIndent()
-        assertEquals("claude-opus-5-5-high", ArenaApiClient.resolveClaude55HighFromModelsJson(modelsJson))
 
-        val payload = ArenaApiClient.buildChatCompletionsPayload(
-            modelId = StudioCatalog.ARENA_CLAUDE_MODEL_ID,
-            history = emptyList(),
-            latestUserText = "Опиши UI",
-            latestAttachments = listOf(
-                ChatAttachment(
-                    fileName = "shot.jpg",
-                    mimeType = "image/jpeg",
-                    base64Data = "QUJD",
-                    isImage = true
-                )
-            )
-        )
-        assertEquals("claude-opus-5-5-high", payload.getString("model"))
-        assertEquals("high", payload.getString("reasoning_effort"))
-        assertTrue(payload.getBoolean("stream"))
-        assertEquals(1, payload.getJSONArray("messages").length())
+        val rateInfo = GeminiApiClient.parseRateLimitInfo(searchQuotaBody)
+        assertTrue(rateInfo.isZeroQuota)
+        val errMsg = GeminiApiClient.parseApiErrorMessage(429, searchQuotaBody, "gemini-4-hydrogen")
+        assertTrue(errMsg.contains("search_grounding_requests"))
+        assertFalse(errMsg.contains("переключитесь на бесплатную модель 4 Hydrogen"))
 
-        val sseJson = """
-            {"choices":[{"delta":{"reasoning_content":"Анализирую...","content":"Привет от Claude!"}}]}
+        val transientBody = """
+            {
+              "error": {
+                "code": 429,
+                "message": "Resource has been exhausted (RPM).",
+                "details": [
+                  {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "4s"}
+                ]
+              }
+            }
         """.trimIndent()
-        val parsed = ArenaApiClient.parseSseChunk(sseJson)
-        assertNotNull(parsed)
-        assertEquals("Анализирую...", parsed!!.thoughtDelta)
-        assertEquals("Привет от Claude!", parsed.textDelta)
+        var calls = 0
+        val events = mutableListOf<GeminiStreamEvent>()
+        GeminiApiClient.streamSseWithRetry(
+            modelId = "gemini-4-hydrogen",
+            retryDelayMs = 10L
+        ) { onChunk ->
+            calls++
+            if (calls == 1) {
+                GeminiHttpResult(statusCode = 429, errorBody = transientBody)
+            } else {
+                onChunk("""{"candidates":[{"content":{"parts":[{"text":"Успех!"}]}}]}""")
+                GeminiHttpResult(statusCode = 200)
+            }
+        }.collect { event ->
+            events += event
+        }
+
+        assertEquals(2, calls)
+        assertTrue(events.any { it is GeminiStreamEvent.StatusNotice && it.message.contains("429") })
+        assertTrue(events.any { it is GeminiStreamEvent.Delta && it.text == "Успех!" })
+        assertTrue(events.last() is GeminiStreamEvent.Completed)
     }
 
     @Test
-    fun `viewModel caps pending attachments at 10 and supports Arena tab collapse`() {
+    fun `viewModel caps pending attachments at 10 and updates videoProcessingMode`() {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
 
@@ -624,11 +647,114 @@ class ExampleRobolectricTest {
         vm.removeAttachment(0)
         assertEquals(9, vm.uiState.value.pendingAttachments.size)
 
-        vm.selectTab(StudioTab.ARENA)
-        assertEquals(StudioTab.ARENA, vm.uiState.value.activeTab)
-        assertFalse(vm.uiState.value.isTopBarExpanded)
-
         vm.setVideoProcessingMode(VideoProcessingMode.AGENTIC)
         assertEquals(VideoProcessingMode.AGENTIC, vm.uiState.value.preferences.videoProcessingMode)
+    }
+
+    @Test
+    fun `chatHistoryImporter canonicalizes AI Studio URLs and strips Gradle build telemetry`() {
+        assertEquals(
+            "aistudio:prompts/abc123",
+            ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/prompts/abc123?showAssistant=true")
+        )
+        assertEquals(
+            "aistudio:prompts/abc123",
+            ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/u/1/prompts/abc123")
+        )
+        assertEquals(
+            "aistudio:apps/myApp99",
+            ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/apps/drive/myApp99")
+        )
+        assertNull(ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/prompts/new_chat"))
+        assertNull(ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/apikey"))
+        assertNull(ChatHistoryImporter.canonicalSourceKey("https://aistudio.google.com/apps"))
+        assertTrue(ChatHistoryImporter.isSyncableAiStudioChatUrl("https://aistudio.google.com/prompts/abc123"))
+        assertFalse(ChatHistoryImporter.isSyncableAiStudioChatUrl("https://aistudio.google.com/prompts/new_chat"))
+
+        val buildSpamJson = """
+            {
+              "url": "https://aistudio.google.com/apps/drive/myApp99",
+              "title": "ArenaChatScreen",
+              "messages": [
+                {"role": "user", "text": "> Task: app:mergeDebugJniLibFolders UP-TO-DATE"},
+                {"role": "model", "text": "> Task: app:processDebugMainManifest UP-TO-DATE"},
+                {"role": "user", "text": "BUILD SUCCESSFUL in 1s"},
+                {"role": "model", "text": "Configuration cache entry reused."},
+                {"role": "user", "text": "Render End"},
+                {"role": "model", "text": "Environment variables updated. Dev server not running."},
+                {"role": "user", "text": "step_375_media_0.jpg"}
+              ]
+            }
+        """.trimIndent()
+        assertTrue(ChatHistoryImporter.parseAll(buildSpamJson).isEmpty())
+
+        val spamTranscript = """
+            > Task: app:compileDebugKotlin UP-TO-DATE
+            38 actionable tasks: 38 up-to-date
+            BUILD SUCCESSFUL in 1s
+            Checkpoint
+        """.trimIndent()
+        assertNull(ChatHistoryImporter.parse(spamTranscript))
+    }
+
+    @Test
+    fun `viewModel upserts visited AI Studio chat in-place without duplicates and repository preserves sourceUrl`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        val chatUrl = "https://aistudio.google.com/prompts/chat_42"
+
+        val initialPayload = """
+            {
+              "url": "$chatUrl",
+              "title": "Архитектура Android",
+              "messages": [
+                {"role": "user", "text": "Как устроен ViewModel?"},
+                {"role": "model", "text": "ViewModel переживает смену конфигурации."}
+              ]
+            }
+        """.trimIndent()
+
+        val firstSession = vm.upsertSyncedWebSession(
+            rawContent = initialPayload,
+            preferredTitle = "Архитектура Android",
+            sourceUrl = chatUrl,
+            switchToSession = true
+        )
+        assertNotNull(firstSession)
+        assertEquals(chatUrl, firstSession!!.sourceUrl)
+        assertEquals(2, vm.uiState.value.chatMessages.size)
+        assertEquals(1, vm.uiState.value.chatSessions.count { it.id == firstSession.id })
+
+        val updatedPayload = """
+            {
+              "url": "https://aistudio.google.com/u/0/prompts/chat_42?usp=sharing",
+              "title": "Архитектура Android",
+              "messages": [
+                {"role": "user", "text": "Как устроен ViewModel?"},
+                {"role": "model", "text": "ViewModel переживает смену конфигурации."},
+                {"role": "user", "text": "А как добавить StateFlow?"},
+                {"role": "model", "text": "Используйте MutableStateFlow и asStateFlow()."}
+              ]
+            }
+        """.trimIndent()
+
+        val updatedSession = vm.upsertSyncedWebSession(
+            rawContent = updatedPayload,
+            preferredTitle = "Архитектура Android",
+            sourceUrl = "https://aistudio.google.com/u/0/prompts/chat_42?usp=sharing",
+            switchToSession = false
+        )
+        assertNotNull(updatedSession)
+        assertEquals(firstSession.id, updatedSession!!.id)
+        assertEquals(4, updatedSession.messages.size)
+        assertEquals(1, vm.uiState.value.chatSessions.count { ChatHistoryImporter.canonicalSourceKey(it.sourceUrl) == "aistudio:prompts/chat_42" })
+        // Active chat messages also updated in-place
+        assertEquals(4, vm.uiState.value.chatMessages.size)
+
+        val encoded = ChatHistoryRepository.encodeSessionsJson(vm.uiState.value.chatSessions)
+        val decoded = ChatHistoryRepository.decodeSessionsJson(encoded)
+        val persisted = decoded.first { it.id == firstSession.id }
+        assertNotNull(persisted.sourceUrl)
+        assertEquals(4, persisted.messages.size)
     }
 }

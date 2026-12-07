@@ -43,54 +43,150 @@ object ChatHistoryImporter {
         "refresh",
         "autorenew",
         "expand_more",
-        "expand_less"
+        "expand_less",
+        "checkpoint",
+        "render start",
+        "render end",
+        "build successful."
     )
+
+    private val buildTelemetryRegexes = listOf(
+        Regex("^>?\\s*Task\\s*:\\s*[A-Za-z0-9_:-]+(\\s+(UP-TO-DATE|NO-SOURCE|FROM-CACHE|SKIPPED|FAILED))?$", RegexOption.IGNORE_CASE),
+        Regex("^BUILD\\s+(SUCCESSFUL|FAILED)\\s+in\\b", RegexOption.IGNORE_CASE),
+        Regex("^Build\\s+successful\\.?$", RegexOption.IGNORE_CASE),
+        Regex("^\\d+\\s+actionable\\s+tasks?:", RegexOption.IGNORE_CASE),
+        Regex("^Configuration\\s+cache\\s+entry\\b", RegexOption.IGNORE_CASE),
+        Regex("^Environment\\s+variables\\s+updated\\.", RegexOption.IGNORE_CASE),
+        Regex("^Dev\\s+server\\s+(not\\s+)?running\\.?$", RegexOption.IGNORE_CASE),
+        Regex("^Render\\s+(Start|End)$", RegexOption.IGNORE_CASE),
+        Regex("^Checkpoint(\\s+.*)?$", RegexOption.IGNORE_CASE),
+        Regex("AIS_METADATA_SECTION_(START|END)"),
+        Regex("/\\.aistudio/artifacts/"),
+        Regex("step_\\d+_media_\\d+", RegexOption.IGNORE_CASE),
+        Regex("^Starting a Gradle Daemon\\b", RegexOption.IGNORE_CASE)
+    )
+
+    fun isBuildTelemetryLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return false
+        return buildTelemetryRegexes.any { it.containsMatchIn(trimmed) }
+    }
+
+    fun stripBuildTelemetry(text: String): String {
+        if (text.isBlank()) return ""
+        val lines = text.lines()
+        val kept = ArrayList<String>(lines.size)
+        var strippedCount = 0
+        for (line in lines) {
+            if (isBuildTelemetryLine(line)) {
+                strippedCount++
+            } else {
+                kept += line
+            }
+        }
+        val joined = kept.joinToString("\n").trim()
+        if (joined.isEmpty()) return ""
+        if (strippedCount > 0 && kept.size <= 2 && joined.length < 80 &&
+            Regex("^(File Manager|Studio Dock|Edit|Write|Delete|Compile)", RegexOption.IGNORE_CASE).containsMatchIn(joined)
+        ) {
+            return ""
+        }
+        return joined
+    }
+
+    fun canonicalSourceKey(url: String?): String? {
+        val raw = url?.trim()?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val pathOnly = raw.substringBefore('#').substringBefore('?')
+        val normalized = if (pathOnly.contains("://")) pathOnly else "https://$pathOnly"
+        val hostPathMatch = Regex("^https?://([^/]+)(/.*)?$", RegexOption.IGNORE_CASE).find(normalized)
+            ?: return null
+        val host = hostPathMatch.groupValues[1].lowercase()
+        if (host != "aistudio.google.com" && !host.endsWith(".aistudio.google.com")) {
+            return null
+        }
+        var path = hostPathMatch.groupValues[2].trimEnd('/')
+        path = path.replace(Regex("^/u/\\d+(?=/|$)"), "")
+        if (path.isBlank()) return null
+
+        val promptMatch = Regex("^/prompts/([^/]+)$", RegexOption.IGNORE_CASE).find(path)
+        if (promptMatch != null) {
+            val id = promptMatch.groupValues[1]
+            if (id.isNotBlank() && !id.equals("new_chat", ignoreCase = true)) {
+                return "aistudio:prompts/$id"
+            }
+            return null
+        }
+
+        val appDriveMatch = Regex("^/apps/drive/([^/]+)$", RegexOption.IGNORE_CASE).find(path)
+        if (appDriveMatch != null) {
+            val id = appDriveMatch.groupValues[1]
+            if (id.isNotBlank()) return "aistudio:apps/$id"
+        }
+
+        val appMatch = Regex("^/apps/([^/]+)$", RegexOption.IGNORE_CASE).find(path)
+        if (appMatch != null) {
+            val id = appMatch.groupValues[1]
+            if (id.isNotBlank() && id.lowercase() !in setOf("new", "create", "gallery", "marketplace")) {
+                return "aistudio:apps/$id"
+            }
+        }
+
+        return null
+    }
+
+    fun isSyncableAiStudioChatUrl(url: String?): Boolean = canonicalSourceKey(url) != null
 
     fun parse(
         rawContent: String,
         preferredTitle: String? = null,
-        fallbackModelId: String = StudioCatalog.geminiModels.first().id
+        fallbackModelId: String = StudioCatalog.geminiModels.first().id,
+        sourceUrlOverride: String? = null
     ): ImportedChatResult? = parseAll(
         rawContent = rawContent,
         preferredTitle = preferredTitle,
-        fallbackModelId = fallbackModelId
+        fallbackModelId = fallbackModelId,
+        sourceUrlOverride = sourceUrlOverride
     ).firstOrNull()
 
     fun parseAll(
         rawContent: String,
         preferredTitle: String? = null,
-        fallbackModelId: String = StudioCatalog.geminiModels.first().id
+        fallbackModelId: String = StudioCatalog.geminiModels.first().id,
+        sourceUrlOverride: String? = null
     ): List<ImportedChatResult> {
         val trimmed = rawContent.trim().removePrefix("\uFEFF")
         if (trimmed.isEmpty()) return emptyList()
 
         val cleanPreferredTitle = sanitizeTitle(preferredTitle)
+        val cleanSourceUrl = sourceUrlOverride?.trim()?.takeIf { it.isNotBlank() && it != "null" }
 
         // Never fall back to plain-text story mode for JSON payloads;
         // an unrecognized/empty JSON file should fail cleanly rather than dumping raw JSON as a prompt.
         if (trimmed.startsWith("{")) {
-            return parseJsonObjectAll(trimmed, cleanPreferredTitle, fallbackModelId)
+            return parseJsonObjectAll(trimmed, cleanPreferredTitle, fallbackModelId, cleanSourceUrl)
         }
         if (trimmed.startsWith("[")) {
-            return parseJsonArrayAll(trimmed, cleanPreferredTitle, fallbackModelId)
+            return parseJsonArrayAll(trimmed, cleanPreferredTitle, fallbackModelId, cleanSourceUrl)
         }
 
-        return listOfNotNull(parseTranscriptOrStory(trimmed, cleanPreferredTitle, fallbackModelId))
+        return listOfNotNull(parseTranscriptOrStory(trimmed, cleanPreferredTitle, fallbackModelId, cleanSourceUrl))
     }
 
     private fun parseJsonObjectAll(
         rawJson: String,
         preferredTitle: String?,
-        fallbackModelId: String
+        fallbackModelId: String,
+        sourceUrlOverride: String?
     ): List<ImportedChatResult> {
         val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
-        return extractFromJsonObject(obj, preferredTitle, fallbackModelId, depth = 0)
+        return extractFromJsonObject(obj, preferredTitle, fallbackModelId, sourceUrlOverride, depth = 0)
     }
 
     private fun extractFromJsonObject(
         obj: JSONObject,
         preferredTitle: String?,
         fallbackModelId: String,
+        sourceUrlOverride: String?,
         depth: Int
     ): List<ImportedChatResult> {
         if (depth > 5) return emptyList()
@@ -101,6 +197,8 @@ object ChatHistoryImporter {
                 ?: obj.optString("name").takeIf { it.isNotBlank() }
         )
         val resolvedTitle = preferredTitle ?: jsonTitle
+        val jsonUrl = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" }
+        val resolvedSourceUrl = jsonUrl ?: sourceUrlOverride
         val modelId = extractModelId(obj) ?: fallbackModelId
 
         // 0. Multi-session wrappers (`conversations`, `chats`, `sessions`, `threads`)
@@ -108,7 +206,7 @@ object ChatHistoryImporter {
         for (key in multiKeys) {
             val arr = obj.optJSONArray(key)
             if (arr != null && arr.length() > 0) {
-                val collected = extractFromJsonArray(arr, preferredTitle, modelId, depth + 1)
+                val collected = extractFromJsonArray(arr, preferredTitle, modelId, resolvedSourceUrl, depth + 1)
                 if (collected.isNotEmpty()) return collected
             }
         }
@@ -126,7 +224,7 @@ object ChatHistoryImporter {
                 msgs += parseChunksArray(pending)
             }
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
@@ -135,7 +233,7 @@ object ChatHistoryImporter {
         if (rootChunks != null && rootChunks.length() > 0) {
             val msgs = parseChunksArray(rootChunks)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
@@ -144,7 +242,7 @@ object ChatHistoryImporter {
         if (contents != null && contents.length() > 0) {
             val msgs = parseTurnArray(contents)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
@@ -155,7 +253,7 @@ object ChatHistoryImporter {
         if (genericArr != null && genericArr.length() > 0) {
             val msgs = parseTurnArray(genericArr)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
@@ -164,15 +262,27 @@ object ChatHistoryImporter {
         if (mapping != null) {
             val msgs = parseChatGptMapping(mapping)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
         // 6. Prompt + response pair JSON
-        val promptText = obj.optString("prompt").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
-            ?: obj.optString("input").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
-        val responseText = obj.optString("response").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
-            ?: obj.optString("output").trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
+        val promptText = obj.optString("prompt").trim()
+            .takeIf { it.isNotEmpty() && !it.startsWith("{") }
+            ?.let(::stripBuildTelemetry)
+            ?.takeIf { it.isNotEmpty() }
+            ?: obj.optString("input").trim()
+                .takeIf { it.isNotEmpty() && !it.startsWith("{") }
+                ?.let(::stripBuildTelemetry)
+                ?.takeIf { it.isNotEmpty() }
+        val responseText = obj.optString("response").trim()
+            .takeIf { it.isNotEmpty() && !it.startsWith("{") }
+            ?.let(::stripBuildTelemetry)
+            ?.takeIf { it.isNotEmpty() }
+            ?: obj.optString("output").trim()
+                .takeIf { it.isNotEmpty() && !it.startsWith("{") }
+                ?.let(::stripBuildTelemetry)
+                ?.takeIf { it.isNotEmpty() }
         if (promptText != null || responseText != null) {
             val now = System.currentTimeMillis()
             val pairMsgs = buildList {
@@ -184,7 +294,7 @@ object ChatHistoryImporter {
                 }
             }
             if (pairMsgs.isNotEmpty()) {
-                return listOf(buildResult(pairMsgs, resolvedTitle, modelId, systemInstruction))
+                return listOf(buildResult(pairMsgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
             }
         }
 
@@ -193,7 +303,7 @@ object ChatHistoryImporter {
         for (key in nestedKeys) {
             val childObj = obj.optJSONObject(key)
             if (childObj != null) {
-                val nested = extractFromJsonObject(childObj, resolvedTitle, modelId, depth + 1)
+                val nested = extractFromJsonObject(childObj, resolvedTitle, modelId, resolvedSourceUrl, depth + 1)
                 if (nested.isNotEmpty()) return nested
             }
         }
@@ -204,16 +314,18 @@ object ChatHistoryImporter {
     private fun parseJsonArrayAll(
         rawJson: String,
         preferredTitle: String?,
-        fallbackModelId: String
+        fallbackModelId: String,
+        sourceUrlOverride: String?
     ): List<ImportedChatResult> {
         val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return emptyList()
-        return extractFromJsonArray(arr, preferredTitle, fallbackModelId, depth = 0)
+        return extractFromJsonArray(arr, preferredTitle, fallbackModelId, sourceUrlOverride, depth = 0)
     }
 
     private fun extractFromJsonArray(
         arr: JSONArray,
         preferredTitle: String?,
         fallbackModelId: String,
+        sourceUrlOverride: String?,
         depth: Int
     ): List<ImportedChatResult> {
         if (arr.length() == 0 || depth > 5) return emptyList()
@@ -234,7 +346,7 @@ object ChatHistoryImporter {
             ) {
                 hasConversationObjects = true
                 val itemTitle = if (arr.length() == 1) preferredTitle else null
-                multiSessions += extractFromJsonObject(item, itemTitle, fallbackModelId, depth + 1)
+                multiSessions += extractFromJsonObject(item, itemTitle, fallbackModelId, sourceUrlOverride, depth + 1)
             }
         }
         if (hasConversationObjects) {
@@ -244,13 +356,13 @@ object ChatHistoryImporter {
         // Google Takeout Gemini Apps Activity array (`[{"header":..., "title":"Prompted ...", ...}]`)
         val takeoutMsgs = parseGoogleTakeoutActivityArray(arr)
         if (takeoutMsgs.isNotEmpty()) {
-            return listOf(buildResult(takeoutMsgs, preferredTitle, fallbackModelId, null))
+            return listOf(buildResult(takeoutMsgs, preferredTitle, fallbackModelId, null, sourceUrlOverride))
         }
 
         // Plain turn array (`[{"role":"user","text":"..."}, ...]`)
         val msgs = parseTurnArray(arr)
         if (msgs.isNotEmpty()) {
-            return listOf(buildResult(msgs, preferredTitle, fallbackModelId, null))
+            return listOf(buildResult(msgs, preferredTitle, fallbackModelId, null, sourceUrlOverride))
         }
         return emptyList()
     }
@@ -306,7 +418,7 @@ object ChatHistoryImporter {
         for (i in 0 until chunks.length()) {
             val chunk = chunks.optJSONObject(i) ?: continue
             if (chunk.optBoolean("isThought", false) || chunk.optBoolean("thought", false)) continue
-            val text = extractTextFromObj(chunk)
+            val text = stripBuildTelemetry(extractTextFromObj(chunk))
             if (text.isBlank()) continue
             val rawRole = chunk.optString("role")
                 .ifBlank { chunk.optString("author") }
@@ -332,7 +444,7 @@ object ChatHistoryImporter {
                 .ifBlank { item.optString("author") }
                 .ifBlank { item.optString("sender") }
             if (rawRole.equals("system", ignoreCase = true)) continue
-            val text = extractTextFromObj(item)
+            val text = stripBuildTelemetry(extractTextFromObj(item))
             if (text.isBlank()) continue
             messages += ChatMessage(
                 id = UUID.randomUUID().toString(),
@@ -390,12 +502,14 @@ object ChatHistoryImporter {
     private fun parseTranscriptOrStory(
         rawText: String,
         preferredTitle: String?,
-        fallbackModelId: String
+        fallbackModelId: String,
+        sourceUrl: String?
     ): ImportedChatResult? {
         val cleanedLines = rawText.lines().filterNot { line ->
-            line.trim().lowercase() in uiNoiseLines
+            val trimmedLower = line.trim().lowercase()
+            trimmedLower in uiNoiseLines || isBuildTelemetryLine(line)
         }
-        val cleanedRaw = cleanedLines.joinToString("\n").trim()
+        val cleanedRaw = stripBuildTelemetry(cleanedLines.joinToString("\n"))
         if (cleanedRaw.isEmpty()) return null
 
         // Matches both `User: hello`, `**Model:** hi`, and standalone header lines like `User` / `Model` / `Gemini`
@@ -414,7 +528,7 @@ object ChatHistoryImporter {
         val now = System.currentTimeMillis()
 
         fun flushTurn() {
-            val content = buffer.toString().trim()
+            val content = stripBuildTelemetry(buffer.toString())
             val role = currentRole
             if (role != null && content.isNotEmpty()) {
                 parsed += ChatMessage(
@@ -463,7 +577,7 @@ object ChatHistoryImporter {
             )
         }
 
-        return buildResult(finalMessages, preferredTitle, fallbackModelId, null)
+        return buildResult(finalMessages, preferredTitle, fallbackModelId, null, sourceUrl)
     }
 
     private fun classifyRoleLabel(rawLabel: String): ChatRole {
@@ -563,7 +677,8 @@ object ChatHistoryImporter {
         messages: List<ChatMessage>,
         preferredTitle: String?,
         fallbackModelId: String,
-        systemInstruction: String?
+        systemInstruction: String?,
+        sourceUrl: String? = null
     ): ImportedChatResult {
         val autoTitle = sanitizeTitle(preferredTitle) ?: deriveSessionTitle(messages)
         val hasHtmlBuild = messages.any {
@@ -576,7 +691,8 @@ object ChatHistoryImporter {
             modelId = StudioCatalog.modelById(fallbackModelId).id,
             isBuildMode = hasHtmlBuild,
             updatedAtMillis = System.currentTimeMillis(),
-            messages = messages
+            messages = messages,
+            sourceUrl = sourceUrl?.trim()?.takeIf { it.isNotBlank() && it != "null" }
         )
         return ImportedChatResult(session = session, systemInstruction = systemInstruction)
     }

@@ -172,6 +172,7 @@ fun GeminiChatScreen(
     onDeleteSession: (String) -> Unit,
     onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> List<ChatSession>,
     onImportFromWebStudio: () -> Unit,
+    onRefreshWebSync: () -> Unit = {},
     onSwitchToWebStudio: (url: String?) -> Unit,
     onOpenUrl: (String) -> Unit,
     onCopyText: (String) -> Unit,
@@ -228,6 +229,12 @@ fun GeminiChatScreen(
 
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
+    }
+
+    LaunchedEffect(drawerState.isOpen) {
+        if (drawerState.isOpen && hasOpenedWebStudio) {
+            onRefreshWebSync()
+        }
     }
 
     // Zero-permission multi-visual media picker (up to 10 photos/videos)

@@ -55,7 +55,6 @@ import com.example.export.ExportedDocument
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
-import com.example.ui.screens.ArenaChatScreen
 import com.example.ui.screens.GeminiChatScreen
 import com.example.ui.screens.PromptHelperScreen
 import com.example.ui.screens.SectionsScreen
@@ -130,7 +129,7 @@ fun StudioApp(
 
     val handleBack = uiState.isZenMode ||
         uiState.isFindBarOpen ||
-        uiState.isTopBarExpanded ||
+        (uiState.activeTab == StudioTab.STUDIO && uiState.isTopBarExpanded) ||
         uiState.activeTab != StudioTab.STUDIO ||
         (uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack)
 
@@ -138,9 +137,8 @@ fun StudioApp(
         when {
             uiState.isZenMode -> viewModel.setZenMode(false)
             uiState.isFindBarOpen -> viewModel.closeFindBar()
-            uiState.isTopBarExpanded && (uiState.activeTab == StudioTab.STUDIO || uiState.activeTab == StudioTab.ARENA) ->
-                viewModel.setTopBarExpanded(false)
             uiState.activeTab != StudioTab.STUDIO -> viewModel.selectTab(StudioTab.STUDIO)
+            uiState.isTopBarExpanded -> viewModel.setTopBarExpanded(false)
             uiState.activeWorkspaceMode.isWebWorkspace && uiState.canGoBack ->
                 viewModel.webViewController.goBack()
         }
@@ -157,8 +155,7 @@ fun StudioApp(
         topBar = {
             if (!uiState.isZenMode) {
                 StudioTopBar(
-                    isExpanded = uiState.isTopBarExpanded ||
-                        (uiState.activeTab != StudioTab.STUDIO && uiState.activeTab != StudioTab.ARENA),
+                    isExpanded = uiState.isTopBarExpanded || uiState.activeTab != StudioTab.STUDIO,
                     activeTab = uiState.activeTab,
                     activeWorkspaceMode = uiState.activeWorkspaceMode,
                     currentUrl = uiState.currentUrl,
@@ -173,7 +170,7 @@ fun StudioApp(
                     findActiveMatch = uiState.findActiveMatch,
                     findTotalMatches = uiState.findTotalMatches,
                     onToggleExpanded = {
-                        if (uiState.activeTab != StudioTab.STUDIO && uiState.activeTab != StudioTab.ARENA) {
+                        if (uiState.activeTab != StudioTab.STUDIO) {
                             viewModel.selectTab(StudioTab.STUDIO)
                         } else {
                             viewModel.toggleTopBarExpanded()
@@ -299,6 +296,7 @@ fun StudioApp(
                                 }
                             }
                         },
+                        onRefreshWebSync = viewModel::syncVisitedWebChatNow,
                         onSwitchToWebStudio = { url ->
                             viewModel.switchWorkspaceMode(StudioWorkspaceMode.WEB_STUDIO, url)
                         },
@@ -328,35 +326,6 @@ fun StudioApp(
                     color = MaterialTheme.colorScheme.background
                 ) {
                     when (uiState.activeTab) {
-                        StudioTab.ARENA -> ArenaChatScreen(
-                            arenaApiKey = uiState.preferences.arenaApiKey,
-                            arenaModelId = uiState.preferences.arenaModelId,
-                            messages = uiState.arenaMessages,
-                            composerText = uiState.arenaComposerText,
-                            pendingAttachments = uiState.arenaPendingAttachments,
-                            isStreaming = uiState.isArenaStreaming,
-                            statusNotice = uiState.arenaStatusNotice,
-                            onComposerChange = viewModel::updateArenaComposerText,
-                            onSendMessage = viewModel::sendArenaMessage,
-                            onStopStreaming = viewModel::stopArenaStreaming,
-                            onNewChat = viewModel::startNewArenaChat,
-                            onRegenerateLast = viewModel::regenerateLastArenaResponse,
-                            onSaveArenaApiKey = { key ->
-                                viewModel.setArenaApiKey(key)
-                                showMessage(
-                                    if (key.isNotBlank()) context.getString(R.string.msg_api_key_saved)
-                                    else context.getString(R.string.msg_api_key_cleared)
-                                )
-                            },
-                            onSaveArenaModelId = viewModel::setArenaModelId,
-                            onAddAttachments = viewModel::addArenaAttachments,
-                            onRemoveAttachment = viewModel::removeArenaAttachment,
-                            onOpenPlatformPage = {
-                                viewModel.openUrl(StudioCatalog.ARENA_PLATFORM_URL)
-                            },
-                            onCopyText = { text -> copyToClipboard(text) },
-                            onShowMessage = ::showMessage
-                        )
                         StudioTab.SECTIONS -> SectionsScreen(
                             currentUrl = uiState.currentUrl,
                             recentPages = uiState.recentPages,

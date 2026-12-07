@@ -34,14 +34,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
@@ -92,13 +90,6 @@ private val TopNavItems = listOf(
         testTag = "nav_tab_studio"
     ),
     TopNavItem(
-        tab = StudioTab.ARENA,
-        labelRes = R.string.nav_arena,
-        selectedIcon = Icons.Rounded.Forum,
-        unselectedIcon = Icons.Outlined.Forum,
-        testTag = "nav_tab_arena"
-    ),
-    TopNavItem(
         tab = StudioTab.SECTIONS,
         labelRes = R.string.nav_sections,
         selectedIcon = Icons.Rounded.Apps,
@@ -120,9 +111,6 @@ private val TopNavItems = listOf(
         testTag = "nav_tab_tools"
     )
 )
-
-private val ArenaOrangeBg = Color(0xFFFFF7ED)
-private val ArenaOrangeInk = Color(0xFFEA580C)
 
 @Composable
 fun StudioTopBar(
@@ -198,20 +186,6 @@ fun StudioTopBar(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 when {
-                                    activeTab == StudioTab.ARENA -> {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(9.dp)
-                                                .clip(CircleShape)
-                                                .background(ArenaOrangeInk)
-                                        )
-                                        Text(
-                                            text = "Arena · Claude 5.5 High",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1
-                                        )
-                                    }
                                     activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP -> {
                                         com.example.ui.components.GeminiTwoStarsIcon(size = 12.dp)
                                         Text(
@@ -269,10 +243,10 @@ fun StudioTopBar(
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(
-                                    when {
-                                        activeTab == StudioTab.ARENA -> ArenaOrangeInk
-                                        isLoading && activeWorkspaceMode.isWebWorkspace -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.outline
+                                    if (isLoading && activeWorkspaceMode.isWebWorkspace) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outline
                                     }
                                 )
                         )
@@ -292,16 +266,15 @@ fun StudioTopBar(
                         ) {
                             TopNavItems.forEach { item ->
                                 val selected = activeTab == item.tab
-                                val isArenaSelected = selected && item.tab == StudioTab.ARENA
-                                val bgColor = when {
-                                    isArenaSelected -> ArenaOrangeBg
-                                    selected -> MaterialTheme.colorScheme.primaryContainer
-                                    else -> MaterialTheme.colorScheme.surfaceContainer
+                                val bgColor = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainer
                                 }
-                                val fgColor = when {
-                                    isArenaSelected -> ArenaOrangeInk
-                                    selected -> MaterialTheme.colorScheme.onPrimaryContainer
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                val fgColor = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
                                 }
 
                                 Surface(

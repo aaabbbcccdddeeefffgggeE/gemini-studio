@@ -3,7 +3,6 @@
 
     <!-- Navigation Tabs -->
     <string name="nav_studio">AI</string>
-    <string name="nav_arena">Arena</string>
     <string name="nav_sections">Разделы</string>
     <string name="nav_prompts">Промпты</string>
     <string name="nav_tools">Утилиты</string>
@@ -58,12 +57,6 @@
     <string name="tool_show_thoughts">Показывать размышления</string>
     <string name="thinking_drawer_label">Размышления модели</string>
     <string name="sources_header_label">Источники</string>
-    <string name="arena_header_subtitle">Claude 5.5 High · platform.arena.ai</string>
-    <string name="arena_api_key_title">Arena API-ключ</string>
-    <string name="arena_api_key_where_steps">1. Откройте platform.arena.ai и войдите в аккаунт.\n2. Создайте API-ключ (API Keys) и вставьте его сюда.\nПримечание: веб-чат arena.ai бесплатный, но для вызова Claude 5.5 High через api.arena.ai обычно нужен баланс в workspace (стартовые кредиты привязаны к coding-router-preview).</string>
-    <string name="arena_input_placeholder">Спросите Claude 5.5 High…</string>
-    <string name="arena_thinking">Claude 5.5 High думает…</string>
-    <string name="arena_model_override_label">ID модели Arena API</string>
 
     <string name="api_key_dialog_title">Gemini API-ключ</string>
     <string name="api_key_card_title">Подключите ваш Gemini API-ключ</string>
@@ -133,7 +126,7 @@
 
     <!-- Sections Screen -->
     <string name="sections_header">Разделы и API-ключи</string>
-    <string name="sections_subheader">API-ключи Google и Arena, веб-конструктор Build, библиотека и документация</string>
+    <string name="sections_subheader">API-ключи Google AI Studio, веб-конструктор Build, библиотека и документация</string>
     <string name="custom_url_title">Открыть произвольную ссылку</string>
     <string name="custom_url_placeholder">aistudio.google.com/...</string>
     <string name="action_open">Открыть</string>

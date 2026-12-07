@@ -83,6 +83,7 @@ object GeminiApiClient {
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     private const val INLINE_BYTE_THRESHOLD = 3_500_000L
     private const val MAX_504_RETRIES = 3
+    private const val MAX_429_RETRIES = 2
     internal const val RETRY_504_DELAY_MS = 5_000L
 
     private val wsClient: OkHttpClient by lazy {
@@ -212,6 +213,7 @@ object GeminiApiClient {
         val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
 
         streamSseWithRetry(
+            modelId = modelId,
             retryDelayMs = RETRY_504_DELAY_MS,
             openAndStream = { onChunk ->
                 var connection: HttpURLConnection? = null
@@ -269,12 +271,14 @@ object GeminiApiClient {
     }.flowOn(Dispatchers.IO)
 
     internal fun streamSseWithRetry(
+        modelId: String = "",
         retryDelayMs: Long = RETRY_504_DELAY_MS,
         maxRetries: Int = MAX_504_RETRIES,
         openAndStream: suspend (onChunk: suspend (String) -> Unit) -> GeminiHttpResult
     ): Flow<GeminiStreamEvent> = flow {
-        var attempt = 0
-        while (attempt <= maxRetries) {
+        var retry504Attempt = 0
+        var retry429Attempt = 0
+        while (true) {
             var receivedAnyOutput = false
             val accumulatedQueries = LinkedHashSet<String>()
             val accumulatedSources = linkedMapOf<String, GroundingSource>()
@@ -316,15 +320,15 @@ object GeminiApiClient {
             }
 
             if (result.statusCode == 504) {
-                if (attempt < maxRetries) {
+                if (retry504Attempt < maxRetries) {
                     val retrySec = (retryDelayMs / 1000L).coerceAtLeast(1L)
                     emit(
                         GeminiStreamEvent.StatusNotice(
-                            "Error 504: Модель сейчас используется слишком часто (высокая нагрузка / таймаут шлюза). Повтор через $retrySec секунд… (${attempt + 1}/$maxRetries)"
+                            "Error 504: Модель сейчас используется слишком часто (высокая нагрузка / таймаут шлюза). Повтор через $retrySec секунд… (${retry504Attempt + 1}/$maxRetries)"
                         )
                     )
                     delay(retryDelayMs)
-                    attempt++
+                    retry504Attempt++
                     continue
                 } else {
                     emit(
@@ -336,8 +340,44 @@ object GeminiApiClient {
                 }
             }
 
+            if (result.statusCode == 429) {
+                val rateInfo = parseRateLimitInfo(result.errorBody)
+                val serverSuggestedMs = rateInfo.retryDelayMs
+                val effectiveDelayMs = when {
+                    retryDelayMs < 1_000L -> retryDelayMs
+                    serverSuggestedMs != null -> serverSuggestedMs.coerceIn(2_000L, 12_000L)
+                    else -> retryDelayMs
+                }
+                val canAutoRetry = !rateInfo.isZeroQuota &&
+                    retry429Attempt < MAX_429_RETRIES &&
+                    (serverSuggestedMs == null || serverSuggestedMs <= 12_000L)
+
+                if (canAutoRetry) {
+                    val waitSec = (effectiveDelayMs / 1000L).coerceAtLeast(1L)
+                    emit(
+                        GeminiStreamEvent.StatusNotice(
+                            "Error 429: Лимит запросов в минуту. Повтор через $waitSec секунд… (${retry429Attempt + 1}/$MAX_429_RETRIES)"
+                        )
+                    )
+                    delay(effectiveDelayMs)
+                    retry429Attempt++
+                    continue
+                } else {
+                    emit(
+                        GeminiStreamEvent.Error(
+                            parseApiErrorMessage(429, result.errorBody, modelId)
+                        )
+                    )
+                    return@flow
+                }
+            }
+
             if (result.statusCode !in 200..299) {
-                emit(GeminiStreamEvent.Error(parseApiErrorMessage(result.statusCode, result.errorBody)))
+                emit(
+                    GeminiStreamEvent.Error(
+                        parseApiErrorMessage(result.statusCode, result.errorBody, modelId)
+                    )
+                )
                 return@flow
             }
 
@@ -969,7 +1009,59 @@ object GeminiApiClient {
     internal fun extractTextFromChunk(rawJson: String): String? =
         parseSseChunk(rawJson)?.textDelta
 
-    private fun parseApiErrorMessage(statusCode: Int, rawBody: String): String {
+    internal data class RateLimitInfo(
+        val apiMessage: String? = null,
+        val retryDelayMs: Long? = null,
+        val isZeroQuota: Boolean = false,
+        val quotaMetrics: List<String> = emptyList()
+    )
+
+    internal fun parseRateLimitInfo(rawBody: String): RateLimitInfo {
+        if (rawBody.isBlank()) return RateLimitInfo()
+        return runCatching {
+            val err = JSONObject(rawBody).optJSONObject("error") ?: return@runCatching RateLimitInfo()
+            val msg = err.optString("message").takeIf { it.isNotBlank() }
+            var retryMs: Long? = null
+            var zeroQuota = msg?.contains("limit: 0", ignoreCase = true) == true ||
+                msg?.contains("limit:0", ignoreCase = true) == true
+            val metrics = mutableListOf<String>()
+
+            val details = err.optJSONArray("details")
+            if (details != null) {
+                for (i in 0 until details.length()) {
+                    val item = details.optJSONObject(i) ?: continue
+                    val type = item.optString("@type")
+                    if (type.endsWith("RetryInfo") || item.has("retryDelay")) {
+                        val delayStr = item.optString("retryDelay").trim().removeSuffix("s")
+                        delayStr.toDoubleOrNull()?.let { sec ->
+                            retryMs = (sec * 1000.0).toLong().coerceAtLeast(1000L)
+                        }
+                    }
+                    val violations = item.optJSONArray("violations")
+                    if (violations != null) {
+                        for (v in 0 until violations.length()) {
+                            val vio = violations.optJSONObject(v) ?: continue
+                            val metric = vio.optString("quotaMetric").ifBlank { vio.optString("quotaId") }
+                            if (metric.isNotBlank()) metrics += metric
+                            if (vio.optString("quotaValue") == "0") zeroQuota = true
+                        }
+                    }
+                }
+            }
+            RateLimitInfo(
+                apiMessage = msg,
+                retryDelayMs = retryMs,
+                isZeroQuota = zeroQuota,
+                quotaMetrics = metrics
+            )
+        }.getOrDefault(RateLimitInfo())
+    }
+
+    internal fun parseApiErrorMessage(
+        statusCode: Int,
+        rawBody: String,
+        modelId: String = ""
+    ): String {
         val apiMessage = runCatching {
             JSONObject(rawBody).optJSONObject("error")?.optString("message")
         }.getOrNull()?.takeIf { it.isNotBlank() }
@@ -979,8 +1071,30 @@ object GeminiApiClient {
                 "Неверный API-ключ. Проверьте ключ в Google AI Studio (aistudio.google.com/apikey)."
             statusCode == 401 || statusCode == 403 ->
                 "Доступ отклонён ($statusCode). Проверьте валидность API-ключа в aistudio.google.com/apikey."
-            statusCode == 429 ->
-                "Превышен лимит запросов (429). Подождите немного или переключитесь на бесплатную модель 4 Hydrogen."
+            statusCode == 429 -> {
+                val rateInfo = parseRateLimitInfo(rawBody)
+                val isHydrogen = modelId.equals("gemini-4-hydrogen", ignoreCase = true)
+                val mentionsSearchOrUrl = apiMessage?.contains("search", ignoreCase = true) == true ||
+                    apiMessage?.contains("grounding", ignoreCase = true) == true ||
+                    rateInfo.quotaMetrics.any {
+                        it.contains("search", ignoreCase = true) || it.contains("grounding", ignoreCase = true)
+                    }
+                val hint = when {
+                    mentionsSearchOrUrl ->
+                        "У Google Search Grounding / URL Context отдельные жёсткие лимиты на бесплатном тарифе — попробуйте отключить их в инструментах (⚙ рядом с 1 FPS)."
+                    rateInfo.isZeroQuota ->
+                        "Для этого ключа или текущей комбинации модели/инструментов на бесплатном тарифе квота равна 0 (или отключите Google Search / URL Context в ⚙, или проверьте лимиты в aistudio.google.com/usage)."
+                    !isHydrogen && modelId.isNotBlank() ->
+                        "Подождите немного или переключитесь на бесплатную модель 4 Hydrogen."
+                    else ->
+                        "Превышена квота запросов (RPM/RPD) или лимит инструментов. Подождите 10–30 сек, либо отключите лишние инструменты в ⚙ и проверьте aistudio.google.com/usage."
+                }
+                if (apiMessage != null) {
+                    "Error 429 ($hint)\n\nОтвет Google: $apiMessage"
+                } else {
+                    "Error 429: $hint"
+                }
+            }
             statusCode == 504 ->
                 "Error 504: Модель сейчас перегружена (высокая нагрузка / таймаут шлюза)."
             apiMessage != null -> "Ошибка Gemini API ($statusCode): $apiMessage"

@@ -2,7 +2,6 @@ package com.example.model
 
 enum class StudioTab {
     STUDIO,
-    ARENA,
     SECTIONS,
     PROMPTS,
     TOOLS
@@ -153,7 +152,8 @@ data class ChatSession(
     val modelId: String = StudioCatalog.geminiModels.first().id,
     val isBuildMode: Boolean = false,
     val updatedAtMillis: Long = System.currentTimeMillis(),
-    val messages: List<ChatMessage> = emptyList()
+    val messages: List<ChatMessage> = emptyList(),
+    val sourceUrl: String? = null
 )
 
 data class GeminiStarterPrompt(
@@ -207,10 +207,6 @@ object StudioCatalog {
     const val API_KEY_URL = "https://aistudio.google.com/apikey"
     const val BUILD_APPS_URL = "https://aistudio.google.com/apps"
     const val ARENA_URL = "https://arena.ai/"
-    const val ARENA_PLATFORM_URL = "https://platform.arena.ai"
-    const val ARENA_API_BASE_URL = "https://api.arena.ai/v1"
-    const val ARENA_CLAUDE_MODEL_ID = "claude-opus-5-5-high"
-    const val ARENA_CLAUDE_MODEL_LABEL = "Claude 5.5 High"
     const val MAX_MEDIA_ATTACHMENTS = 10
 
     val geminiModels: List<GeminiModelOption> = listOf(
@@ -298,14 +294,6 @@ object StudioCatalog {
             url = BUILD_APPS_URL,
             badge = "Build",
             kind = SectionKind.BUILD_APPS
-        ),
-        StudioSection(
-            id = "arena_platform",
-            title = "Arena Platform (API Keys)",
-            subtitle = "Панель platform.arena.ai для получения API-ключа Arena (Claude 5.5 High)",
-            url = ARENA_PLATFORM_URL,
-            badge = "Arena API",
-            kind = SectionKind.API_KEYS
         ),
         StudioSection(
             id = "library",

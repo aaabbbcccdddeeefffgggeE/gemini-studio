@@ -236,5 +236,9 @@ private fun formatSessionMeta(session: ChatSession): String {
     val fmt = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
     val dateStr = fmt.format(Date(session.updatedAtMillis))
     val modelShort = StudioCatalog.modelById(session.modelId).label
-    return "$dateStr · $modelShort"
+    return if (!session.sourceUrl.isNullOrBlank()) {
+        "$dateStr · AI Studio · $modelShort"
+    } else {
+        "$dateStr · $modelShort"
+    }
 }
