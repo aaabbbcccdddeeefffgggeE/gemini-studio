@@ -1250,7 +1250,7 @@ fun GeminiChatScreen(
 
     if (showImportDialog) {
         ImportHistoryDialog(
-            hasOpenedWebStudio = hasOpenedWebStudio,
+            hasOpenedWebStudio = hasOpenedWebStudio || usePlaygroundBridge,
             onImportRaw = { raw, title ->
                 val imported = onImportHistoryRaw(raw, title)
                 when {

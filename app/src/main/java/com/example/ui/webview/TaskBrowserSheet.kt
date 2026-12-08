@@ -2,9 +2,11 @@ package com.example.ui.webview
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -45,6 +47,11 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VpnLock
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -185,11 +192,11 @@ fun TaskBrowserOverlayHost(
                                 .weight(1f)
                                 .height(38.dp)
                         ) {
-                            Box(
-                                contentAlignment = Alignment.CenterStart,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(horizontal = 10.dp)
+                                    .padding(start = 10.dp, end = 4.dp)
                             ) {
                                 BasicTextField(
                                     value = urlDraft,
@@ -204,9 +211,32 @@ fun TaskBrowserOverlayHost(
                                         onGo = { controller.loadUrl(urlDraft) }
                                     ),
                                     modifier = Modifier
-                                        .fillMaxWidth()
+                                        .weight(1f)
+                                        .onPreviewKeyEvent { evt ->
+                                            if (evt.type == KeyEventType.KeyDown &&
+                                                (evt.key == Key.Enter || evt.key == Key.NumPadEnter)
+                                            ) {
+                                                controller.loadUrl(urlDraft)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
                                         .testTag("task_browser_url_input")
                                 )
+                                IconButton(
+                                    onClick = { controller.loadUrl(urlDraft) },
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .testTag("task_browser_go_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = stringResource(R.string.cd_forward),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                         IconButton(
@@ -239,14 +269,16 @@ fun TaskBrowserOverlayHost(
                             )
                         }
                         Surface(
-                            onClick = { controller.toggleRouteModeAndReload() },
+                            onClick = { controller.toggleRouteModeAndReload(urlDraft) },
                             shape = RoundedCornerShape(999.dp),
                             color = if (routeState.mode == TaskRouteMode.DIRECT) {
                                 MaterialTheme.colorScheme.tertiaryContainer
                             } else {
                                 MaterialTheme.colorScheme.primaryContainer
                             },
-                            modifier = Modifier.testTag("task_browser_route_pill")
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("task_browser_route_pill")
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
@@ -377,7 +409,7 @@ fun TaskBrowserOverlayHost(
                                     setSupportZoom(true)
                                     javaScriptCanOpenWindowsAutomatically = true
                                     setSupportMultipleWindows(false)
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                     cacheMode = WebSettings.LOAD_DEFAULT
                                 }
 
@@ -387,20 +419,20 @@ fun TaskBrowserOverlayHost(
                                     }
 
                                     override fun onReceivedTitle(view: WebView?, title: String?) {
-                                        onUrlOrTitleChanged(
-                                            view?.url.orEmpty(),
-                                            title.orEmpty()
-                                        )
+                                        val safeUrl = view?.url.orEmpty()
+                                        if (!controller.isErrorUrl(safeUrl)) {
+                                            onUrlOrTitleChanged(safeUrl, title.orEmpty())
+                                        }
                                     }
                                 }
 
                                 webViewClient = object : WebViewClient() {
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                        if (!url.isNullOrBlank()) {
+                                        if (!url.isNullOrBlank() && !controller.isErrorUrl(url)) {
                                             controller.onPageStarted(url)
                                             urlDraft = url
                                             onUrlOrTitleChanged(url, view?.title.orEmpty())
-                                        } else {
+                                        } else if (url.isNullOrBlank()) {
                                             controller.setPageLoading(true)
                                         }
                                         canGoBack = view?.canGoBack() == true
@@ -412,7 +444,7 @@ fun TaskBrowserOverlayHost(
                                         controller.flushCookies()
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
-                                        if (!url.isNullOrBlank()) {
+                                        if (!url.isNullOrBlank() && !controller.isErrorUrl(url)) {
                                             urlDraft = url
                                             onUrlOrTitleChanged(url, view?.title.orEmpty())
                                         }
@@ -432,6 +464,18 @@ fun TaskBrowserOverlayHost(
                                         }
                                     }
 
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        handler?.cancel()
+                                        controller.onMainFrameSslError(
+                                            url = error?.url,
+                                            primaryError = error?.primaryError ?: -1
+                                        )
+                                    }
+
                                     override fun doUpdateVisitedHistory(
                                         view: WebView?,
                                         url: String?,
@@ -439,7 +483,7 @@ fun TaskBrowserOverlayHost(
                                     ) {
                                         canGoBack = view?.canGoBack() == true
                                         canGoForward = view?.canGoForward() == true
-                                        if (!url.isNullOrBlank()) {
+                                        if (!url.isNullOrBlank() && !controller.isErrorUrl(url)) {
                                             urlDraft = url
                                             onUrlOrTitleChanged(url, view?.title.orEmpty())
                                         }

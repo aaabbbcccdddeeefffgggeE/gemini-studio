@@ -93,6 +93,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var activeTaskJob: Job? = null
     private var autoSyncJob: Job? = null
     private var warmUpPoolJob: Job? = null
+    private var readinessPollJob: Job? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
 
     private val _uiState = MutableStateFlow(StudioUiState())
@@ -241,6 +242,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         urlToLoad?.let { webViewController.loadUrl(it) }
+        if (mode == StudioWorkspaceMode.GEMINI_APP && _uiState.value.preferences.usePlaygroundBridge) {
+            refreshPlaygroundReadiness()
+        }
         if (mode == StudioWorkspaceMode.WEB_STUDIO &&
             urlToLoad == null &&
             ChatHistoryImporter.isSyncableAiStudioChatUrl(resolvedCurrentUrl)
@@ -328,6 +332,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.preferences.usePlaygroundBridge) {
             viewModelScope.launch {
                 webViewController.openNewPlaygroundChat(temporary = false)
+                delay(350L)
+                refreshPlaygroundReadiness()
             }
         }
         _uiState.update {
@@ -363,7 +369,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob = null
         lastUserAttachments = emptyList()
         _uiState.update {
-            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(it.preferences.thinkingLevel)
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                requested = it.preferences.thinkingLevel,
+                usePlayground = it.preferences.usePlaygroundBridge
+            )
             it.copy(
                 activeChatId = target.id,
                 chatMessages = target.messages,
@@ -377,10 +386,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isTopBarExpanded = false,
                 taskAgentState = TaskAgentState(
                     commanderThinking = cmdThinking,
+                    executorModelId = if (it.preferences.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
-                    pageTitle = it.taskAgentState.pageTitle
+                    pageTitle = it.taskAgentState.pageTitle,
+                    poolState = taskPoolController.poolState.value
                 )
             )
         }
@@ -561,6 +572,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val newMessages = primary.session.messages
         if (newMessages.isEmpty()) return null
+        if (!switchToSession && ChatHistoryImporter.isInternalTaskProtocolSession(newMessages)) {
+            return null
+        }
         val newSig = buildMessagesSignature(newMessages) + "|" + primary.session.title + "|" + (canonicalKey ?: "")
 
         var resultSession: ChatSession? = null
@@ -833,6 +847,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openTaskBrowser() {
+        taskBrowserController.resumeDirectRouteIfNeeded()
         _uiState.update { state ->
             state.copy(
                 taskAgentState = state.taskAgentState.copy(
@@ -912,6 +927,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val targetMsgId = currentTask.targetMessageId ?: return
 
         taskBrowserController.flushCookies()
+        taskBrowserController.resumeDirectRouteIfNeeded()
         val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
             requested = stateSnapshot.preferences.thinkingLevel,
             usePlayground = stateSnapshot.preferences.usePlaygroundBridge
@@ -1191,9 +1207,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (!state.preferences.usePlaygroundBridge || !webViewController.hasAttachedWebView()) return
         if (state.activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) return
-        viewModelScope.launch {
-            val readiness = webViewController.inspectPlaygroundReadiness()
-            _uiState.update { it.copy(playgroundStatus = readiness.status) }
+        readinessPollJob?.cancel()
+        readinessPollJob = viewModelScope.launch {
+            // Poll briefly so Angular SPA hydration completing after onPageFinished always flips READY
+            for (attempt in 0 until 24) {
+                val cur = _uiState.value
+                if (!cur.preferences.usePlaygroundBridge || !webViewController.hasAttachedWebView()) return@launch
+                if (cur.activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) return@launch
+
+                val readiness = webViewController.inspectPlaygroundReadiness()
+                val mappedStatus = when {
+                    readiness.status == PlaygroundStatus.WRONG_PAGE &&
+                        (readiness.url.isBlank() || readiness.url == "about:blank") -> PlaygroundStatus.LOADING
+                    else -> readiness.status
+                }
+                _uiState.update { it.copy(playgroundStatus = mappedStatus) }
+                if (mappedStatus == PlaygroundStatus.READY || mappedStatus == PlaygroundStatus.LOGIN_REQUIRED) {
+                    return@launch
+                }
+                if (readiness.status == PlaygroundStatus.WRONG_PAGE &&
+                    readiness.url.startsWith("http") &&
+                    !readiness.url.contains("aistudio.google.com", ignoreCase = true)
+                ) {
+                    return@launch
+                }
+                delay(500L)
+            }
         }
     }
 
@@ -1800,6 +1839,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onPageStarted(url: String?, canBack: Boolean, canForward: Boolean) {
         _uiState.update {
+            val isLoginUrl = url?.contains("accounts.google.com", ignoreCase = true) == true
+            val isAlreadyOnAiStudio = it.playgroundStatus == PlaygroundStatus.READY &&
+                url?.contains("aistudio.google.com", ignoreCase = true) == true
             it.copy(
                 currentUrl = url ?: it.currentUrl,
                 isLoading = true,
@@ -1807,12 +1849,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 errorDescription = null,
                 canGoBack = canBack,
                 canGoForward = canForward,
-                playgroundStatus = if (it.preferences.usePlaygroundBridge && url?.contains("accounts.google.com") == true) {
-                    PlaygroundStatus.LOGIN_REQUIRED
-                } else if (it.preferences.usePlaygroundBridge && it.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB) {
-                    PlaygroundStatus.LOADING
-                } else {
-                    it.playgroundStatus
+                playgroundStatus = when {
+                    it.preferences.usePlaygroundBridge && isLoginUrl -> PlaygroundStatus.LOGIN_REQUIRED
+                    it.preferences.usePlaygroundBridge &&
+                        it.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB &&
+                        !isAlreadyOnAiStudio -> PlaygroundStatus.LOADING
+                    else -> it.playgroundStatus
                 }
             )
         }
@@ -1825,7 +1867,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isLoading = progress < 100
             )
         }
-        if (progress >= 90) {
+        if (progress >= 95 && _uiState.value.playgroundStatus != PlaygroundStatus.READY) {
             refreshPlaygroundReadiness()
         }
     }
@@ -1845,6 +1887,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 canGoBack = canBack,
                 canGoForward = canForward
             )
+        }
+        if (_uiState.value.preferences.usePlaygroundBridge &&
+            nextUrl.contains("aistudio.google.com", ignoreCase = true)
+        ) {
+            refreshPlaygroundReadiness()
         }
         if (nextUrl != prevUrl &&
             _uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&

@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 
 enum class TaskRouteMode(val shortLabel: String) {
@@ -32,11 +35,12 @@ data class TaskBrowserRouteState(
 /**
  * Manages routing for the dedicated Task Browser WebView:
  * - Default mode uses the device's system route (e.g. Karing VPN).
- * - Direct fallback mode binds the process sockets to the underlying physical
- *   Wi-Fi / Cellular network (bypassing VPN when allowBypass is supported) and
- *   applies ProxyController DIRECT override so WebView ignores local proxies.
- * - Meanwhile, GeminiApiClient uses [openConnectionPreferringVpn] so LLM API calls
- *   continue routing over the VPN network even while WebView loads a direct site.
+ * - Direct fallback mode requests/binds the process sockets to the underlying physical
+ *   Wi-Fi / Cellular network (bypassing VPN when allowBypass is supported) and awaits
+ *   ProxyController DIRECT override so WebView ignores local VPN proxies.
+ * - Meanwhile, GeminiApiClient uses [openConnectionPreferringVpn] and Playground LLM turns
+ *   temporarily suspend direct bypass via [suspendDirectBypassForPlayground] so AI Studio
+ *   remains reachable through VPN while TaskBrowser keeps its Direct mode state.
  */
 object TaskNetworkRouter {
 
@@ -47,10 +51,16 @@ object TaskNetworkRouter {
     private var isDirectBypassActive: Boolean = false
 
     @Volatile
+    private var isDirectSuspendedForPlayground: Boolean = false
+
+    @Volatile
     private var cachedVpnNetwork: Network? = null
 
     @Volatile
     private var cachedPhysicalNetwork: Network? = null
+
+    @Volatile
+    private var requestedPhysicalNetwork: Network? = null
 
     @Volatile
     private var callbackRegistered: Boolean = false
@@ -58,7 +68,14 @@ object TaskNetworkRouter {
     @Volatile
     private var proxyOverrideApplied: Boolean = false
 
-    private val directExecutor = Executor { runnable -> runnable.run() }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { runnable ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runnable.run()
+        } else {
+            mainHandler.post(runnable)
+        }
+    }
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext ?: return
@@ -66,13 +83,17 @@ object TaskNetworkRouter {
         if (callbackRegistered) return
         synchronized(this) {
             if (callbackRegistered) return
+            val cm = runCatching {
+                appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            }.getOrNull() ?: return
+
+            // 1. Observe ALL networks (including TRANSPORT_VPN by removing NET_CAPABILITY_NOT_VPN)
             runCatching {
-                val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    ?: return@runCatching
-                val request = NetworkRequest.Builder()
+                val allRequest = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build()
-                cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+                cm.registerNetworkCallback(allRequest, object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         refreshDetectedNetworks(appCtx)
                     }
@@ -85,8 +106,31 @@ object TaskNetworkRouter {
                         refreshDetectedNetworks(appCtx)
                     }
                 })
-                callbackRegistered = true
             }
+
+            // 2. Actively request an underlying non-VPN physical network (Wi-Fi / Cellular)
+            // so a valid Network handle remains available even when VPN is the active default.
+            runCatching {
+                val physicalRequest = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm.requestNetwork(physicalRequest, object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        requestedPhysicalNetwork = network
+                        refreshDetectedNetworks(appCtx)
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (requestedPhysicalNetwork == network) {
+                            requestedPhysicalNetwork = null
+                        }
+                        refreshDetectedNetworks(appCtx)
+                    }
+                })
+            }
+
+            callbackRegistered = true
         }
     }
 
@@ -121,6 +165,7 @@ object TaskNetworkRouter {
         }
 
         runCatching { inspectNetwork(cm.activeNetwork) }
+        runCatching { inspectNetwork(requestedPhysicalNetwork) }
         @Suppress("DEPRECATION")
         runCatching {
             cm.allNetworks.forEach { inspectNetwork(it) }
@@ -143,7 +188,8 @@ object TaskNetworkRouter {
         context: Context?,
         mode: TaskRouteMode,
         isFallbackAttempt: Boolean = false,
-        statusLabel: String? = null
+        statusLabel: String? = null,
+        onApplied: ((directBoundOk: Boolean) -> Unit)? = null
     ) {
         if (context != null) {
             ensureInitialized(context)
@@ -153,45 +199,131 @@ object TaskNetworkRouter {
             runCatching { ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
         }
 
+        var directBoundOk = true
+        var effectiveLabel = statusLabel
+
         when (mode) {
             TaskRouteMode.VPN -> {
                 isDirectBypassActive = false
+                isDirectSuspendedForPlayground = false
                 if (cm != null) {
                     runCatching { cm.bindProcessToNetwork(null) }
                 }
-                if (proxyOverrideApplied) {
-                    runCatching {
-                        if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                            ProxyController.getInstance().clearProxyOverride(directExecutor) {}
-                            proxyOverrideApplied = false
-                        }
-                    }
-                }
+                _state.value = _state.value.copy(
+                    mode = mode,
+                    isVpnDetected = cachedVpnNetwork != null,
+                    hasDirectNetwork = cachedPhysicalNetwork != null,
+                    isFallbackAttempt = isFallbackAttempt,
+                    statusLabel = effectiveLabel
+                )
+                applyProxyOverrideAsync(direct = false, onComplete = { onApplied?.invoke(true) })
             }
 
             TaskRouteMode.DIRECT -> {
                 isDirectBypassActive = true
-                val physical = cachedPhysicalNetwork
+                isDirectSuspendedForPlayground = false
+                val physical = cachedPhysicalNetwork ?: requestedPhysicalNetwork
                 if (cm != null && physical != null) {
-                    runCatching { cm.bindProcessToNetwork(physical) }
-                }
-                runCatching {
-                    if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                        val directProxy = ProxyConfig.Builder().addDirect().build()
-                        ProxyController.getInstance().setProxyOverride(directProxy, directExecutor) {}
-                        proxyOverrideApplied = true
+                    directBoundOk = runCatching { cm.bindProcessToNetwork(physical) }.getOrDefault(false)
+                    if (!directBoundOk) {
+                        effectiveLabel = "VPN запрещает обход — включите Allow Bypass в VPN"
                     }
+                } else if (cm != null && cachedVpnNetwork != null) {
+                    directBoundOk = false
+                    effectiveLabel = "Прямая сеть (Wi-Fi/LTE) не найдена для обхода VPN"
                 }
+
+                _state.value = _state.value.copy(
+                    mode = mode,
+                    isVpnDetected = cachedVpnNetwork != null,
+                    hasDirectNetwork = physical != null,
+                    isFallbackAttempt = isFallbackAttempt,
+                    statusLabel = effectiveLabel
+                )
+                applyProxyOverrideAsync(direct = true, onComplete = { onApplied?.invoke(directBoundOk) })
+            }
+        }
+    }
+
+    private fun applyProxyOverrideAsync(direct: Boolean, onComplete: (() -> Unit)?) {
+        if (onComplete == null && !proxyOverrideApplied && !direct) return
+        val invoked = AtomicBoolean(false)
+        fun finishOnce() {
+            if (invoked.compareAndSet(false, true)) {
+                mainHandler.post { onComplete?.invoke() }
             }
         }
 
-        _state.value = _state.value.copy(
-            mode = mode,
-            isVpnDetected = cachedVpnNetwork != null,
-            hasDirectNetwork = cachedPhysicalNetwork != null,
-            isFallbackAttempt = isFallbackAttempt,
-            statusLabel = statusLabel
-        )
+        val supported = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+        }.getOrDefault(false)
+
+        if (!supported) {
+            finishOnce()
+            return
+        }
+
+        if (onComplete != null) {
+            // Safety cap so navigation never hangs if Chromium IPC callback delays
+            mainHandler.postDelayed({ finishOnce() }, 280L)
+        }
+
+        runCatching {
+            if (direct) {
+                val directProxy = ProxyConfig.Builder().addDirect().build()
+                ProxyController.getInstance().setProxyOverride(directProxy, mainExecutor) {
+                    proxyOverrideApplied = true
+                    finishOnce()
+                }
+            } else if (proxyOverrideApplied) {
+                ProxyController.getInstance().clearProxyOverride(mainExecutor) {
+                    proxyOverrideApplied = false
+                    finishOnce()
+                }
+            } else {
+                finishOnce()
+            }
+        }.onFailure {
+            finishOnce()
+        }
+    }
+
+    /**
+     * Temporarily routes process sockets back through VPN while Playground AI Studio tabs
+     * communicate with Google, without changing TaskBrowser's visible DIRECT mode state.
+     */
+    fun suspendDirectBypassForPlayground(context: Context?) {
+        if (!isDirectBypassActive || isDirectSuspendedForPlayground) return
+        isDirectSuspendedForPlayground = true
+        val cm = context?.applicationContext?.let { ctx ->
+            runCatching { ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+        }
+        if (cm != null) {
+            runCatching { cm.bindProcessToNetwork(null) }
+        }
+        applyProxyOverrideAsync(direct = false, onComplete = null)
+    }
+
+    /**
+     * Restores DIRECT physical binding before TaskBrowser executes an action or is viewed.
+     */
+    fun resumeDirectBypassForBrowser(context: Context?, onApplied: (() -> Unit)? = null) {
+        if (!isDirectBypassActive) {
+            onApplied?.invoke()
+            return
+        }
+        isDirectSuspendedForPlayground = false
+        if (context != null) {
+            refreshDetectedNetworks(context)
+        }
+        val cm = context?.applicationContext?.let { ctx ->
+            runCatching { ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+        }
+        val physical = cachedPhysicalNetwork ?: requestedPhysicalNetwork
+        if (cm != null && physical != null) {
+            runCatching { cm.bindProcessToNetwork(physical) }
+        }
+        applyProxyOverrideAsync(direct = true, onComplete = onApplied)
     }
 
     fun restoreDefaultVpn(context: Context? = null) {
@@ -212,7 +344,7 @@ object TaskNetworkRouter {
      * process network is temporarily bound to a direct physical interface for TaskBrowser.
      */
     fun openConnectionPreferringVpn(url: URL): HttpURLConnection {
-        if (isDirectBypassActive) {
+        if (isDirectBypassActive && !isDirectSuspendedForPlayground) {
             val vpn = cachedVpnNetwork
             if (vpn != null) {
                 val bound = runCatching { vpn.openConnection(url) as? HttpURLConnection }.getOrNull()
@@ -223,7 +355,7 @@ object TaskNetworkRouter {
     }
 
     fun createVpnSocketFactoryOrNull(): SocketFactory? {
-        if (!isDirectBypassActive) return null
+        if (!isDirectBypassActive || isDirectSuspendedForPlayground) return null
         val vpn = cachedVpnNetwork ?: return null
         return runCatching { vpn.socketFactory }.getOrNull()
     }

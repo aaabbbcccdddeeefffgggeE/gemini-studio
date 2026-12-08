@@ -529,6 +529,7 @@ object TaskAgentRunner {
                 onStateChange(state)
                 onStatusNotice("Main (${state.commanderThinking.label}) составляет план в Playground…")
 
+                browserController.suspendDirectForPlayground()
                 val plannerReady = poolController.ensureMainReadyForPlanning(20_000L)
                 if (plannerReady.status == com.example.ui.webview.PlaygroundStatus.LOGIN_REQUIRED) {
                     val failed = state.copy(phase = TaskAgentPhase.ERROR)
@@ -625,6 +626,10 @@ object TaskAgentRunner {
                     }
 
                 if (!targetStartUrl.isNullOrBlank()) {
+                    browserController.resumeDirectRouteIfNeeded()
+                    if (browserController.routeState.value.mode == com.example.ui.webview.TaskRouteMode.DIRECT) {
+                        delay(150L)
+                    }
                     browserController.executeAction(
                         BrowserActionResponse(
                             thought = "Открываю стартовую страницу",
@@ -645,6 +650,7 @@ object TaskAgentRunner {
                 }
 
                 if (plan.needsHumanFirst) {
+                    browserController.resumeDirectRouteIfNeeded()
                     val paused = state.copy(
                         phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                         isBrowserVisible = true,
@@ -684,6 +690,7 @@ object TaskAgentRunner {
 
                 // Acquire next ready Low slot (ping-pong Low-1 <-> Low-2)
                 onStatusNotice("Подключаю свободный Temporary Chat (Low) · шаг $currentStep…")
+                browserController.suspendDirectForPlayground()
                 val activeSlot = poolController.acquireNextReadyLowSlot(20_000L)
                 if (activeSlot == null) {
                     val poolSnap = poolController.poolState.value
@@ -769,6 +776,7 @@ object TaskAgentRunner {
 
                 when (action.action) {
                     "need_human" -> {
+                        browserController.resumeDirectRouteIfNeeded()
                         val reason = action.reason
                             ?: "Сайт требует ручного входа, капчи или подтверждения cookies."
                         val paused = state.copy(
@@ -823,6 +831,7 @@ object TaskAgentRunner {
                                 return
                             }
                             is ReviewDecision.NeedHuman -> {
+                                browserController.resumeDirectRouteIfNeeded()
                                 val paused = state.copy(
                                     phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                     isBrowserVisible = true,
@@ -873,6 +882,10 @@ object TaskAgentRunner {
                     }
 
                     else -> {
+                        browserController.resumeDirectRouteIfNeeded()
+                        if (browserController.routeState.value.mode == com.example.ui.webview.TaskRouteMode.DIRECT) {
+                            delay(150L)
+                        }
                         val execOutcome = browserController.executeAction(action, snapshot)
                         delay(260L)
                         val afterSnapshot = browserController.extractDomSnapshot()
@@ -897,6 +910,7 @@ object TaskAgentRunner {
                             state = state.copy(phase = TaskAgentPhase.REVIEWING)
                             onStateChange(state)
                             val checkpointShot = afterScreenshot ?: browserController.captureScreenshotBase64()
+                            browserController.suspendDirectForPlayground()
                             val reviewOutcome = runPlaygroundCommanderReview(
                                 poolController = poolController,
                                 state = state,
@@ -914,6 +928,7 @@ object TaskAgentRunner {
                                     return
                                 }
                                 is ReviewDecision.NeedHuman -> {
+                                    browserController.resumeDirectRouteIfNeeded()
                                     val paused = state.copy(
                                         phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                         isBrowserVisible = true,

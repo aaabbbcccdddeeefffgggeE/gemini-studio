@@ -1123,4 +1123,109 @@ class ExampleRobolectricTest {
         assertTrue(vm.uiState.value.preferences.structuredOutputEnabled)
         assertTrue(vm.uiState.value.preferences.structuredOutputSchemaJson.contains("action"))
     }
+
+    @Test
+    fun `chatHistoryImporter strips AI Studio inline role timestamps and StudioViewModel skips internal Task protocol sync`() {
+        val messyTranscript = """
+            User 1:46 PMПривет, помоги с алгеброй
+            Model • 11:33 AM
+            11:33 AM
+            Конечно! Разберём шаг за шагом.
+        """.trimIndent()
+        val parsed = ChatHistoryImporter.parse(messyTranscript)
+        assertNotNull(parsed)
+        val msgs = parsed!!.session.messages
+        assertEquals(2, msgs.size)
+        assertEquals(ChatRole.USER, msgs[0].role)
+        assertEquals("Привет, помоги с алгеброй", msgs[0].text)
+        assertEquals(ChatRole.MODEL, msgs[1].role)
+        assertEquals("Конечно! Разберём шаг за шагом.", msgs[1].text)
+        assertFalse(ChatHistoryImporter.isInternalTaskProtocolSession(msgs))
+
+        val internalTaskRaw = """
+            User 1:46 PMЗадача пользователя:найди всю инфу о SPTS
+            Текущее состояние отдельного браузера:URL: chrome-error://chromewebdata/
+            Сформируй начальный план в JSON:{"planSummary":"..."}
+            Model 1:46 PM{"planSummary":"План"}
+        """.trimIndent()
+        val parsedTask = ChatHistoryImporter.parse(internalTaskRaw)
+        assertNotNull(parsedTask)
+        assertTrue(ChatHistoryImporter.isInternalTaskProtocolSession(parsedTask!!.session.messages))
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        val initialSessionCount = vm.uiState.value.chatSessions.size
+
+        // Background auto-sync ignores internal Task orchestrator prompts
+        val ignored = vm.upsertSyncedWebSession(
+            rawContent = internalTaskRaw,
+            preferredTitle = "Task Run",
+            sourceUrl = "https://aistudio.google.com/prompts/internal_task_99",
+            switchToSession = false
+        )
+        assertNull(ignored)
+        assertEquals(initialSessionCount, vm.uiState.value.chatSessions.size)
+
+        // Regular AI Studio conversation auto-syncs cleanly with timestamps stripped
+        val synced = vm.upsertSyncedWebSession(
+            rawContent = messyTranscript,
+            preferredTitle = "Алгебра",
+            sourceUrl = "https://aistudio.google.com/prompts/regular_chat_42",
+            switchToSession = false
+        )
+        assertNotNull(synced)
+        assertEquals("Привет, помоги с алгеброй", synced!!.messages.first().text)
+        assertTrue(vm.uiState.value.chatSessions.any { it.id == synced.id })
+    }
+
+    @Test
+    fun `taskBrowserController filters chrome error URLs, ignores trailing slash diffs, and preserves URL on route toggle`() {
+        val controller = TaskBrowserController()
+        controller.restoreDefaultVpnRoute()
+
+        assertTrue(controller.isErrorUrl("chrome-error://chromewebdata/"))
+        assertTrue(controller.isErrorUrl("data:text/html,chromewebdata"))
+        assertFalse(controller.isErrorUrl("https://school.mos.ru/"))
+
+        assertTrue(
+            TaskBrowserController.urlsMatchIgnoringSlash(
+                "https://school.mos.ru",
+                "https://school.mos.ru/"
+            )
+        )
+        assertFalse(
+            TaskBrowserController.urlsMatchIgnoringSlash(
+                "https://school.mos.ru/login",
+                "https://school.mos.ru/"
+            )
+        )
+
+        assertTrue(
+            TaskBrowserController.isVpnRelevantError(
+                android.webkit.WebViewClient.ERROR_UNKNOWN,
+                "net::ERR_EMPTY_RESPONSE"
+            )
+        )
+        assertTrue(
+            TaskBrowserController.isVpnRelevantError(
+                android.webkit.WebViewClient.ERROR_UNKNOWN,
+                "net::ERR_QUIC_PROTOCOL_ERROR"
+            )
+        )
+
+        // Manual VPN -> DIRECT toggle with user-entered URL in bar preserves school.mos.ru instead of resetting to google.com
+        controller.toggleRouteModeAndReload("school.mos.ru")
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(TaskRouteMode.DIRECT, controller.routeState.value.mode)
+
+        // Ensure chrome-error URL does not trigger a spurious redirect or crash onPageStarted
+        controller.onPageStarted("chrome-error://chromewebdata/")
+        assertEquals(TaskRouteMode.DIRECT, controller.routeState.value.mode)
+
+        // Manual toggle back DIRECT -> VPN
+        controller.toggleRouteModeAndReload("school.mos.ru")
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+    }
 }
+

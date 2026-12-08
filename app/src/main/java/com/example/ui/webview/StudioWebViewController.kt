@@ -302,8 +302,10 @@ class StudioWebViewController {
                     var clone = el.cloneNode(true);
                     var noise = clone.querySelectorAll(
                         'button, mat-icon, [role="button"], textarea, input, select, ' +
-                        '.turn-actions, .actions-container, .turn-footer, ' +
-                        'ms-thought-chunk, .thought-container, .thinking-panel, ' +
+                        '.turn-actions, .actions-container, .turn-footer, .turn-header, ms-turn-header, ' +
+                        '[class*="turn-header" i], [class*="author" i], [class*="timestamp" i], [class*="role-label" i], ' +
+                        'ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel, ' +
+                        'ms-grounding-sources, ms-search-entry-point, [class*="grounding" i], [class*="search-entry" i], ' +
                         'mat-expansion-panel, mat-expansion-panel-header, ' +
                         '[class*="tool-call" i], [class*="tool-result" i], [class*="tool-use" i], ' +
                         '[class*="terminal" i], [class*="console" i], [class*="checkpoint" i], ' +
@@ -315,17 +317,16 @@ class StudioWebViewController {
                             noise[n].parentNode.removeChild(noise[n]);
                         }
                     }
-                    var contentBlocks = clone.querySelectorAll(
-                        '.turn-content, .user-prompt-container, .model-prompt-container, ' +
-                        'ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown'
-                    );
+                    var innerSelector = '.user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown';
+                    var contentBlocks = clone.querySelectorAll(innerSelector);
+                    if (!contentBlocks || contentBlocks.length === 0) {
+                        contentBlocks = clone.querySelectorAll('.turn-content');
+                    }
                     if (contentBlocks && contentBlocks.length > 0) {
                         var parts = [];
                         for (var c = 0; c < contentBlocks.length; c++) {
                             var blk = contentBlocks[c];
-                            var parentMatched = blk.parentElement && blk.parentElement.closest(
-                                '.turn-content, .user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown'
-                            );
+                            var parentMatched = blk.parentElement && blk.parentElement.closest(innerSelector);
                             if (parentMatched) continue;
                             var rawBlock = (blk.innerText || blk.textContent || '').trim();
                             var cleanedBlock = stripBuildNoiseLines(rawBlock);
@@ -376,7 +377,10 @@ class StudioWebViewController {
                     if (!role) return;
                     var text = cleanText(el);
                     if (!text || text.length === 0 || isUiNoiseText(text)) return;
-                    text = text.replace(/^(User|Model|Gemini|Assistant|You)\s*\n+/i, '').trim();
+                    text = text
+                        .replace(/^\s*(?:User|Model|Gemini|Assistant|You|Вы|Пользователь)(?:\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*/i, '')
+                        .replace(/^\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*/i, '')
+                        .trim();
                     text = stripBuildNoiseLines(text);
                     if (!text || isUiNoiseText(text)) return;
                     var sig = text.slice(0, 180) + '|' + text.length;

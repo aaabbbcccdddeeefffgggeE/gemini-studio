@@ -136,6 +136,27 @@ object ChatHistoryImporter {
 
     fun isSyncableAiStudioChatUrl(url: String?): Boolean = canonicalSourceKey(url) != null
 
+    fun isInternalTaskProtocolSession(messages: List<ChatMessage>): Boolean {
+        val firstUser = messages.firstOrNull { it.role == ChatRole.USER }?.text ?: return false
+        val hasPlanScaffolding = firstUser.contains("Задача пользователя:") &&
+            (firstUser.contains("Текущее состояние отдельного браузера:") ||
+                firstUser.contains("Сформируй начальный план в JSON:"))
+        val hasExecutorScaffolding = firstUser.contains("Твоя задача: выполнить ОДИН следующий шаг в браузере") ||
+            firstUser.contains("Интерактивные элементы:") && firstUser.contains("Подцель:")
+        return hasPlanScaffolding || hasExecutorScaffolding
+    }
+
+    private fun stripInlineTimestampPrefix(text: String): String = text
+        .replace(
+            Regex(
+                "^\\s*(?:User|Model|Gemini|Assistant|You|Вы|Пользователь)(?:\\s*[•·]?\\s*\\d{1,2}:\\d{2}(?:\\s*[AP]M)?)\\s*",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
+        .replace(Regex("^\\s*[•·]?\\s*\\d{1,2}:\\d{2}(?:\\s*[AP]M)?\\s*", RegexOption.IGNORE_CASE), "")
+        .trim()
+
     fun parse(
         rawContent: String,
         preferredTitle: String? = null,
@@ -505,14 +526,22 @@ object ChatHistoryImporter {
         fallbackModelId: String,
         sourceUrl: String?
     ): ImportedChatResult? {
+        val standaloneTimestampRegex = Regex("^[•·]?\\s*\\d{1,2}:\\d{2}(?:\\s*[AP]M)?\\s*$", RegexOption.IGNORE_CASE)
         val cleanedLines = rawText.lines().filterNot { line ->
-            val trimmedLower = line.trim().lowercase()
-            trimmedLower in uiNoiseLines || isBuildTelemetryLine(line)
+            val trimmed = line.trim()
+            val trimmedLower = trimmed.lowercase()
+            trimmedLower in uiNoiseLines ||
+                standaloneTimestampRegex.matches(trimmed) ||
+                isBuildTelemetryLine(line)
         }
-        val cleanedRaw = stripBuildTelemetry(cleanedLines.joinToString("\n"))
+        val cleanedRaw = stripInlineTimestampPrefix(stripBuildTelemetry(cleanedLines.joinToString("\n")))
         if (cleanedRaw.isEmpty()) return null
 
-        // Matches both `User: hello`, `**Model:** hi`, and standalone header lines like `User` / `Model` / `Gemini`
+        // Matches `User: hello`, `**Model:** hi`, `User 1:46 PM hello`, `Model • 11:33 AM\nhi`, and standalone headers
+        val roleWithTimestampRegex = Regex(
+            "^(?:#{1,4}\\s*|\\*\\*)?(User|Вы|Пользователь|Human|Prompt|You|Model|Gemini|Assistant|AI|Ответ)(?:\\*\\*)?(?:\\s*[•·]?\\s*\\d{1,2}:\\d{2}(?:\\s*[AP]M)?)(?:\\s*[:\\-–—]\\s*|\\s*)(.*)\$",
+            RegexOption.IGNORE_CASE
+        )
         val roleColonRegex = Regex(
             "^(?:#{1,4}\\s*|\\*\\*)?(User|Вы|Пользователь|Human|Prompt|You|Model|Gemini|Assistant|AI|Ответ)(?:\\*\\*)?\\s*:\\s*(.*)\$",
             RegexOption.IGNORE_CASE
@@ -528,7 +557,7 @@ object ChatHistoryImporter {
         val now = System.currentTimeMillis()
 
         fun flushTurn() {
-            val content = stripBuildTelemetry(buffer.toString())
+            val content = stripInlineTimestampPrefix(stripBuildTelemetry(buffer.toString()))
             val role = currentRole
             if (role != null && content.isNotEmpty()) {
                 parsed += ChatMessage(
@@ -543,22 +572,39 @@ object ChatHistoryImporter {
 
         cleanedLines.forEach { line ->
             val trimmedLine = line.trimEnd()
-            val colonMatch = roleColonRegex.find(trimmedLine)
-            val headerMatch = if (colonMatch == null) roleHeaderOnlyRegex.find(trimmedLine.trim()) else null
+            val timestampMatch = roleWithTimestampRegex.find(trimmedLine)
+            val colonMatch = if (timestampMatch == null) roleColonRegex.find(trimmedLine) else null
+            val headerMatch = if (timestampMatch == null && colonMatch == null) {
+                roleHeaderOnlyRegex.find(trimmedLine.trim())
+            } else {
+                null
+            }
 
-            if (colonMatch != null) {
-                flushTurn()
-                currentRole = classifyRoleLabel(colonMatch.groupValues[1])
-                val inlineRemainder = colonMatch.groupValues[2].trim()
-                if (inlineRemainder.isNotEmpty()) {
-                    buffer.append(inlineRemainder)
+            when {
+                timestampMatch != null -> {
+                    flushTurn()
+                    currentRole = classifyRoleLabel(timestampMatch.groupValues[1])
+                    val inlineRemainder = timestampMatch.groupValues[2].trim()
+                    if (inlineRemainder.isNotEmpty()) {
+                        buffer.append(inlineRemainder)
+                    }
                 }
-            } else if (headerMatch != null) {
-                flushTurn()
-                currentRole = classifyRoleLabel(headerMatch.groupValues[1])
-            } else if (currentRole != null) {
-                if (buffer.isNotEmpty()) buffer.append('\n')
-                buffer.append(line)
+                colonMatch != null -> {
+                    flushTurn()
+                    currentRole = classifyRoleLabel(colonMatch.groupValues[1])
+                    val inlineRemainder = colonMatch.groupValues[2].trim()
+                    if (inlineRemainder.isNotEmpty()) {
+                        buffer.append(inlineRemainder)
+                    }
+                }
+                headerMatch != null -> {
+                    flushTurn()
+                    currentRole = classifyRoleLabel(headerMatch.groupValues[1])
+                }
+                currentRole != null -> {
+                    if (buffer.isNotEmpty()) buffer.append('\n')
+                    buffer.append(line)
+                }
             }
         }
         flushTurn()
@@ -617,7 +663,7 @@ object ChatHistoryImporter {
     }
 
     private fun extractModelId(obj: JSONObject): String? {
-        val raw = obj.optJSONObject("runSettings")?.optString("model")
+        val raw = obj.optJSONObject("runSettings")?.optString("model")?.takeIf { it.isNotBlank() }
             ?: obj.optString("model")
         val clean = raw.removePrefix("models/").trim()
         return clean.takeIf { it.isNotEmpty() && StudioCatalog.geminiModels.any { m -> m.id == it } }
