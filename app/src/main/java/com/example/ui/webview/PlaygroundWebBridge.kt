@@ -70,19 +70,47 @@ object PlaygroundWebBridge {
         parseReadinessJson(raw)
     }
 
+    suspend fun awaitReady(webView: WebView, timeoutMs: Long = 16_000L): PlaygroundReadiness {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var readiness = inspectReadiness(webView)
+        while ((readiness.status == PlaygroundStatus.LOADING || readiness.status == PlaygroundStatus.WRONG_PAGE) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            delay(320L)
+            readiness = inspectReadiness(webView)
+        }
+        return readiness
+    }
+
+    suspend fun waitForSavedChatUrl(webView: WebView, timeoutMs: Long = 1_600L): String {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var latestUrl = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(webView, "(function(){ return String((window.location && window.location.href) || ''); })();")
+                ?.trim('"').orEmpty()
+        }
+        while (latestUrl.contains("/new_chat") && System.currentTimeMillis() < deadline) {
+            delay(250L)
+            latestUrl = withContext(Dispatchers.Main) {
+                evaluateJsSuspend(webView, "(function(){ return String((window.location && window.location.href) || ''); })();")
+                    ?.trim('"').orEmpty()
+            }
+        }
+        return latestUrl
+    }
+
     suspend fun openNewChat(webView: WebView, temporary: Boolean = false) {
         withContext(Dispatchers.Main) {
             if (temporary) {
                 webView.loadUrl(TEMP_CHAT_URL)
             } else {
-                // Prefer clicking New Chat button inside SPA if already on aistudio.google.com, else loadUrl
                 val clicked = evaluateJsSuspend(
                     webView,
                     """
                     (function() {
                         var h = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
                         if (h.indexOf('aistudio.google.com') === -1) return 'NAV';
-                        var btn = document.querySelector('a[href*="/prompts/new_chat"], button[aria-label*="New prompt" i], button[aria-label*="New chat" i], a[aria-label*="Create new prompt" i]');
+                        if (window.location.href && window.location.href.indexOf('temporary=true') !== -1) return 'NAV';
+                        var btn = document.querySelector('a[href*="/prompts/new_chat"]:not([href*="temporary"]), button[aria-label*="New prompt" i], button[aria-label*="New chat" i], a[aria-label*="Create new prompt" i]');
                         if (btn) { btn.click(); return 'CLICKED'; }
                         return 'NAV';
                     })();
@@ -107,7 +135,8 @@ object PlaygroundWebBridge {
                 webView,
                 """
                 (function() {
-                    var btns = document.querySelectorAll('ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
+                    $QUERY_ALL_DEEP_JS
+                    var btns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
                     for (var i = 0; i < btns.length; i++) {
                         var b = btns[i];
                         var aria = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -121,6 +150,259 @@ object PlaygroundWebBridge {
                 })();
                 """.trimIndent()
             )
+        }
+    }
+
+    private suspend fun applyPlaygroundSettings(webView: WebView, config: PlaygroundSendConfig) {
+        val sysJson = JSONObject.quote(config.systemInstruction)
+        val modelJson = JSONObject.quote(config.modelLabel)
+        val thinkingLabelJson = JSONObject.quote(config.thinkingLevel.label)
+        val useStructured = config.structuredOutputEnabled
+        val schemaJson = JSONObject.quote(config.structuredOutputSchemaJson.trim())
+        val wantTemp = config.temporaryChat
+
+        // Step A: Ensure temporary toggle if requested, open Run settings if hidden on mobile
+        val panelState = withContext(Dispatchers.Main) {
+            val openScript = """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    var openedDrawer = false;
+                    if ($wantTemp && window.location && window.location.href && window.location.href.indexOf('temporary=true') === -1) {
+                        var tempBtns = queryAllDeep(document, 'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i]');
+                        for (var t = 0; t < tempBtns.length; t++) {
+                            var tb = tempBtns[t];
+                            var checked = tb.getAttribute('aria-pressed') === 'true' || tb.getAttribute('aria-checked') === 'true';
+                            if (!checked) { try { tb.click(); } catch (e) {} break; }
+                        }
+                    }
+                    var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
+                    var hasSettingsVisible = false;
+                    for (var k = 0; k < switches.length; k++) {
+                        var r = switches[k].getBoundingClientRect();
+                        if (r.width > 8 && r.height > 8) { hasSettingsVisible = true; break; }
+                    }
+                    if (!hasSettingsVisible) {
+                        var tuneBtns = queryAllDeep(document, 'button[aria-label*="Run settings" i], button[aria-label*="Settings" i], button[mattooltip*="Run settings" i], ms-toolbar button');
+                        for (var i = 0; i < tuneBtns.length; i++) {
+                            var b = tuneBtns[i];
+                            var aria = (b.getAttribute('aria-label') || b.getAttribute('mattooltip') || '').toLowerCase();
+                            var txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                            if (aria.indexOf('run settings') !== -1 || txt === 'tune') {
+                                try { b.click(); openedDrawer = true; } catch (e) {}
+                                break;
+                            }
+                        }
+                    }
+                    return openedDrawer ? 'OPENED' : 'ALREADY';
+                })();
+            """.trimIndent()
+            evaluateJsSuspend(webView, openScript)?.trim('"').orEmpty()
+        }
+
+        if (panelState == "OPENED") {
+            delay(280L)
+        }
+
+        // Step B: Configure System Instructions, Thinking Level, and Structured Output toggle
+        val settingsResult = withContext(Dispatchers.Main) {
+            val applyScript = """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    var sysText = $sysJson;
+                    if (sysText && sysText.length > 0) {
+                        var sysEls = queryAllDeep(document, 'textarea[aria-label*="system" i], textarea[placeholder*="system" i]');
+                        for (var s = 0; s < sysEls.length; s++) {
+                            var sel = sysEls[s];
+                            if (sel.offsetWidth > 20) {
+                                var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                                if (setter) setter.call(sel, sysText); else sel.value = sysText;
+                                sel.dispatchEvent(new Event('input', { bubbles: true }));
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                break;
+                            }
+                        }
+                    }
+
+                    // Select thinking level (Low / Medium / High) if segmented buttons or dropdown are present
+                    var targetThinking = $thinkingLabelJson.toLowerCase();
+                    var thinkingBtns = queryAllDeep(document, 'mat-button-toggle button, [role="radio"], ms-thinking-level button, [class*="thinking" i] button');
+                    for (var tb = 0; tb < thinkingBtns.length; tb++) {
+                        var btn = thinkingBtns[tb];
+                        var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+                        var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                        if (txt === targetThinking || aria.indexOf(targetThinking) !== -1) {
+                            var pressed = btn.getAttribute('aria-pressed') === 'true' || btn.getAttribute('aria-checked') === 'true';
+                            if (!pressed) {
+                                try { btn.click(); } catch (e) {}
+                            }
+                            break;
+                        }
+                    }
+
+                    // Toggle Structured Output switch
+                    var needEditSchema = false;
+                    var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
+                    for (var k = 0; k < switches.length; k++) {
+                        var sw = switches[k];
+                        var containerTxt = (sw.parentElement && sw.parentElement.innerText) || '';
+                        var label = (sw.getAttribute('aria-label') || containerTxt).toLowerCase();
+                        var checked = sw.getAttribute('aria-checked') === 'true';
+                        if (label.indexOf('structured output') !== -1) {
+                            if (checked !== $useStructured) {
+                                try { sw.click(); } catch (e) {}
+                            }
+                            if ($useStructured) {
+                                needEditSchema = true;
+                            }
+                            break;
+                        }
+                    }
+
+                    // Select model option trigger if dropdown is visible and shows a different model
+                    var wantModel = $modelJson.toLowerCase();
+                    var modelTriggers = queryAllDeep(document, 'ms-model-selector button, button[aria-label*="model" i], [class*="model-selector" i] button');
+                    var openedModelPicker = false;
+                    for (var m = 0; m < modelTriggers.length; m++) {
+                        var mt = modelTriggers[m];
+                        var cur = (mt.innerText || mt.textContent || '').toLowerCase();
+                        if (cur && cur.indexOf('hydrogen') === -1 && wantModel.indexOf('hydrogen') !== -1) {
+                            try { mt.click(); openedModelPicker = true; } catch (e) {}
+                            break;
+                        }
+                    }
+                    return JSON.stringify({ needEditSchema: needEditSchema, openedModelPicker: openedModelPicker });
+                })();
+            """.trimIndent()
+            evaluateJsSuspend(webView, applyScript).orEmpty()
+        }
+
+        // If model picker opened, click matching Hydrogen option
+        if (settingsResult.contains("\"openedModelPicker\":true")) {
+            delay(220L)
+            withContext(Dispatchers.Main) {
+                evaluateJsSuspend(
+                    webView,
+                    """
+                    (function() {
+                        $QUERY_ALL_DEEP_JS
+                        var opts = queryAllDeep(document, 'mat-option, [role="option"], [role="menuitem"], .model-option');
+                        for (var i = 0; i < opts.length; i++) {
+                            var txt = (opts[i].innerText || opts[i].textContent || '').toLowerCase();
+                            if (txt.indexOf('hydrogen') !== -1) {
+                                try { opts[i].click(); } catch (e) {}
+                                return 'MODEL_SELECTED';
+                            }
+                        }
+                        return 'MODEL_NOT_FOUND';
+                    })();
+                    """.trimIndent()
+                )
+            }
+            delay(180L)
+        }
+
+        // If Structured Output is enabled and a schema is specified, try opening Playground's schema "Edit" modal
+        if (config.structuredOutputEnabled &&
+            config.structuredOutputSchemaJson.isNotBlank() &&
+            settingsResult.contains("\"needEditSchema\":true")
+        ) {
+            val clickedEdit = withContext(Dispatchers.Main) {
+                evaluateJsSuspend(
+                    webView,
+                    """
+                    (function() {
+                        $QUERY_ALL_DEEP_JS
+                        var btns = queryAllDeep(document, 'button, a');
+                        for (var i = 0; i < btns.length; i++) {
+                            var b = btns[i];
+                            var txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                            var near = (b.parentElement && b.parentElement.parentElement && b.parentElement.parentElement.innerText || '').toLowerCase();
+                            if ((txt === 'edit' || txt === 'edit schema' || txt.indexOf('edit') !== -1) &&
+                                near.indexOf('structured output') !== -1) {
+                                try { b.click(); return 'EDIT_OPENED'; } catch (e) {}
+                            }
+                        }
+                        return 'NO_EDIT';
+                    })();
+                    """.trimIndent()
+                )?.trim('"').orEmpty()
+            }
+            if (clickedEdit == "EDIT_OPENED") {
+                delay(280L)
+                withContext(Dispatchers.Main) {
+                    evaluateJsSuspend(
+                        webView,
+                        """
+                        (function() {
+                            $QUERY_ALL_DEEP_JS
+                            var schemaStr = $schemaJson;
+                            var dlg = document.querySelector('mat-dialog-container, [role="dialog"]');
+                            if (!dlg) return 'NO_DIALOG';
+                            var tas = queryAllDeep(dlg, 'textarea');
+                            var updated = false;
+                            for (var i = 0; i < tas.length; i++) {
+                                var ta = tas[i];
+                                var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                                if (setter) setter.call(ta, schemaStr); else ta.value = schemaStr;
+                                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                ta.dispatchEvent(new Event('change', { bubbles: true }));
+                                updated = true;
+                                break;
+                            }
+                            if (!updated) {
+                                var cm = dlg.querySelector('[contenteditable="true"].cm-content, [contenteditable="true"]');
+                                if (cm) {
+                                    cm.focus();
+                                    cm.innerText = schemaStr;
+                                    cm.dispatchEvent(new InputEvent('input', { bubbles: true, data: schemaStr }));
+                                    updated = true;
+                                }
+                            }
+                            if (updated) {
+                                var btns = queryAllDeep(dlg, 'button');
+                                for (var j = 0; j < btns.length; j++) {
+                                    var bt = (btns[j].innerText || btns[j].textContent || '').trim().toLowerCase();
+                                    if (bt === 'save' || bt === 'done' || bt === 'apply') {
+                                        try { btns[j].click(); return 'SAVED'; } catch (e) {}
+                                    }
+                                }
+                            }
+                            var closeBtns = queryAllDeep(dlg, 'button[aria-label*="Close" i], button');
+                            for (var c = 0; c < closeBtns.length; c++) {
+                                var ct = (closeBtns[c].innerText || closeBtns[c].textContent || '').trim().toLowerCase();
+                                if (ct === 'cancel' || ct === 'close') { try { closeBtns[c].click(); } catch (e) {} break; }
+                            }
+                            return 'CLOSED';
+                        })();
+                        """.trimIndent()
+                    )
+                }
+                delay(180L)
+            }
+        }
+
+        // Close Run settings drawer if we opened it so chat composer stays accessible
+        if (panelState == "OPENED") {
+            withContext(Dispatchers.Main) {
+                evaluateJsSuspend(
+                    webView,
+                    """
+                    (function() {
+                        $QUERY_ALL_DEEP_JS
+                        var closeBtns = queryAllDeep(document, 'ms-right-side-panel button[aria-label*="Close" i], button[aria-label*="Close settings" i], button[aria-label*="Run settings" i]');
+                        for (var i = 0; i < closeBtns.length; i++) {
+                            var r = closeBtns[i].getBoundingClientRect();
+                            if (r.width > 8 && r.height > 8) {
+                                try { closeBtns[i].click(); } catch (e) {}
+                                break;
+                            }
+                        }
+                        return 'DONE';
+                    })();
+                    """.trimIndent()
+                )
+            }
+            delay(180L)
         }
     }
 
@@ -141,53 +423,10 @@ object PlaygroundWebBridge {
             )
         }
 
-        // 1. Apply system instruction & optional toggles safely
-        withContext(Dispatchers.Main) {
-            val sysJson = JSONObject.quote(config.systemInstruction)
-            val useStructured = config.structuredOutputEnabled
-            val toggleToolsScript = """
-                (function() {
-                    function queryAllDeep(root, selector, out) {
-                        out = out || [];
-                        if (!root || !root.querySelectorAll) return out;
-                        var direct = root.querySelectorAll(selector);
-                        for (var i = 0; i < direct.length; i++) out.push(direct[i]);
-                        var all = root.querySelectorAll('*');
-                        for (var j = 0; j < all.length; j++) {
-                            if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
-                        }
-                        return out;
-                    }
-                    var sysText = $sysJson;
-                    if (sysText && sysText.length > 0) {
-                        var sysEls = queryAllDeep(document, 'textarea[aria-label*="system" i], textarea[placeholder*="system" i]');
-                        for (var s = 0; s < sysEls.length; s++) {
-                            var sel = sysEls[s];
-                            if (sel.offsetWidth > 20) {
-                                var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-                                if (setter) setter.call(sel, sysText); else sel.value = sysText;
-                                sel.dispatchEvent(new Event('input', { bubbles: true }));
-                                sel.dispatchEvent(new Event('change', { bubbles: true }));
-                                break;
-                            }
-                        }
-                    }
-                    var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
-                    for (var k = 0; k < switches.length; k++) {
-                        var sw = switches[k];
-                        var label = (sw.getAttribute('aria-label') || (sw.parentElement && sw.parentElement.innerText) || '').toLowerCase();
-                        var checked = sw.getAttribute('aria-checked') === 'true';
-                        if (label.indexOf('structured output') !== -1 && checked !== $useStructured) {
-                            sw.click();
-                        }
-                    }
-                    return 'OK';
-                })();
-            """.trimIndent()
-            evaluateJsSuspend(webView, toggleToolsScript)
-        }
+        // 1. Apply system instruction, model, thinking level & Structured Output safely
+        applyPlaygroundSettings(webView, config)
 
-        // 2. Attach images/files into Playground if provided
+        // 2. Attach images/videos/audio/files into Playground if provided
         if (config.attachments.isNotEmpty()) {
             val attachmentPayload = buildAttachmentsJsonArray(config.attachments)
             if (attachmentPayload.length() > 0) {
@@ -196,6 +435,7 @@ object PlaygroundWebBridge {
                     val attachJs = """
                         (function() {
                             try {
+                                $QUERY_ALL_DEEP_JS
                                 var items = JSON.parse($quotedArr);
                                 if (!items || !items.length) return 'EMPTY';
                                 var dt = new DataTransfer();
@@ -207,24 +447,30 @@ object PlaygroundWebBridge {
                                     var file = new File([bytes], it.name || ('file_' + i), { type: it.mime || 'image/jpeg' });
                                     dt.items.add(file);
                                 }
-                                var fileInputs = document.querySelectorAll('input[type="file"]');
+                                var fileInputs = queryAllDeep(document, 'input[type="file"]');
                                 for (var f = 0; f < fileInputs.length; f++) {
                                     try {
                                         fileInputs[f].files = dt.files;
                                         fileInputs[f].dispatchEvent(new Event('change', { bubbles: true }));
+                                        fileInputs[f].dispatchEvent(new Event('input', { bubbles: true }));
                                         return 'INPUT_ATTACHED';
                                     } catch (e) {}
                                 }
-                                var input = document.querySelector('textarea[aria-label*="Type something" i], textarea[aria-label*="prompt" i], ms-autosize-textarea textarea, textarea, [contenteditable="true"][role="textbox"]');
-                                if (input) {
-                                    input.focus();
-                                    var pasteEvt = new ClipboardEvent('paste', {
-                                        bubbles: true,
-                                        cancelable: true,
-                                        clipboardData: dt
-                                    });
-                                    input.dispatchEvent(pasteEvt);
-                                    return 'PASTED';
+                                var inputs = queryAllDeep(document, '$PROMPT_INPUT_SELECTOR_LIST');
+                                for (var j = 0; j < inputs.length; j++) {
+                                    var inp = inputs[j];
+                                    if (inp.closest && inp.closest('ms-system-instructions, [aria-label*="System instructions" i]')) continue;
+                                    var rect = inp.getBoundingClientRect();
+                                    if (rect.width > 40 && rect.height > 16) {
+                                        inp.focus();
+                                        var pasteEvt = new ClipboardEvent('paste', {
+                                            bubbles: true,
+                                            cancelable: true,
+                                            clipboardData: dt
+                                        });
+                                        inp.dispatchEvent(pasteEvt);
+                                        return 'PASTED';
+                                    }
                                 }
                                 return 'NO_TARGET';
                             } catch (e) {
@@ -234,7 +480,7 @@ object PlaygroundWebBridge {
                     """.trimIndent()
                     evaluateJsSuspend(webView, attachJs)
                 }
-                delay(320L)
+                delay(480L)
             }
         }
 
@@ -249,96 +495,62 @@ object PlaygroundWebBridge {
             config.promptText
         }
 
-        // 4. Fill prompt and click Run
-        val sendRaw = withContext(Dispatchers.Main) {
-            val quotedPrompt = JSONObject.quote(effectivePrompt)
-            val sendScript = """
-                (function() {
-                    function queryAllDeep(root, selector, out) {
-                        out = out || [];
-                        if (!root || !root.querySelectorAll) return out;
-                        var direct = root.querySelectorAll(selector);
-                        for (var i = 0; i < direct.length; i++) out.push(direct[i]);
-                        var all = root.querySelectorAll('*');
-                        for (var j = 0; j < all.length; j++) {
-                            if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
-                        }
-                        return out;
-                    }
-                    var turnsBefore = queryAllDeep(document, 'ms-chat-turn').length;
-                    var selectors = [
-                        'textarea[aria-label*="Type something" i]',
-                        'textarea[aria-label*="prompt" i]',
-                        'ms-prompt-input-wrapper textarea',
-                        'ms-autosize-textarea textarea',
-                        'textarea[placeholder]',
-                        '[contenteditable="true"][role="textbox"]'
-                    ];
-                    var target = null;
-                    for (var i = 0; i < selectors.length; i++) {
-                        var list = queryAllDeep(document, selectors[i]);
-                        for (var j = 0; j < list.length; j++) {
-                            var el = list[j];
-                            if (el.closest && el.closest('ms-system-instructions, [aria-label*="System instructions" i]')) continue;
-                            var rect = el.getBoundingClientRect();
-                            if (rect.width > 40 && rect.height > 16 && !el.disabled) {
-                                target = el;
-                                break;
-                            }
-                        }
-                        if (target) break;
-                    }
-                    if (!target) {
-                        return JSON.stringify({ sent: false, status: 'INPUT_NOT_FOUND', beforeTurnCount: turnsBefore });
-                    }
-                    target.focus();
-                    var value = $quotedPrompt;
-                    if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
-                        var proto = target.tagName === 'TEXTAREA'
-                            ? window.HTMLTextAreaElement.prototype
-                            : window.HTMLInputElement.prototype;
-                        var desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                        if (desc && desc.set) desc.set.call(target, value); else target.value = value;
-                        target.dispatchEvent(new Event('input', { bubbles: true }));
-                        target.dispatchEvent(new Event('change', { bubbles: true }));
-                    } else {
-                        target.innerText = value;
-                        target.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-                    }
+        val quotedPrompt = JSONObject.quote(effectivePrompt)
 
-                    var runSelectors = [
-                        'ms-run-button button:not([disabled])',
-                        'button[aria-label="Run"]:not([disabled])',
-                        'button[aria-label*="Run" i]:not([disabled])',
-                        'button[aria-label*="Send" i]:not([disabled])',
-                        'button[type="submit"]:not([disabled])'
-                    ];
-                    var runBtn = null;
-                    for (var r = 0; r < runSelectors.length; r++) {
-                        var btns = queryAllDeep(document, runSelectors[r]);
-                        for (var k = 0; k < btns.length; k++) {
-                            var b = btns[k];
-                            var brect = b.getBoundingClientRect();
-                            if (brect.width > 12 && brect.height > 12) {
-                                runBtn = b;
-                                break;
-                            }
-                        }
-                        if (runBtn) break;
-                    }
-                    if (runBtn) {
-                        setTimeout(function() { runBtn.click(); }, 40);
-                        return JSON.stringify({ sent: true, status: 'SENT', beforeTurnCount: turnsBefore });
-                    }
+        // 4. Fill prompt into Playground input & capture current turn count
+        val fillRaw = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(webView, buildFillPromptScript(quotedPrompt))
+        }
+        val fillResult = parseSendResultJson(fillRaw, fallbackBeforeTurns = beforeReadiness.turnCount)
+        if (fillResult.status == "INPUT_NOT_FOUND") {
+            return PlaygroundSendResult(
+                sent = false,
+                status = "INPUT_NOT_FOUND",
+                beforeTurnCount = fillResult.beforeTurnCount,
+                message = "Не найдено поле ввода в AI Studio Playground."
+            )
+        }
+        val beforeTurns = fillResult.beforeTurnCount
 
-                    target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, keyCode: 13, which: 13, bubbles: true }));
-                    return JSON.stringify({ sent: true, status: 'SENT_KEY', beforeTurnCount: turnsBefore });
-                })();
-            """.trimIndent()
-            evaluateJsSuspend(webView, sendScript)
+        // 5. Wait for Angular to enable the Run button (especially after attaching files/text) and click it
+        var clickedRun = false
+        for (attempt in 0 until 20) {
+            delay(120L)
+            val clickStatusRaw = withContext(Dispatchers.Main) {
+                evaluateJsSuspend(webView, buildTryClickRunScript(beforeTurns, quotedPrompt))
+            }
+            val clickStatus = clickStatusRaw?.trim('"').orEmpty()
+            if (clickStatus == "CLICKED" || clickStatus == "ALREADY_STARTED") {
+                clickedRun = true
+                break
+            }
         }
 
-        return parseSendResultJson(sendRaw, fallbackBeforeTurns = beforeReadiness.turnCount)
+        // 6. Verify submission started; if needed try one more Run click / Ctrl+Enter
+        delay(280L)
+        val verifyStatusRaw = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(webView, buildVerifyOrFallbackSendScript(beforeTurns))
+        }
+        val verifyStatus = verifyStatusRaw?.trim('"').orEmpty()
+
+        return when {
+            verifyStatus == "STARTED" || clickedRun -> PlaygroundSendResult(
+                sent = true,
+                status = if (verifyStatus == "STARTED") "SENT" else "SENT_CLICKED",
+                beforeTurnCount = beforeTurns
+            )
+            verifyStatus == "FALLBACK_SENT" -> PlaygroundSendResult(
+                sent = true,
+                status = "SENT_KEY",
+                beforeTurnCount = beforeTurns
+            )
+            else -> PlaygroundSendResult(
+                sent = false,
+                status = "RUN_BUTTON_DISABLED",
+                beforeTurnCount = beforeTurns,
+                message = "Кнопка Run в AI Studio Playground осталась неактивной — проверьте вкладку AI Studio."
+            )
+        }
     }
 
     suspend fun pollTurn(webView: WebView, beforeTurnCount: Int): PlaygroundPollSnapshot =
@@ -423,11 +635,12 @@ object PlaygroundWebBridge {
             val obj = JSONObject(unquoted)
             val sourcesArr = obj.optJSONArray("sources")
             val sources = mutableListOf<GroundingSource>()
+            val seenUrls = mutableSetOf<String>()
             if (sourcesArr != null) {
                 for (i in 0 until sourcesArr.length()) {
                     val s = sourcesArr.optJSONObject(i) ?: continue
                     val url = s.optString("url").trim()
-                    if (url.startsWith("http")) {
+                    if (url.startsWith("http") && seenUrls.add(url)) {
                         sources += GroundingSource(
                             title = s.optString("title").trim().ifBlank { url },
                             url = url
@@ -448,6 +661,85 @@ object PlaygroundWebBridge {
         }.getOrDefault(PlaygroundPollSnapshot())
     }
 
+    private fun buildFillPromptScript(quotedPrompt: String): String = """
+        (function() {
+            $QUERY_ALL_DEEP_JS
+            $FIND_PROMPT_INPUT_JS
+            $SET_INPUT_VALUE_JS
+            var turnsBefore = queryAllDeep(document, 'ms-chat-turn').length;
+            var target = findPromptInput();
+            if (!target) {
+                return JSON.stringify({ sent: false, status: 'INPUT_NOT_FOUND', beforeTurnCount: turnsBefore });
+            }
+            setPromptInputValue(target, $quotedPrompt);
+            return JSON.stringify({ sent: true, status: 'FILLED', beforeTurnCount: turnsBefore });
+        })();
+    """.trimIndent()
+
+    private fun buildTryClickRunScript(beforeTurnCount: Int, quotedPrompt: String): String = """
+        (function() {
+            $QUERY_ALL_DEEP_JS
+            $FIND_PROMPT_INPUT_JS
+            $SET_INPUT_VALUE_JS
+            $FIND_RUN_BUTTON_JS
+            var turnsNow = queryAllDeep(document, 'ms-chat-turn').length;
+            if (turnsNow > $beforeTurnCount) {
+                return 'ALREADY_STARTED';
+            }
+            var runBtn = findRunButton();
+            if (runBtn) {
+                if (isRunButtonEnabled(runBtn)) {
+                    try { runBtn.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+                    try { runBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); } catch (e) {}
+                    try { runBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); } catch (e) {}
+                    try { runBtn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); } catch (e) {}
+                    try { runBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch (e) {}
+                    runBtn.click();
+                    return 'CLICKED';
+                }
+                var target = findPromptInput();
+                if (target) {
+                    var currentVal = (target.value !== undefined) ? String(target.value) : (target.innerText || '');
+                    if (!currentVal || currentVal.trim().length === 0) {
+                        setPromptInputValue(target, $quotedPrompt);
+                    } else {
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                }
+            }
+            return 'WAITING_RUN_ENABLE';
+        })();
+    """.trimIndent()
+
+    private fun buildVerifyOrFallbackSendScript(beforeTurnCount: Int): String = """
+        (function() {
+            $QUERY_ALL_DEEP_JS
+            $FIND_PROMPT_INPUT_JS
+            $FIND_RUN_BUTTON_JS
+            var turnsNow = queryAllDeep(document, 'ms-chat-turn').length;
+            if (turnsNow > $beforeTurnCount || isStopButtonVisible()) {
+                return 'STARTED';
+            }
+            var runBtn = findRunButton();
+            if (runBtn && isRunButtonEnabled(runBtn)) {
+                runBtn.click();
+                return 'STARTED';
+            }
+            var target = findPromptInput();
+            if (target) {
+                var val = (target.value !== undefined) ? String(target.value) : (target.innerText || '');
+                if (!val || val.trim().length === 0) {
+                    return 'STARTED';
+                }
+                target.focus();
+                target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, keyCode: 13, which: 13, bubbles: true }));
+                target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, keyCode: 13, which: 13, bubbles: true }));
+                return 'FALLBACK_SENT';
+            }
+            return 'NOT_STARTED';
+        })();
+    """.trimIndent()
+
     private fun buildPollScript(beforeTurnCount: Int): String = """
         (function() {
             var currentUrl = (window.location && window.location.href) ? String(window.location.href) : '';
@@ -456,49 +748,190 @@ object PlaygroundWebBridge {
                 return JSON.stringify({ status: 'LOGIN_REQUIRED', isGenerating: false, chatUrl: currentUrl });
             }
 
-            function queryAllDeep(root, selector, out) {
-                out = out || [];
-                if (!root || !root.querySelectorAll) return out;
-                var direct = root.querySelectorAll(selector);
-                for (var i = 0; i < direct.length; i++) out.push(direct[i]);
-                var all = root.querySelectorAll('*');
-                for (var j = 0; j < all.length; j++) {
-                    if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
+            $QUERY_ALL_DEEP_JS
+
+            function isStopBtnActive() {
+                var runBtns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
+                for (var r = 0; r < runBtns.length; r++) {
+                    var rb = runBtns[r];
+                    var aria = (rb.getAttribute('aria-label') || '').toLowerCase();
+                    var txt = (rb.innerText || rb.textContent || '').toLowerCase();
+                    if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1 || txt.indexOf('stop_circle') !== -1) {
+                        return true;
+                    }
                 }
-                return out;
+                return false;
             }
 
-            function cleanNodeText(node) {
-                if (!node) return '';
-                var clone = node.cloneNode(true);
-                var strip = clone.querySelectorAll('button, mat-icon, [role="button"], svg, script, style, .turn-actions, .actions-container, .turn-footer');
-                for (var i = 0; i < strip.length; i++) {
-                    if (strip[i] && strip[i].parentNode) strip[i].parentNode.removeChild(strip[i]);
-                }
-                return (clone.innerText || clone.textContent || '').trim();
+            function isBlockTag(tag) {
+                return tag === 'P' || tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' ||
+                    tag === 'LI' || tag === 'H1' || tag === 'H2' || tag === 'H3' ||
+                    tag === 'H4' || tag === 'H5' || tag === 'H6' || tag === 'BLOCKQUOTE' ||
+                    tag === 'TR' || tag === 'PRE';
             }
 
-            // Check if generation is still running
-            var isGenerating = false;
-            var runBtns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
-            for (var r = 0; r < runBtns.length; r++) {
-                var rb = runBtns[r];
-                var aria = (rb.getAttribute('aria-label') || '').toLowerCase();
-                var txt = (rb.innerText || '').toLowerCase();
-                if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1) {
-                    isGenerating = true;
-                    break;
+            function extractReadableText(root, isExcludedFn) {
+                if (!root) return '';
+                var parts = [];
+                function walk(node) {
+                    if (!node) return;
+                    if (node.nodeType === 3) {
+                        var t = (node.nodeValue || '').replace(/[\t\r\n]+/g, ' ');
+                        if (t) parts.push(t);
+                        return;
+                    }
+                    if (node.nodeType !== 1) return;
+                    if (isExcludedFn && isExcludedFn(node)) return;
+
+                    var tag = (node.tagName || '').toUpperCase();
+                    if (tag === 'BR') {
+                        parts.push('\n');
+                        return;
+                    }
+                    if (tag === 'PRE') {
+                        var preText = (node.textContent || '').trim();
+                        if (preText) {
+                            parts.push('\n\n```\n' + preText + '\n```\n\n');
+                        }
+                        return;
+                    }
+                    var block = isBlockTag(tag);
+                    if (block) parts.push('\n');
+                    var children = node.childNodes;
+                    for (var i = 0; i < children.length; i++) {
+                        walk(children[i]);
+                    }
+                    if (node.shadowRoot) {
+                        var sKids = node.shadowRoot.childNodes;
+                        for (var j = 0; j < sKids.length; j++) {
+                            walk(sKids[j]);
+                        }
+                    }
+                    if (block) parts.push('\n');
+                }
+                walk(root);
+                return parts.join('')
+                    .replace(/[ \u00A0]{2,}/g, ' ')
+                    .replace(/ *\n */g, '\n')
+                    .replace(/\n{3,}/g, '\n\n')
+                    .trim();
+            }
+
+            function cleanControlText(el) {
+                if (!el) return '';
+                var parts = [];
+                function walkCtrl(n) {
+                    if (!n) return;
+                    if (n.nodeType === 3) {
+                        parts.push(n.nodeValue || '');
+                        return;
+                    }
+                    if (n.nodeType !== 1) return;
+                    var tag = (n.tagName || '').toUpperCase();
+                    if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return;
+                    var cls = (n.className || '').toString().toLowerCase();
+                    if (cls.indexOf('material-icons') !== -1 || cls.indexOf('material-symbols') !== -1) return;
+                    var ch = n.childNodes;
+                    for (var i = 0; i < ch.length; i++) walkCtrl(ch[i]);
+                    if (n.shadowRoot) {
+                        var sc = n.shadowRoot.childNodes;
+                        for (var j = 0; j < sc.length; j++) walkCtrl(sc[j]);
+                    }
+                }
+                walkCtrl(el);
+                return parts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+            }
+
+            function isThoughtHeaderButton(el) {
+                if (!el) return false;
+                var txt = cleanControlText(el);
+                if (!txt || txt.length > 90) return false;
+                return /\b(thoughts?|thinking(\s+process)?|размышления)\b/i.test(txt) ||
+                    txt.indexOf('expand to view model thoughts') !== -1;
+            }
+
+            function hasThoughtBodyText(container) {
+                if (!container) return false;
+                var bodies = queryAllDeep(container, '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose');
+                for (var i = 0; i < bodies.length; i++) {
+                    var txt = (bodies[i].innerText || bodies[i].textContent || '').trim();
+                    if (txt.length > 0) return true;
+                }
+                return false;
+            }
+
+            function markAndClickThoughtToggle(el) {
+                var container = el.closest ? el.closest('ms-thought-chunk, ms-thinking-chunk, mat-expansion-panel, .thought-container, .thinking-panel') : null;
+                if (container) {
+                    if (container.getAttribute('data-studio-thought-clicked') === '1') return false;
+                    if (hasThoughtBodyText(container)) return false;
+                    container.setAttribute('data-studio-thought-clicked', '1');
+                }
+                if (el.getAttribute('data-studio-thought-clicked') === '1') return false;
+                el.setAttribute('data-studio-thought-clicked', '1');
+                try { el.click(); return true; } catch (e) { return false; }
+            }
+
+            function expandThoughtToggles(turnRoot) {
+                // 0. Native HTML <details> if used
+                var detailsEls = queryAllDeep(turnRoot, 'details');
+                for (var d = 0; d < detailsEls.length; d++) {
+                    if (!detailsEls[d].open && (isThoughtHeaderButton(detailsEls[d].querySelector('summary')) ||
+                        !!detailsEls[d].closest('ms-thought-chunk, ms-thinking-chunk, .thought-container'))) {
+                        detailsEls[d].open = true;
+                    }
+                }
+
+                // 1. Standard Material expansion panel headers
+                var matHeaders = queryAllDeep(turnRoot, 'mat-expansion-panel-header');
+                for (var i = 0; i < matHeaders.length; i++) {
+                    var hdr = matHeaders[i];
+                    var panel = hdr.closest ? hdr.closest('mat-expansion-panel') : null;
+                    var inThought = !!(hdr.closest && hdr.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel')) || isThoughtHeaderButton(hdr);
+                    if (!inThought) continue;
+                    var expanded = hdr.getAttribute('aria-expanded') === 'true' ||
+                        (panel && panel.classList && panel.classList.contains('mat-expanded'));
+                    if (!expanded) {
+                        markAndClickThoughtToggle(hdr);
+                    }
+                }
+
+                // 2. Custom Angular buttons/toggles inside ms-thought-chunk or anywhere in turn labeled "Thought"
+                var toggles = queryAllDeep(turnRoot, 'button, [role="button"], summary');
+                for (var j = 0; j < toggles.length; j++) {
+                    var tg = toggles[j];
+                    var inChunk = !!(tg.closest && tg.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel'));
+                    if (!inChunk && !isThoughtHeaderButton(tg)) continue;
+                    var ariaExp = tg.getAttribute('aria-expanded');
+                    if (ariaExp !== 'true') {
+                        markAndClickThoughtToggle(tg);
+                    }
+                }
+
+                // 3. Fallback clickable headers inside ms-thought-chunk
+                var chunkClickable = queryAllDeep(turnRoot, 'ms-thought-chunk .thought-header, ms-thought-chunk header, ms-thought-chunk [class*="header" i]');
+                for (var k = 0; k < chunkClickable.length; k++) {
+                    markAndClickThoughtToggle(chunkClickable[k]);
                 }
             }
 
+            var isGenerating = isStopBtnActive();
             var turns = queryAllDeep(document, 'ms-chat-turn');
             var targetTurn = null;
             for (var t = turns.length - 1; t >= $beforeTurnCount; t--) {
                 var turn = turns[t];
                 var roleAttr = (turn.getAttribute('data-turn-role') || '').toLowerCase();
-                var isModel = roleAttr.indexOf('model') !== -1 ||
-                    !!turn.querySelector('.model-prompt-container, ms-thought-chunk, .markdown-body, .prose');
-                if (isModel) {
+                if (roleAttr.indexOf('user') !== -1) continue;
+                var hasModelSignal = roleAttr.indexOf('model') !== -1 ||
+                    queryAllDeep(turn, '.model-prompt-container, ms-thought-chunk, ms-thinking-chunk, .markdown-body, .prose, ms-cmark-node').length > 0;
+                if (!hasModelSignal) {
+                    var headTxt = (turn.innerText || turn.textContent || '').trim();
+                    if (/^Model(?:\s*[•·]\s*\d{1,2}:\d{2}|$)/im.test(headTxt) &&
+                        queryAllDeep(turn, '.user-prompt-container').length === 0) {
+                        hasModelSignal = true;
+                    }
+                }
+                if (hasModelSignal) {
                     targetTurn = turn;
                     break;
                 }
@@ -518,83 +951,141 @@ object PlaygroundWebBridge {
                 });
             }
 
-            if (targetTurn.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"]')) {
+            if (queryAllDeep(targetTurn, 'mat-spinner, mat-progress-spinner, [role="progressbar"]').length > 0) {
                 isGenerating = true;
             }
 
-            // Expand collapsed thinking panel once so thoughts populate in DOM
-            var thoughtPanels = targetTurn.querySelectorAll('ms-thought-chunk mat-expansion-panel, .thought-container mat-expansion-panel, mat-expansion-panel');
-            var thoughtParts = [];
-            for (var p = 0; p < thoughtPanels.length; p++) {
-                var panel = thoughtPanels[p];
-                var headerText = (panel.querySelector('mat-expansion-panel-header') && panel.querySelector('mat-expansion-panel-header').innerText || '').toLowerCase();
-                var isThoughtPanel = !!panel.closest('ms-thought-chunk, .thought-container') ||
-                    headerText.indexOf('thought') !== -1 ||
-                    headerText.indexOf('think') !== -1 ||
-                    headerText.indexOf('размыш') !== -1;
-                if (!isThoughtPanel) continue;
+            // Expand collapsed Thought toggle if needed
+            expandThoughtToggles(targetTurn);
 
-                var body = panel.querySelector('.mat-expansion-panel-body, .mat-expansion-panel-content');
-                var bodyTxt = cleanNodeText(body);
-                if (!bodyTxt && !panel.getAttribute('data-studio-expanded')) {
-                    var hdr = panel.querySelector('mat-expansion-panel-header');
-                    if (hdr) {
-                        panel.setAttribute('data-studio-expanded', '1');
-                        try { hdr.click(); } catch (e) {}
-                    }
-                    bodyTxt = cleanNodeText(body);
-                }
-                if (bodyTxt) thoughtParts.push(bodyTxt);
+            // Extract model thoughts cleanly without UI chrome/header labels
+            function isThoughtChrome(node) {
+                if (!node || node.nodeType !== 1) return false;
+                var tag = (node.tagName || '').toUpperCase();
+                if (tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' ||
+                    tag === 'MAT-EXPANSION-PANEL-HEADER' || tag === 'SUMMARY') return true;
+                var role = (node.getAttribute('role') || '').toLowerCase();
+                if (role === 'button') return true;
+                var cls = (node.className || '').toString().toLowerCase();
+                if (cls.indexOf('thought-header') !== -1 || cls.indexOf('panel-header') !== -1 ||
+                    cls.indexOf('material-icons') !== -1 || cls.indexOf('material-symbols') !== -1) return true;
+                return false;
             }
 
-            if (thoughtParts.length === 0) {
-                var directThoughts = targetTurn.querySelectorAll('ms-thought-chunk, .thought-container, .thinking-panel');
-                for (var d = 0; d < directThoughts.length; d++) {
-                    var dtTxt = cleanNodeText(directThoughts[d])
-                        .replace(/^(Thoughts?|Thinking Process|Expand to view model thoughts)\s*/i, '')
-                        .trim();
-                    if (dtTxt) thoughtParts.push(dtTxt);
+            var thoughtParts = [];
+            var thoughtContainers = queryAllDeep(
+                targetTurn,
+                'ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel, [class*="thought-chunk" i], [class*="thought-container" i]'
+            );
+            if (thoughtContainers.length === 0) {
+                var panels = queryAllDeep(targetTurn, 'mat-expansion-panel');
+                for (var p = 0; p < panels.length; p++) {
+                    var hdrEl = panels[p].querySelector('mat-expansion-panel-header');
+                    if (isThoughtHeaderButton(hdrEl)) {
+                        thoughtContainers.push(panels[p]);
+                    }
                 }
+            }
+            for (var c = 0; c < thoughtContainers.length; c++) {
+                var tc = thoughtContainers[c];
+                // Skip nested containers already inside an outer ms-thought-chunk
+                if (tc.parentElement && tc.parentElement.closest && tc.parentElement.closest('ms-thought-chunk, .thought-container, .thinking-panel')) {
+                    continue;
+                }
+                var bodyNodes = queryAllDeep(tc, '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose');
+                var tcText = '';
+                if (bodyNodes.length > 0) {
+                    var sub = [];
+                    for (var b = 0; b < bodyNodes.length; b++) {
+                        var bn = bodyNodes[b];
+                        if (bn.parentElement && bn.parentElement.closest &&
+                            bn.parentElement.closest('.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose')) {
+                            continue;
+                        }
+                        var txtB = extractReadableText(bn, isThoughtChrome);
+                        if (txtB) sub.push(txtB);
+                    }
+                    tcText = sub.join('\n\n').trim();
+                } else {
+                    tcText = extractReadableText(tc, isThoughtChrome);
+                }
+                tcText = tcText
+                    .replace(/^(Thoughts?|Thinking(\s+Process)?|Expand to view model thoughts|Размышления)\s*\n*/i, '')
+                    .trim();
+                if (tcText) thoughtParts.push(tcText);
             }
             var thoughtText = thoughtParts.join('\n\n').trim();
 
-            // Extract main answer excluding thoughts and chrome
-            var answerClone = targetTurn.cloneNode(true);
-            var excludeNodes = answerClone.querySelectorAll(
-                'ms-thought-chunk, .thought-container, .thinking-panel, mat-expansion-panel, ' +
-                'button, mat-icon, [role="button"], .turn-actions, .actions-container, .turn-footer, ' +
-                'ms-grounding-sources, .grounding-sources, svg, script, style'
-            );
-            for (var x = 0; x < excludeNodes.length; x++) {
-                if (excludeNodes[x] && excludeNodes[x].parentNode) {
-                    excludeNodes[x].parentNode.removeChild(excludeNodes[x]);
+            // Extract main answer from live DOM preserving paragraph breaks and excluding thoughts, citations & search suggestion chips
+            function isAnswerExcluded(node) {
+                if (!node || node.nodeType !== 1) return false;
+                var tag = (node.tagName || '').toUpperCase();
+                if (tag === 'MS-THOUGHT-CHUNK' || tag === 'MS-GROUNDING-SOURCES' || tag === 'MS-SEARCH-ENTRY-POINT' ||
+                    tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SUP') {
+                    return true;
                 }
+                if (tag === 'A') {
+                    var href = (node.getAttribute('href') || '').toLowerCase();
+                    if (href.indexOf('google.com/search') !== -1 || href.indexOf('/search?') !== -1) return true;
+                    if (node.closest && node.closest('ms-grounding-sources, ms-search-entry-point, [class*="search-entry" i], [class*="grounding" i]')) {
+                        return true;
+                    }
+                }
+                if (tag === 'MAT-EXPANSION-PANEL') {
+                    var hdr = node.querySelector('mat-expansion-panel-header');
+                    if (isThoughtHeaderButton(hdr)) return true;
+                }
+                var role = (node.getAttribute('role') || '').toLowerCase();
+                if (role === 'button') return true;
+
+                var cls = (node.className || '').toString().toLowerCase();
+                if (cls.indexOf('thought') !== -1 || cls.indexOf('thinking') !== -1 ||
+                    cls.indexOf('grounding') !== -1 || cls.indexOf('search-entry') !== -1 ||
+                    cls.indexOf('search-suggestion') !== -1 || cls.indexOf('search-chip') !== -1 ||
+                    cls.indexOf('source-chip') !== -1 || cls.indexOf('citation') !== -1 ||
+                    cls.indexOf('turn-actions') !== -1 || cls.indexOf('actions-container') !== -1 ||
+                    cls.indexOf('turn-footer') !== -1 || cls.indexOf('turn-header') !== -1 ||
+                    cls.indexOf('author') !== -1 || cls.indexOf('timestamp') !== -1) {
+                    return true;
+                }
+                return false;
             }
-            var chunks = answerClone.querySelectorAll('.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content');
+
+            var contentNodes = queryAllDeep(targetTurn, '.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content');
             var answerParts = [];
-            for (var c = 0; c < chunks.length; c++) {
-                var blk = chunks[c];
-                if (blk.parentElement && blk.parentElement.closest('.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content')) continue;
-                var txt = (blk.innerText || blk.textContent || '').trim();
-                if (txt && txt.toLowerCase() !== 'model') answerParts.push(txt);
+            for (var k = 0; k < contentNodes.length; k++) {
+                var cn = contentNodes[k];
+                if (cn.closest && cn.closest('ms-thought-chunk, .thought-container, .thinking-panel')) continue;
+                if (cn.parentElement && cn.parentElement.closest &&
+                    cn.parentElement.closest('.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content')) {
+                    continue;
+                }
+                var partTxt = extractReadableText(cn, isAnswerExcluded);
+                if (partTxt) answerParts.push(partTxt);
             }
-            var answerText = answerParts.length > 0
-                ? answerParts.join('\n\n').trim()
-                : (answerClone.innerText || answerClone.textContent || '').replace(/^Model\s*\n*/i, '').trim();
+            var answerText = (answerParts.length > 0 ? answerParts.join('\n\n') : extractReadableText(targetTurn, isAnswerExcluded))
+                .replace(/^\s*Model(?:\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*\n*/i, '')
+                .replace(/^\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*\n*/i, '')
+                .trim();
 
             // Extract error banner if any
-            var errEl = targetTurn.querySelector('.error-container, [class*="error-message" i], [class*="error-banner" i]') ||
-                document.querySelector('mat-snack-bar-container .mdc-snackbar__label');
+            var errNodes = queryAllDeep(targetTurn, '.error-container, [class*="error-message" i], [class*="error-banner" i]');
+            var errEl = errNodes.length > 0 ? errNodes[0] : document.querySelector('mat-snack-bar-container .mdc-snackbar__label');
             var errorText = errEl ? (errEl.innerText || errEl.textContent || '').trim() : '';
 
-            // Grounding sources
+            // Grounding sources (deduplicated)
             var sources = [];
-            var srcLinks = targetTurn.querySelectorAll('ms-grounding-sources a[href^="http"], .grounding-sources a[href^="http"]');
+            var seenHref = {};
+            var srcLinks = queryAllDeep(targetTurn, 'ms-grounding-sources a[href^="http"], .grounding-sources a[href^="http"], a[class*="source" i][href^="http"]');
             for (var s = 0; s < srcLinks.length; s++) {
                 var a = srcLinks[s];
+                var href = a.href || '';
+                if (!href || seenHref[href]) continue;
+                if (href.toLowerCase().indexOf('google.com/search') !== -1) continue;
+                seenHref[href] = true;
                 sources.push({
-                    title: (a.innerText || a.textContent || a.href || '').trim(),
-                    url: a.href
+                    title: (a.innerText || a.textContent || href).trim(),
+                    url: href
                 });
             }
 
@@ -611,6 +1102,123 @@ object PlaygroundWebBridge {
         })();
     """.trimIndent()
 
+    private const val PROMPT_INPUT_SELECTOR_LIST =
+        "textarea[aria-label*=\"Type something\" i], textarea[aria-label*=\"prompt\" i], textarea[placeholder*=\"prompt\" i], ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea[placeholder], [contenteditable=\"true\"][role=\"textbox\"]"
+
+    private const val QUERY_ALL_DEEP_JS = """
+        function queryAllDeep(root, selector, out) {
+            out = out || [];
+            if (!root || !root.querySelectorAll) return out;
+            var direct = root.querySelectorAll(selector);
+            for (var i = 0; i < direct.length; i++) out.push(direct[i]);
+            var all = root.querySelectorAll('*');
+            for (var j = 0; j < all.length; j++) {
+                if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
+            }
+            return out;
+        }
+    """
+
+    private const val FIND_PROMPT_INPUT_JS = """
+        function findPromptInput() {
+            var selectors = [
+                'textarea[aria-label*="Type something" i]',
+                'textarea[aria-label*="prompt" i]',
+                'textarea[placeholder*="prompt" i]',
+                'ms-prompt-input-wrapper textarea',
+                'ms-autosize-textarea textarea',
+                'textarea[placeholder]',
+                '[contenteditable="true"][role="textbox"]'
+            ];
+            for (var i = 0; i < selectors.length; i++) {
+                var list = queryAllDeep(document, selectors[i]);
+                for (var j = 0; j < list.length; j++) {
+                    var el = list[j];
+                    if (el.closest && el.closest('ms-system-instructions, [aria-label*="System instructions" i]')) continue;
+                    var rect = el.getBoundingClientRect();
+                    if (rect.width > 40 && rect.height > 16 && !el.disabled) {
+                        return el;
+                    }
+                }
+            }
+            return null;
+        }
+    """
+
+    private const val SET_INPUT_VALUE_JS = """
+        function setPromptInputValue(target, value) {
+            target.focus();
+            if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+                var proto = target.tagName === 'TEXTAREA'
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(target, value); else target.value = value;
+                try {
+                    target.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: value }));
+                } catch (e) {
+                    target.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                target.dispatchEvent(new Event('change', { bubbles: true }));
+                target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'a' }));
+            } else {
+                target.innerText = value;
+                target.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
+            }
+        }
+    """
+
+    private const val FIND_RUN_BUTTON_JS = """
+        function isStopButtonVisible() {
+            var btns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
+            for (var i = 0; i < btns.length; i++) {
+                var b = btns[i];
+                var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                var txt = (b.innerText || b.textContent || '').toLowerCase();
+                if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1) return true;
+            }
+            return false;
+        }
+        function isRunButtonEnabled(btn) {
+            if (!btn) return false;
+            if (btn.disabled) return false;
+            if (btn.getAttribute('aria-disabled') === 'true') return false;
+            var cls = (btn.className || '').toString().toLowerCase();
+            if (cls.indexOf('mdc-button--disabled') !== -1 || cls.indexOf('mat-mdc-button-disabled') !== -1) return false;
+            return true;
+        }
+        function findRunButton() {
+            var runSelectors = [
+                'ms-run-button button',
+                'button[aria-label="Run"]',
+                'button[aria-label*="Run" i]',
+                'button[aria-label*="Send" i]',
+                'button[type="submit"]'
+            ];
+            for (var r = 0; r < runSelectors.length; r++) {
+                var btns = queryAllDeep(document, runSelectors[r]);
+                for (var k = 0; k < btns.length; k++) {
+                    var b = btns[k];
+                    var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    var txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                    if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1) continue;
+                    var brect = b.getBoundingClientRect();
+                    if (brect.width > 12 && brect.height > 12) return b;
+                }
+            }
+            var allBtns = queryAllDeep(document, 'button');
+            for (var i = 0; i < allBtns.length; i++) {
+                var ab = allBtns[i];
+                var abTxt = (ab.innerText || ab.textContent || '').replace(/keyboard_return|command|ctrl|enter/gi, '').trim().toLowerCase();
+                if (abTxt === 'run' || abTxt === 'send' || abTxt === 'отправить') {
+                    var r2 = ab.getBoundingClientRect();
+                    if (r2.width > 12 && r2.height > 12) return ab;
+                }
+            }
+            return null;
+        }
+    """
+
     private val INSPECT_READINESS_JS = """
         (function() {
             var currentUrl = (window.location && window.location.href) ? String(window.location.href) : '';
@@ -621,29 +1229,11 @@ object PlaygroundWebBridge {
             if (host.indexOf('aistudio.google.com') === -1) {
                 return JSON.stringify({ status: 'WRONG_PAGE', url: currentUrl, turnCount: 0 });
             }
-            function queryAllDeep(root, selector, out) {
-                out = out || [];
-                if (!root || !root.querySelectorAll) return out;
-                var direct = root.querySelectorAll(selector);
-                for (var i = 0; i < direct.length; i++) out.push(direct[i]);
-                var all = root.querySelectorAll('*');
-                for (var j = 0; j < all.length; j++) {
-                    if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
-                }
-                return out;
-            }
+            $QUERY_ALL_DEEP_JS
+            $FIND_PROMPT_INPUT_JS
             var turns = queryAllDeep(document, 'ms-chat-turn').length;
-            var inputs = queryAllDeep(
-                document,
-                'textarea[aria-label*="Type something" i], textarea[aria-label*="prompt" i], ms-prompt-input-wrapper textarea, ms-autosize-textarea textarea, textarea[placeholder], [contenteditable="true"][role="textbox"]'
-            );
-            for (var i = 0; i < inputs.length; i++) {
-                var el = inputs[i];
-                if (el.closest && el.closest('ms-system-instructions, [aria-label*="System instructions" i]')) continue;
-                var r = el.getBoundingClientRect();
-                if (r.width > 40 && r.height > 16 && !el.disabled) {
-                    return JSON.stringify({ status: 'READY', url: currentUrl, turnCount: turns });
-                }
+            if (findPromptInput()) {
+                return JSON.stringify({ status: 'READY', url: currentUrl, turnCount: turns });
             }
             var signInEl = document.querySelector('a[href*="ServiceLogin"], a[href*="accounts.google.com"]');
             if (signInEl) {

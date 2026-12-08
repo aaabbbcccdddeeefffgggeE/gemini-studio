@@ -1019,15 +1019,20 @@ class ExampleRobolectricTest {
               "isGenerating":true,
               "turnCount":6,
               "chatUrl":"https://aistudio.google.com/prompts/abc",
-              "sources":[{"title":"Docs","url":"https://ai.google.dev/"}]
+              "sources":[
+                {"title":"fandom.com","url":"https://hollowknight.fandom.com/"},
+                {"title":"fandom.com","url":"https://hollowknight.fandom.com/"},
+                {"title":"Docs","url":"https://ai.google.dev/"}
+              ]
             }""".trimIndent()
         )
         assertEquals("STREAMING", snap.status)
         assertEquals("Сначала проверю формулу.", snap.thoughtText)
         assertEquals("Готовый ответ", snap.answerText)
         assertTrue(snap.isGenerating)
-        assertEquals(1, snap.sources.size)
-        assertEquals("https://ai.google.dev/", snap.sources.first().url)
+        assertEquals(2, snap.sources.size)
+        assertEquals("https://hollowknight.fandom.com/", snap.sources[0].url)
+        assertEquals("https://ai.google.dev/", snap.sources[1].url)
     }
 
     @Test
@@ -1047,16 +1052,18 @@ class ExampleRobolectricTest {
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
         assertTrue(vm.uiState.value.preferences.usePlaygroundBridge)
-        assertFalse(vm.uiState.value.preferences.showTaskModeExperimental)
-
-        vm.setShowTaskModeExperimental(true)
-        vm.setTaskModeEnabled(true)
         assertTrue(vm.uiState.value.preferences.showTaskModeExperimental)
+        assertNull(vm.uiState.value.taskAgentState.plannerChatUrl)
+
+        vm.setTaskModeEnabled(true)
         assertTrue(vm.uiState.value.preferences.taskModeEnabled)
 
         vm.setShowTaskModeExperimental(false)
         assertFalse(vm.uiState.value.preferences.showTaskModeExperimental)
         assertFalse(vm.uiState.value.preferences.taskModeEnabled)
+
+        vm.setShowTaskModeExperimental(true)
+        assertTrue(vm.uiState.value.preferences.showTaskModeExperimental)
 
         vm.setStructuredOutputEnabled(true)
         vm.setStructuredOutputSchemaJson(StudioCatalog.TASK_ACTION_SCHEMA_JSON)

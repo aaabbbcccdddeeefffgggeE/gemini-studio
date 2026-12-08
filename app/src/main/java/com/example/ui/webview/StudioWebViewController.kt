@@ -162,6 +162,16 @@ class StudioWebViewController {
         return PlaygroundWebBridge.inspectReadiness(webView)
     }
 
+    suspend fun awaitPlaygroundReady(timeoutMs: Long = 16_000L): PlaygroundReadiness {
+        val webView = webViewRef?.get() ?: return PlaygroundReadiness(status = PlaygroundStatus.LOADING)
+        return PlaygroundWebBridge.awaitReady(webView, timeoutMs)
+    }
+
+    suspend fun waitForSavedPlaygroundChatUrl(timeoutMs: Long = 1_600L): String {
+        val webView = webViewRef?.get() ?: return ""
+        return PlaygroundWebBridge.waitForSavedChatUrl(webView, timeoutMs)
+    }
+
     suspend fun openNewPlaygroundChat(temporary: Boolean = false) {
         val webView = webViewRef?.get() ?: return
         PlaygroundWebBridge.openNewChat(webView, temporary = temporary)

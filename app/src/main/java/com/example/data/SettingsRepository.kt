@@ -41,7 +41,7 @@ data class StudioPreferences(
     val usePlaygroundBridge: Boolean = true,
     val structuredOutputEnabled: Boolean = false,
     val structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
-    val showTaskModeExperimental: Boolean = false
+    val showTaskModeExperimental: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -102,7 +102,7 @@ class SettingsRepository(private val context: Context) {
             structuredOutputEnabled = prefs[Keys.STRUCTURED_OUTPUT_ENABLED] ?: false,
             structuredOutputSchemaJson = prefs[Keys.STRUCTURED_OUTPUT_SCHEMA_JSON]
                 ?: StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
-            showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: false
+            showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: true
         )
     }
 

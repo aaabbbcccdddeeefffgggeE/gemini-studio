@@ -424,6 +424,11 @@ fun GeminiSettingsDialog(
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+                Text(
+                    text = stringResource(R.string.structured_output_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 SettingsToggleRow(
                     label = stringResource(R.string.structured_output_toggle),
                     checked = structuredOutputEnabled,
@@ -433,7 +438,7 @@ fun GeminiSettingsDialog(
                 if (structuredOutputEnabled) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalButton(
                             onClick = { draftSchema = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON },
@@ -454,6 +459,17 @@ fun GeminiSettingsDialog(
                         ) {
                             Text(
                                 text = stringResource(R.string.structured_preset_action),
+                                maxLines = 1
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { draftSchema = com.example.data.TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON.trimIndent() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_schema_preset_plan")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.structured_preset_plan),
                                 maxLines = 1
                             )
                         }

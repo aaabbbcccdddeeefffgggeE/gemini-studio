@@ -36,7 +36,8 @@ data class TaskAgentState(
     val maxSteps: Int = 16,
     val pauseReason: String? = null,
     val stepLogs: List<TaskStepLog> = emptyList(),
-    val targetMessageId: String? = null
+    val targetMessageId: String? = null,
+    val plannerChatUrl: String? = null
 ) {
     val isRunning: Boolean
         get() = phase == TaskAgentPhase.PLANNING ||

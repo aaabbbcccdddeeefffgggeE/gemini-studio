@@ -272,9 +272,11 @@
     <string name="action_open_web_login">Войти в AI Studio</string>
     <string name="structured_output_title">Structured Output (JSON-схема)</string>
     <string name="structured_output_toggle">Структурированный ответ (JSON)</string>
+    <string name="structured_output_hint">В чате включите тумблер и выберите или вставьте JSON Schema (в Playground это также тумблер Structured output → Edit). В режиме «Задача» JSON-схемы плана и кликов включаются автоматически.</string>
     <string name="structured_output_schema_label">JSON Schema (responseSchema)</string>
     <string name="structured_preset_general">Универсальный JSON</string>
-    <string name="structured_preset_action">Координаты / Действие</string>
-    <string name="experimental_section_title">Экспериментально (в разработке)</string>
-    <string name="experimental_task_toggle">Показать переключатель режима «Задача»</string>
+    <string name="structured_preset_action">Координаты (Temp)</string>
+    <string name="structured_preset_plan">План (High)</string>
+    <string name="experimental_section_title">Режим «Задача» (Web / Playground)</string>
+    <string name="experimental_task_toggle">Показать переключатель «Чат | Задача»</string>
 </resources>

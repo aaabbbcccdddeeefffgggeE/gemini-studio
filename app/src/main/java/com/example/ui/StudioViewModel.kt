@@ -733,10 +733,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val runTask = state.preferences.showTaskModeExperimental &&
-            state.preferences.taskModeEnabled &&
-            attachments.isEmpty()
+            state.preferences.taskModeEnabled
         when {
-            runTask -> startTaskAgent(goal = promptToSend, targetMessageId = modelPlaceholderId)
+            runTask -> startTaskAgent(
+                goal = promptToSend,
+                targetMessageId = modelPlaceholderId,
+                attachments = attachments
+            )
             state.preferences.usePlaygroundBridge -> launchPlaygroundBridgeMessage(
                 modelPlaceholderId = modelPlaceholderId,
                 userText = promptToSend,
@@ -900,26 +903,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         persistActiveSession()
     }
 
-    private fun startTaskAgent(goal: String, targetMessageId: String) {
+    private fun startTaskAgent(
+        goal: String,
+        targetMessageId: String,
+        attachments: List<ChatAttachment> = emptyList()
+    ) {
         activeTaskJob?.cancel()
         val snapshot = _uiState.value
         val currentBrowser = snapshot.taskAgentState
-        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(snapshot.preferences.thinkingLevel)
+        val usePlayground = snapshot.preferences.usePlaygroundBridge
+        val (cmdThinking, execThinking) = if (usePlayground) {
+            ThinkingLevel.HIGH to ThinkingLevel.LOW
+        } else {
+            resolveTaskThinkingLevels(snapshot.preferences.thinkingLevel)
+        }
         val initialTask = TaskAgentState(
             phase = TaskAgentPhase.PLANNING,
             goal = goal,
             commanderModelId = "gemini-4-hydrogen",
             commanderThinking = cmdThinking,
-            executorModelId = "gemini-3.8-flash",
+            executorModelId = if (usePlayground) "gemini-4-hydrogen" else "gemini-3.8-flash",
             executorThinking = execThinking,
             currentUrl = currentBrowser.currentUrl,
             pageTitle = currentBrowser.pageTitle,
             hasActiveBrowserSession = true,
             isBrowserVisible = false,
-            targetMessageId = targetMessageId
+            targetMessageId = targetMessageId,
+            plannerChatUrl = null
         )
         _uiState.update { it.copy(taskAgentState = initialTask) }
-        launchTaskRunner(initialState = initialTask, isResuming = false, targetMessageId = targetMessageId)
+        launchTaskRunner(
+            initialState = initialTask,
+            isResuming = false,
+            targetMessageId = targetMessageId,
+            attachments = attachments
+        )
     }
 
     internal fun resolveTaskThinkingLevels(requested: ThinkingLevel): Pair<ThinkingLevel, ThinkingLevel> {
@@ -931,90 +949,115 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun launchTaskRunner(
         initialState: TaskAgentState,
         isResuming: Boolean,
-        targetMessageId: String
+        targetMessageId: String,
+        attachments: List<ChatAttachment> = emptyList()
     ) {
-        val apiKey = _uiState.value.preferences.geminiApiKey
-        activeTaskJob = viewModelScope.launch {
-            TaskAgentRunner.run(
-                apiKey = apiKey,
-                initialState = initialState,
-                isResuming = isResuming,
-                browserController = taskBrowserController,
-                onStateChange = { updatedTask ->
-                    _uiState.update { state ->
-                        val stopStreamingSpinner = updatedTask.isPaused
-                        state.copy(
-                            isStreaming = if (stopStreamingSpinner) false else state.isStreaming,
-                            taskAgentState = updatedTask.copy(
-                                isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible
-                            )
-                        )
+        val prefs = _uiState.value.preferences
+        val apiKey = prefs.geminiApiKey
+        val usePlayground = prefs.usePlaygroundBridge
+
+        val onTaskStateChange: (TaskAgentState) -> Unit = { updatedTask ->
+            _uiState.update { state ->
+                val stopStreamingSpinner = updatedTask.isPaused
+                state.copy(
+                    isStreaming = if (stopStreamingSpinner) false else state.isStreaming,
+                    taskAgentState = updatedTask.copy(
+                        isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible
+                    )
+                )
+            }
+        }
+        val onTaskThoughtDelta: (String) -> Unit = { delta ->
+            _uiState.update { state ->
+                val updated = state.chatMessages.map { msg ->
+                    if (msg.id == targetMessageId) {
+                        msg.copy(thinkingText = msg.thinkingText + delta)
+                    } else {
+                        msg
                     }
-                },
-                onThoughtDelta = { delta ->
-                    _uiState.update { state ->
-                        val updated = state.chatMessages.map { msg ->
-                            if (msg.id == targetMessageId) {
-                                msg.copy(thinkingText = msg.thinkingText + delta)
-                            } else {
-                                msg
-                            }
-                        }
-                        state.copy(chatMessages = updated)
-                    }
-                },
-                onStatusNotice = { notice ->
-                    _uiState.update { it.copy(statusNotice = notice) }
-                },
-                onCompleted = { finalAnswer, finalState ->
-                    taskBrowserController.restoreDefaultVpnRoute()
-                    _uiState.update { state ->
-                        val updated = state.chatMessages.map { msg ->
-                            if (msg.id == targetMessageId) {
-                                msg.copy(text = finalAnswer, isStreaming = false, isError = false)
-                            } else {
-                                msg
-                            }
-                        }
-                        state.copy(
-                            chatMessages = updated,
-                            isStreaming = false,
-                            statusNotice = null,
-                            taskAgentState = finalState.copy(isBrowserVisible = false)
-                        )
-                    }
-                    persistActiveSession()
-                },
-                onError = { errMsg, finalState ->
-                    taskBrowserController.restoreDefaultVpnRoute()
-                    _uiState.update { state ->
-                        val updated = state.chatMessages.map { msg ->
-                            if (msg.id == targetMessageId) {
-                                msg.copy(
-                                    text = if (msg.text.isBlank()) errMsg else "${msg.text}\n\n$errMsg",
-                                    isStreaming = false,
-                                    isError = true
-                                )
-                            } else {
-                                msg
-                            }
-                        }
-                        state.copy(
-                            chatMessages = updated,
-                            isStreaming = false,
-                            statusNotice = null,
-                            taskAgentState = finalState
-                        )
-                    }
-                    persistActiveSession()
                 }
-            )
+                state.copy(chatMessages = updated)
+            }
+        }
+        val onTaskStatusNotice: (String?) -> Unit = { notice ->
+            _uiState.update { it.copy(statusNotice = notice) }
+        }
+        val onTaskCompleted: (String, TaskAgentState) -> Unit = { finalAnswer, finalState ->
+            taskBrowserController.restoreDefaultVpnRoute()
+            _uiState.update { state ->
+                val updated = state.chatMessages.map { msg ->
+                    if (msg.id == targetMessageId) {
+                        msg.copy(text = finalAnswer, isStreaming = false, isError = false)
+                    } else {
+                        msg
+                    }
+                }
+                state.copy(
+                    chatMessages = updated,
+                    isStreaming = false,
+                    statusNotice = null,
+                    taskAgentState = finalState.copy(isBrowserVisible = false)
+                )
+            }
+            persistActiveSession()
+        }
+        val onTaskError: (String, TaskAgentState) -> Unit = { errMsg, finalState ->
+            taskBrowserController.restoreDefaultVpnRoute()
+            _uiState.update { state ->
+                val updated = state.chatMessages.map { msg ->
+                    if (msg.id == targetMessageId) {
+                        msg.copy(
+                            text = if (msg.text.isBlank()) errMsg else "${msg.text}\n\n$errMsg",
+                            isStreaming = false,
+                            isError = true
+                        )
+                    } else {
+                        msg
+                    }
+                }
+                state.copy(
+                    chatMessages = updated,
+                    isStreaming = false,
+                    statusNotice = null,
+                    taskAgentState = finalState
+                )
+            }
+            persistActiveSession()
+        }
+
+        activeTaskJob = viewModelScope.launch {
+            if (usePlayground) {
+                TaskAgentRunner.runViaPlayground(
+                    initialState = initialState,
+                    isResuming = isResuming,
+                    attachments = attachments,
+                    playgroundController = webViewController,
+                    browserController = taskBrowserController,
+                    onStateChange = onTaskStateChange,
+                    onThoughtDelta = onTaskThoughtDelta,
+                    onStatusNotice = onTaskStatusNotice,
+                    onCompleted = onTaskCompleted,
+                    onError = onTaskError
+                )
+            } else {
+                TaskAgentRunner.run(
+                    apiKey = apiKey,
+                    initialState = initialState,
+                    isResuming = isResuming,
+                    browserController = taskBrowserController,
+                    onStateChange = onTaskStateChange,
+                    onThoughtDelta = onTaskThoughtDelta,
+                    onStatusNotice = onTaskStatusNotice,
+                    onCompleted = onTaskCompleted,
+                    onError = onTaskError
+                )
+            }
         }
     }
 
     fun regenerateLastResponse() {
         val state = _uiState.value
-        if (state.isStreaming) return
+        if (state.isStreaming || state.taskAgentState.isRunning) return
         val lastUserIdx = state.chatMessages.indexOfLast { it.role == ChatRole.USER }
         if (lastUserIdx < 0) return
 
@@ -1037,19 +1080,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        if (state.preferences.usePlaygroundBridge) {
-            launchPlaygroundBridgeMessage(
-                modelPlaceholderId = modelPlaceholderId,
-                userText = lastUserMsg.text,
-                attachments = lastUserAttachments
-            )
-        } else {
-            launchStreamForMessage(
-                modelPlaceholderId = modelPlaceholderId,
-                history = priorHistory,
-                userText = lastUserMsg.text,
-                attachments = lastUserAttachments
-            )
+        when {
+            state.preferences.showTaskModeExperimental && state.preferences.taskModeEnabled -> {
+                startTaskAgent(
+                    goal = lastUserMsg.text,
+                    targetMessageId = modelPlaceholderId,
+                    attachments = lastUserAttachments
+                )
+            }
+            state.preferences.usePlaygroundBridge -> {
+                launchPlaygroundBridgeMessage(
+                    modelPlaceholderId = modelPlaceholderId,
+                    userText = lastUserMsg.text,
+                    attachments = lastUserAttachments
+                )
+            }
+            else -> {
+                launchStreamForMessage(
+                    modelPlaceholderId = modelPlaceholderId,
+                    history = priorHistory,
+                    userText = lastUserMsg.text,
+                    attachments = lastUserAttachments
+                )
+            }
         }
     }
 
@@ -1191,7 +1244,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         idleTicks = 0
                     }
 
-                    if (readyToFinish && idleTicks >= 3) {
+                    if (readyToFinish && idleTicks >= 4) {
                         val finalAnswer = snap.answerText.ifBlank { snap.errorText.orEmpty() }
                         val finalIsError = snap.answerText.isBlank() && !snap.errorText.isNullOrBlank()
                         _uiState.update { current ->

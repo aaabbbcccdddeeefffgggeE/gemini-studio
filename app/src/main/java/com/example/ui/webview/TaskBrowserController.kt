@@ -507,10 +507,10 @@ class TaskBrowserController {
                     "NO_ID"
                 }
 
+                val targetEl = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+                val normX = action.x ?: targetEl?.cx
+                val normY = action.y ?: targetEl?.cy
                 if (jsStatus != "CLICKED") {
-                    val targetEl = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
-                    val normX = action.x ?: targetEl?.cx
-                    val normY = action.y ?: targetEl?.cy
                     if (normX != null && normY != null) {
                         performCoordinateTap(normX, normY)
                     } else if (jsStatus == "NOT_FOUND") {
@@ -518,10 +518,13 @@ class TaskBrowserController {
                     }
                 }
                 waitForPageSettle(3000L)
-                val label = targetId?.let { id ->
-                    snapshot.elements.firstOrNull { it.id == id }?.label?.takeIf { it.isNotBlank() }
+                val label = targetEl?.label?.takeIf { it.isNotBlank() }
+                val coordSuffix = if (normX != null && normY != null) " (x=$normX, y=$normY)" else ""
+                when {
+                    label != null && targetId != null -> "Нажал [$targetId] «$label»$coordSuffix"
+                    targetId != null -> "Нажал элемент [$targetId]$coordSuffix"
+                    else -> "Выполнен клик$coordSuffix"
                 }
-                if (label != null) "Нажал [$targetId] «$label»" else "Выполнен клик"
             }
 
             "type" -> {
