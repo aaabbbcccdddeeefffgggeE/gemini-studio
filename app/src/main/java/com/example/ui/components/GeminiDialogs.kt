@@ -317,16 +317,25 @@ fun GeminiSettingsDialog(
     urlContextEnabled: Boolean,
     codeExecutionEnabled: Boolean,
     showThinkingInChat: Boolean,
+    usePlaygroundBridge: Boolean = true,
+    structuredOutputEnabled: Boolean = false,
+    structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
+    showTaskModeExperimental: Boolean = false,
     onSaveInstruction: (String) -> Unit,
     onSelectVideoProcessingMode: (VideoProcessingMode) -> Unit,
     onToggleGoogleSearch: (Boolean) -> Unit,
     onToggleUrlContext: (Boolean) -> Unit,
     onToggleCodeExecution: (Boolean) -> Unit,
     onToggleShowThinking: (Boolean) -> Unit,
+    onTogglePlaygroundBridge: (Boolean) -> Unit = {},
+    onToggleStructuredOutput: (Boolean) -> Unit = {},
+    onSaveStructuredSchema: (String) -> Unit = {},
+    onToggleShowTaskExperimental: (Boolean) -> Unit = {},
     onOpenTaskBrowser: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var draftInstruction by remember(currentInstruction) { mutableStateOf(currentInstruction) }
+    var draftSchema by remember(structuredOutputSchemaJson) { mutableStateOf(structuredOutputSchemaJson) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -342,10 +351,34 @@ fun GeminiSettingsDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = 490.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Text(
+                    text = stringResource(R.string.playground_source_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SettingsRadioOptionCard(
+                        title = stringResource(R.string.playground_source_web),
+                        description = stringResource(R.string.playground_source_web_desc),
+                        selected = usePlaygroundBridge,
+                        onClick = { onTogglePlaygroundBridge(true) },
+                        testTag = "settings_source_playground"
+                    )
+                    SettingsRadioOptionCard(
+                        title = stringResource(R.string.playground_source_api),
+                        description = stringResource(R.string.playground_source_api_desc),
+                        selected = !usePlaygroundBridge,
+                        onClick = { onTogglePlaygroundBridge(false) },
+                        testTag = "settings_source_api"
+                    )
+                }
+
+                HorizontalDivider()
+
                 Text(
                     text = stringResource(R.string.system_instruction_title),
                     style = MaterialTheme.typography.titleSmall,
@@ -387,62 +420,72 @@ fun GeminiSettingsDialog(
                 HorizontalDivider()
 
                 Text(
+                    text = stringResource(R.string.structured_output_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                SettingsToggleRow(
+                    label = stringResource(R.string.structured_output_toggle),
+                    checked = structuredOutputEnabled,
+                    onCheckedChange = onToggleStructuredOutput,
+                    testTag = "settings_toggle_structured_output"
+                )
+                if (structuredOutputEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { draftSchema = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_schema_preset_general")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.structured_preset_general),
+                                maxLines = 1
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { draftSchema = StudioCatalog.TASK_ACTION_SCHEMA_JSON },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_schema_preset_action")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.structured_preset_action),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = draftSchema,
+                        onValueChange = { draftSchema = it },
+                        label = { Text(stringResource(R.string.structured_output_schema_label)) },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_structured_schema_input")
+                    )
+                }
+
+                HorizontalDivider()
+
+                Text(
                     text = stringResource(R.string.gemini_video_mode_label),
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     VideoProcessingMode.entries.forEach { vMode ->
-                        val selected = vMode == videoProcessingMode
-                        Surface(
+                        SettingsRadioOptionCard(
+                            title = vMode.label,
+                            description = vMode.description,
+                            selected = vMode == videoProcessingMode,
                             onClick = { onSelectVideoProcessingMode(vMode) },
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHigh
-                            },
-                            border = if (selected) {
-                                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
-                            } else null,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("settings_video_mode_${vMode.name.lowercase()}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (selected) {
-                                        Icons.Rounded.RadioButtonChecked
-                                    } else {
-                                        Icons.Rounded.RadioButtonUnchecked
-                                    },
-                                    contentDescription = null,
-                                    tint = if (selected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = vMode.label,
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                    Text(
-                                        text = vMode.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
+                            testTag = "settings_video_mode_${vMode.name.lowercase()}"
+                        )
                     }
                 }
 
@@ -481,23 +524,36 @@ fun GeminiSettingsDialog(
 
                 HorizontalDivider()
 
-                FilledTonalButton(
-                    onClick = {
-                        onDismiss()
-                        onOpenTaskBrowser()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("settings_open_task_browser_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.OpenInBrowser,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(stringResource(R.string.action_open_task_browser_settings))
+                Text(
+                    text = stringResource(R.string.experimental_section_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SettingsToggleRow(
+                    label = stringResource(R.string.experimental_task_toggle),
+                    checked = showTaskModeExperimental,
+                    onCheckedChange = onToggleShowTaskExperimental,
+                    testTag = "settings_toggle_experimental_task"
+                )
+                if (showTaskModeExperimental) {
+                    FilledTonalButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenTaskBrowser()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("settings_open_task_browser_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInBrowser,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.action_open_task_browser_settings))
+                    }
                 }
             }
         },
@@ -505,6 +561,7 @@ fun GeminiSettingsDialog(
             Button(
                 onClick = {
                     onSaveInstruction(draftInstruction.trim())
+                    onSaveStructuredSchema(draftSchema.trim())
                     onDismiss()
                 },
                 modifier = Modifier.testTag("system_instruction_save_button")
@@ -518,6 +575,65 @@ fun GeminiSettingsDialog(
             }
         }
     )
+}
+
+@Composable
+private fun SettingsRadioOptionCard(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        border = if (selected) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+        } else null,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (selected) {
+                    Icons.Rounded.RadioButtonChecked
+                } else {
+                    Icons.Rounded.RadioButtonUnchecked
+                },
+                contentDescription = null,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
 }
 
 @Composable

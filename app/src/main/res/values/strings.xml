@@ -257,4 +257,24 @@
     <string name="task_route_toggle_cd">Переключить VPN / Без VPN</string>
     <string name="gemini_settings_dialog_title">Настройки</string>
     <string name="action_open_task_browser_settings">Открыть браузер и Cookies (Задача)</string>
+
+    <!-- Playground Web Bridge & Structured Outputs -->
+    <string name="playground_source_title">Источник ответов</string>
+    <string name="playground_source_web">AI Studio Playground (Web)</string>
+    <string name="playground_source_web_desc">Отправляет запросы прямо в открытый Playground на сайте и переносит мысли + ответ сюда</string>
+    <string name="playground_source_api">Gemini API (Ключ)</string>
+    <string name="playground_source_api_desc">Прямые запросы через ваш Gemini API-ключ</string>
+    <string name="playground_badge_ready">Web</string>
+    <string name="playground_badge_loading">Загрузка Web…</string>
+    <string name="playground_badge_login">Войти Web</string>
+    <string name="playground_waiting_load">AI Studio Playground загружается в фоне — отправлю автоматически…</string>
+    <string name="playground_login_needed_msg">Нужен вход в Google AI Studio, чтобы отправлять запросы через Playground.</string>
+    <string name="action_open_web_login">Войти в AI Studio</string>
+    <string name="structured_output_title">Structured Output (JSON-схема)</string>
+    <string name="structured_output_toggle">Структурированный ответ (JSON)</string>
+    <string name="structured_output_schema_label">JSON Schema (responseSchema)</string>
+    <string name="structured_preset_general">Универсальный JSON</string>
+    <string name="structured_preset_action">Координаты / Действие</string>
+    <string name="experimental_section_title">Экспериментально (в разработке)</string>
+    <string name="experimental_task_toggle">Показать переключатель режима «Задача»</string>
 </resources>

@@ -129,6 +129,7 @@ import com.example.ui.components.TaskAgentLiveCard
 import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
 import com.example.ui.components.rememberAttachmentThumbnail
+import com.example.ui.webview.PlaygroundStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -144,6 +145,11 @@ fun GeminiChatScreen(
     codeExecutionEnabled: Boolean,
     showThinkingInChat: Boolean,
     customSystemInstruction: String,
+    usePlaygroundBridge: Boolean = true,
+    playgroundStatus: PlaygroundStatus = PlaygroundStatus.LOADING,
+    structuredOutputEnabled: Boolean = false,
+    structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
+    showTaskModeExperimental: Boolean = false,
     messages: List<ChatMessage>,
     chatSessions: List<ChatSession>,
     activeChatId: String,
@@ -164,6 +170,10 @@ fun GeminiChatScreen(
     onToggleUrlContext: (Boolean) -> Unit,
     onToggleCodeExecution: (Boolean) -> Unit,
     onToggleShowThinking: (Boolean) -> Unit,
+    onTogglePlaygroundBridge: (Boolean) -> Unit = {},
+    onToggleStructuredOutput: (Boolean) -> Unit = {},
+    onSaveStructuredSchema: (String) -> Unit = {},
+    onToggleShowTaskExperimental: (Boolean) -> Unit = {},
     onSaveApiKey: (String) -> Unit,
     onSaveSystemInstruction: (String) -> Unit,
     onAddAttachments: (List<ChatAttachment>) -> Unit,
@@ -518,49 +528,104 @@ fun GeminiChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Surface(
-                        onClick = { showApiKeyDialog = true },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (hasApiKey) {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer
-                        },
-                        modifier = Modifier.testTag("gemini_api_key_pill")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (hasApiKey) {
-                                            MaterialTheme.colorScheme.secondary
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        }
-                                    )
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = stringResource(R.string.action_configure_api_key),
-                                modifier = Modifier.size(15.dp),
-                                tint = if (hasApiKey) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                    if (usePlaygroundBridge) {
+                        val isLoginNeeded = playgroundStatus == PlaygroundStatus.LOGIN_REQUIRED
+                        val isReady = playgroundStatus == PlaygroundStatus.READY
+                        Surface(
+                            onClick = {
+                                if (isLoginNeeded) {
+                                    onSwitchToWebStudio(StudioCatalog.sectionById("new_chat").url)
                                 } else {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                    showSystemDialog = true
                                 }
-                            )
-                            if (!hasApiKey) {
-                                Text(
-                                    text = stringResource(R.string.badge_api_key_needed),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = when {
+                                isLoginNeeded -> MaterialTheme.colorScheme.errorContainer
+                                isReady -> MaterialTheme.colorScheme.surfaceContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                            },
+                            modifier = Modifier.testTag("gemini_playground_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isLoginNeeded -> MaterialTheme.colorScheme.error
+                                                isReady -> MaterialTheme.colorScheme.secondary
+                                                else -> MaterialTheme.colorScheme.primary
+                                            }
+                                        )
                                 )
+                                Text(
+                                    text = stringResource(
+                                        when {
+                                            isLoginNeeded -> R.string.playground_badge_login
+                                            isReady -> R.string.playground_badge_ready
+                                            else -> R.string.playground_badge_loading
+                                        }
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isLoginNeeded) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            onClick = { showApiKeyDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (hasApiKey) {
+                                MaterialTheme.colorScheme.surfaceContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            modifier = Modifier.testTag("gemini_api_key_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (hasApiKey) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.error
+                                            }
+                                        )
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.Key,
+                                    contentDescription = stringResource(R.string.action_configure_api_key),
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (hasApiKey) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    }
+                                )
+                                if (!hasApiKey) {
+                                    Text(
+                                        text = stringResource(R.string.badge_api_key_needed),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
                             }
                         }
                     }
@@ -590,6 +655,9 @@ fun GeminiChatScreen(
                 if (messages.isEmpty()) {
                     GeminiWelcomeView(
                         hasApiKey = hasApiKey,
+                        usePlaygroundBridge = usePlaygroundBridge,
+                        playgroundStatus = playgroundStatus,
+                        onOpenWebLogin = { onSwitchToWebStudio(StudioCatalog.sectionById("new_chat").url) },
                         onSaveInlineKey = onSaveApiKey,
                         onOpenGetKeyPage = { onSwitchToWebStudio(StudioCatalog.API_KEY_URL) },
                         onSelectStarter = onApplyStarterPrompt,
@@ -625,6 +693,8 @@ fun GeminiChatScreen(
                                     isTaskActiveForMessage = isTaskActiveForMsg,
                                     taskSubgoal = taskAgentState.currentSubgoal,
                                     statusNotice = if (isLastModel) statusNotice else null,
+                                    showWebLoginAction = usePlaygroundBridge && msg.isError && msg.text.contains("вход", ignoreCase = true),
+                                    onOpenWebLogin = { onSwitchToWebStudio(StudioCatalog.sectionById("new_chat").url) },
                                     onCopy = onCopyText,
                                     onRegenerate = onRegenerateLast,
                                     onOpenSourceUrl = onOpenUrl,
@@ -643,8 +713,9 @@ fun GeminiChatScreen(
                 }
             }
 
-            // Live Task Agent status card
-            val showTaskLiveCard = taskAgentState.phase != TaskAgentPhase.IDLE &&
+            // Live Task Agent status card (only shown when experimental Task mode is enabled or actively running)
+            val showTaskLiveCard = (showTaskModeExperimental || taskAgentState.isRunning || taskAgentState.isPaused) &&
+                taskAgentState.phase != TaskAgentPhase.IDLE &&
                 (taskAgentState.isRunning || taskAgentState.isPaused || taskAgentState.phase == TaskAgentPhase.ERROR)
             if (showTaskLiveCard) {
                 Box(
@@ -664,60 +735,62 @@ fun GeminiChatScreen(
                 }
             }
 
-            // Centered Chat / Task pill switcher directly above the composer
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    onClick = { if (taskModeEnabled) onToggleTaskMode(false) },
-                    shape = CircleShape,
-                    color = if (!taskModeEnabled) {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    } else {
-                        Color.Transparent
-                    },
-                    modifier = Modifier.testTag("gemini_mode_chat_tab")
+            // Chat / Task pill switcher tucked behind experimental settings by default
+            if (showTaskModeExperimental) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = stringResource(R.string.task_chat_label),
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = if (!taskModeEnabled) FontWeight.Medium else FontWeight.Normal
-                        ),
+                    Surface(
+                        onClick = { if (taskModeEnabled) onToggleTaskMode(false) },
+                        shape = CircleShape,
                         color = if (!taskModeEnabled) {
-                            MaterialTheme.colorScheme.onSurface
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                            Color.Transparent
                         },
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Surface(
-                    onClick = { if (!taskModeEnabled) onToggleTaskMode(true) },
-                    shape = CircleShape,
-                    color = if (taskModeEnabled) {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    } else {
-                        Color.Transparent
-                    },
-                    modifier = Modifier.testTag("gemini_mode_task_tab")
-                ) {
-                    Text(
-                        text = stringResource(R.string.task_mode_label),
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = if (taskModeEnabled) FontWeight.Medium else FontWeight.Normal
-                        ),
+                        modifier = Modifier.testTag("gemini_mode_chat_tab")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.task_chat_label),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (!taskModeEnabled) FontWeight.Medium else FontWeight.Normal
+                            ),
+                            color = if (!taskModeEnabled) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        onClick = { if (!taskModeEnabled) onToggleTaskMode(true) },
+                        shape = CircleShape,
                         color = if (taskModeEnabled) {
-                            MaterialTheme.colorScheme.onSurface
+                            MaterialTheme.colorScheme.surfaceContainerHigh
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                            Color.Transparent
                         },
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
-                    )
+                        modifier = Modifier.testTag("gemini_mode_task_tab")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.task_mode_label),
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (taskModeEnabled) FontWeight.Medium else FontWeight.Normal
+                            ),
+                            color = if (taskModeEnabled) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                        )
+                    }
                 }
             }
 
@@ -862,7 +935,7 @@ fun GeminiChatScreen(
                             if (composerText.isEmpty()) {
                                 Text(
                                     text = stringResource(
-                                        if (taskModeEnabled) R.string.task_input_placeholder
+                                        if (showTaskModeExperimental && taskModeEnabled) R.string.task_input_placeholder
                                         else R.string.gemini_input_placeholder
                                     ),
                                     style = MaterialTheme.typography.bodyLarge,
@@ -1049,7 +1122,8 @@ fun GeminiChatScreen(
                                 }
 
                                 val hasCustomSettings = customSystemInstruction.isNotBlank() ||
-                                    videoProcessingMode == VideoProcessingMode.AGENTIC
+                                    videoProcessingMode == VideoProcessingMode.AGENTIC ||
+                                    structuredOutputEnabled
                                 IconButton(
                                     onClick = { showSystemDialog = true },
                                     modifier = Modifier
@@ -1133,12 +1207,20 @@ fun GeminiChatScreen(
             urlContextEnabled = urlContextEnabled,
             codeExecutionEnabled = codeExecutionEnabled,
             showThinkingInChat = showThinkingInChat,
+            usePlaygroundBridge = usePlaygroundBridge,
+            structuredOutputEnabled = structuredOutputEnabled,
+            structuredOutputSchemaJson = structuredOutputSchemaJson,
+            showTaskModeExperimental = showTaskModeExperimental,
             onSaveInstruction = onSaveSystemInstruction,
             onSelectVideoProcessingMode = onSelectVideoProcessingMode,
             onToggleGoogleSearch = onToggleGoogleSearch,
             onToggleUrlContext = onToggleUrlContext,
             onToggleCodeExecution = onToggleCodeExecution,
             onToggleShowThinking = onToggleShowThinking,
+            onTogglePlaygroundBridge = onTogglePlaygroundBridge,
+            onToggleStructuredOutput = onToggleStructuredOutput,
+            onSaveStructuredSchema = onSaveStructuredSchema,
+            onToggleShowTaskExperimental = onToggleShowTaskExperimental,
             onOpenTaskBrowser = onOpenTaskBrowser,
             onDismiss = { showSystemDialog = false }
         )
@@ -1282,6 +1364,9 @@ private fun ComposerAttachmentChip(
 @Composable
 private fun GeminiWelcomeView(
     hasApiKey: Boolean,
+    usePlaygroundBridge: Boolean,
+    playgroundStatus: PlaygroundStatus,
+    onOpenWebLogin: () -> Unit,
     onSaveInlineKey: (String) -> Unit,
     onOpenGetKeyPage: () -> Unit,
     onSelectStarter: (prompt: String) -> Unit,
@@ -1320,7 +1405,44 @@ private fun GeminiWelcomeView(
             )
         }
 
-        if (!hasApiKey) {
+        if (usePlaygroundBridge && playgroundStatus == PlaygroundStatus.LOGIN_REQUIRED) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gemini_playground_login_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_open_web_login),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = stringResource(R.string.playground_login_needed_msg),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(onClick = onOpenWebLogin) {
+                        Text(stringResource(R.string.playground_badge_login))
+                    }
+                }
+            }
+        } else if (!usePlaygroundBridge && !hasApiKey) {
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(
@@ -1588,6 +1710,8 @@ private fun ModelMessageBlock(
     isTaskActiveForMessage: Boolean = false,
     taskSubgoal: String = "",
     statusNotice: String?,
+    showWebLoginAction: Boolean = false,
+    onOpenWebLogin: () -> Unit = {},
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
     onOpenSourceUrl: (String) -> Unit,
@@ -1660,6 +1784,14 @@ private fun ModelMessageBlock(
                     isError = message.isError,
                     onCopyCode = onCopy
                 )
+                if (showWebLoginAction) {
+                    FilledTonalButton(
+                        onClick = onOpenWebLogin,
+                        modifier = Modifier.testTag("message_open_web_login_button")
+                    ) {
+                        Text(stringResource(R.string.action_open_web_login))
+                    }
+                }
             }
 
             if (message.searchQueries.isNotEmpty() || message.groundingSources.isNotEmpty()) {

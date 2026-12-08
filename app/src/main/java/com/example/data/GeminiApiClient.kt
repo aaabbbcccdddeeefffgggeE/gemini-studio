@@ -125,7 +125,9 @@ object GeminiApiClient {
         enableGoogleSearch: Boolean = true,
         enableUrlContext: Boolean = true,
         enableCodeExecution: Boolean = true,
-        includeThoughts: Boolean = true
+        includeThoughts: Boolean = true,
+        structuredOutputEnabled: Boolean = false,
+        structuredOutputSchemaJson: String = ""
     ): Flow<GeminiStreamEvent> {
         val modelOption = StudioCatalog.modelById(modelId)
         val effectiveLevel = resolveEffectiveThinkingLevel(modelOption.id, thinkingLevel)
@@ -153,7 +155,9 @@ object GeminiApiClient {
                 enableGoogleSearch = enableGoogleSearch,
                 enableUrlContext = enableUrlContext,
                 enableCodeExecution = enableCodeExecution,
-                includeThoughts = includeThoughts
+                includeThoughts = includeThoughts,
+                structuredOutputEnabled = structuredOutputEnabled,
+                structuredOutputSchemaJson = structuredOutputSchemaJson
             )
         }
     }
@@ -182,7 +186,9 @@ object GeminiApiClient {
         enableGoogleSearch: Boolean,
         enableUrlContext: Boolean,
         enableCodeExecution: Boolean,
-        includeThoughts: Boolean
+        includeThoughts: Boolean,
+        structuredOutputEnabled: Boolean = false,
+        structuredOutputSchemaJson: String = ""
     ): Flow<GeminiStreamEvent> = flow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -218,7 +224,9 @@ object GeminiApiClient {
             enableGoogleSearch = enableGoogleSearch,
             enableUrlContext = enableUrlContext,
             enableCodeExecution = enableCodeExecution,
-            includeThoughts = includeThoughts
+            includeThoughts = includeThoughts,
+            structuredOutputEnabled = structuredOutputEnabled,
+            structuredOutputSchemaJson = structuredOutputSchemaJson
         )
         val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
 
@@ -767,7 +775,9 @@ object GeminiApiClient {
         enableGoogleSearch: Boolean = true,
         enableUrlContext: Boolean = true,
         enableCodeExecution: Boolean = true,
-        includeThoughts: Boolean = true
+        includeThoughts: Boolean = true,
+        structuredOutputEnabled: Boolean = false,
+        structuredOutputSchemaJson: String = ""
     ): JSONObject {
         val contents = buildConversationContents(
             history = history,
@@ -783,12 +793,21 @@ object GeminiApiClient {
             thinkingConfig.put("includeThoughts", true)
         }
 
+        val generationConfig = JSONObject()
+            .put("thinkingConfig", thinkingConfig)
+        if (structuredOutputEnabled) {
+            generationConfig.put("responseMimeType", "application/json")
+            val parsedSchema = structuredOutputSchemaJson.trim().takeIf { it.isNotEmpty() }?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()
+            }
+            if (parsedSchema != null) {
+                generationConfig.put("responseSchema", parsedSchema)
+            }
+        }
+
         val root = JSONObject()
             .put("contents", contents)
-            .put(
-                "generationConfig",
-                JSONObject().put("thinkingConfig", thinkingConfig)
-            )
+            .put("generationConfig", generationConfig)
 
         val tools = JSONArray()
         if (enableGoogleSearch) {
@@ -1128,6 +1147,7 @@ object GeminiApiClient {
         screenshotJpegBase64: String? = null,
         includeThoughts: Boolean = true,
         expectJson: Boolean = true,
+        responseSchemaJson: String? = null,
         onRetryNotice: ((String) -> Unit)? = null
     ): StructuredStepResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
@@ -1143,7 +1163,8 @@ object GeminiApiClient {
             thinkingLevel = effectiveLevel,
             screenshotJpegBase64 = screenshotJpegBase64,
             includeThoughts = includeThoughts,
-            expectJson = expectJson
+            expectJson = expectJson,
+            responseSchemaJson = responseSchemaJson
         )
         val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
         val endpoint = "$BASE_URL/models/${modelId}:streamGenerateContent?alt=sse"
@@ -1229,7 +1250,8 @@ object GeminiApiClient {
         thinkingLevel: ThinkingLevel,
         screenshotJpegBase64: String? = null,
         includeThoughts: Boolean = true,
-        expectJson: Boolean = true
+        expectJson: Boolean = true,
+        responseSchemaJson: String? = null
     ): JSONObject {
         val parts = JSONArray()
         if (!screenshotJpegBase64.isNullOrBlank()) {
@@ -1260,6 +1282,12 @@ object GeminiApiClient {
             .put("thinkingConfig", thinkingConfig)
         if (expectJson) {
             generationConfig.put("responseMimeType", "application/json")
+            val schemaObj = responseSchemaJson?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()
+            }
+            if (schemaObj != null) {
+                generationConfig.put("responseSchema", schemaObj)
+            }
         }
 
         val root = JSONObject()

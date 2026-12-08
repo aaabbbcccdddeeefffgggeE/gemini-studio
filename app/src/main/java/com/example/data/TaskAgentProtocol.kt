@@ -148,6 +148,54 @@ $trace
         """.trimIndent()
     }
 
+    const val COMMANDER_PLAN_SCHEMA_JSON: String = """
+{
+  "type": "OBJECT",
+  "properties": {
+    "planSummary": { "type": "STRING" },
+    "subgoal": { "type": "STRING" },
+    "startUrl": { "type": "STRING", "nullable": true },
+    "needsHumanFirst": { "type": "BOOLEAN" },
+    "humanReason": { "type": "STRING", "nullable": true }
+  },
+  "required": ["planSummary", "subgoal", "needsHumanFirst"]
+}
+    """
+
+    const val EXECUTOR_ACTION_SCHEMA_JSON: String = """
+{
+  "type": "OBJECT",
+  "properties": {
+    "thought": { "type": "STRING" },
+    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "back", "wait", "need_human", "done"] },
+    "elementId": { "type": "INTEGER", "nullable": true },
+    "x": { "type": "INTEGER", "nullable": true },
+    "y": { "type": "INTEGER", "nullable": true },
+    "text": { "type": "STRING", "nullable": true },
+    "submit": { "type": "BOOLEAN" },
+    "url": { "type": "STRING", "nullable": true },
+    "direction": { "type": "STRING", "nullable": true },
+    "seconds": { "type": "INTEGER", "nullable": true },
+    "reason": { "type": "STRING", "nullable": true },
+    "result": { "type": "STRING", "nullable": true }
+  },
+  "required": ["thought", "action"]
+}
+    """
+
+    const val COMMANDER_REVIEW_SCHEMA_JSON: String = """
+{
+  "type": "OBJECT",
+  "properties": {
+    "status": { "type": "STRING", "enum": ["complete", "continue", "need_human"] },
+    "nextSubgoal": { "type": "STRING", "nullable": true },
+    "reason": { "type": "STRING", "nullable": true },
+    "finalAnswer": { "type": "STRING", "nullable": true }
+  },
+  "required": ["status"]
+}
+    """
+
     fun extractJsonObjectString(raw: String): String {
         val trimmed = raw.trim()
             .removePrefix("```json")

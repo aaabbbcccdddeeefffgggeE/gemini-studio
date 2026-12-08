@@ -251,6 +251,34 @@ object StudioCatalog {
     fun modelById(id: String?): GeminiModelOption =
         geminiModels.firstOrNull { it.id == id } ?: geminiModels.first()
 
+    val DEFAULT_STRUCTURED_SCHEMA_JSON: String = """
+        {
+          "type": "OBJECT",
+          "properties": {
+            "summary": { "type": "STRING" },
+            "points": { "type": "ARRAY", "items": { "type": "STRING" } },
+            "confidence": { "type": "STRING", "enum": ["low", "medium", "high"] }
+          },
+          "required": ["summary", "points"]
+        }
+    """.trimIndent()
+
+    val TASK_ACTION_SCHEMA_JSON: String = """
+        {
+          "type": "OBJECT",
+          "properties": {
+            "thought": { "type": "STRING" },
+            "action": { "type": "STRING", "enum": ["click", "type", "scroll", "navigate", "back", "wait", "need_human", "done"] },
+            "x": { "type": "INTEGER" },
+            "y": { "type": "INTEGER" },
+            "text": { "type": "STRING" },
+            "submit": { "type": "BOOLEAN" },
+            "result": { "type": "STRING" }
+          },
+          "required": ["thought", "action"]
+        }
+    """.trimIndent()
+
     val starterPrompts: List<GeminiStarterPrompt> = listOf(
         GeminiStarterPrompt(
             id = "starter_plan",

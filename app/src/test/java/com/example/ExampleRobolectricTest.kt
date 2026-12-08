@@ -25,8 +25,11 @@ import com.example.ui.components.buildInlineMarkdown
 import com.example.ui.components.extractHtmlBuildArtifact
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.components.parseMessageSegments
+import com.example.ui.webview.PlaygroundStatus
+import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.TaskBrowserController
 import com.example.ui.webview.TaskRouteMode
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -956,5 +959,108 @@ class ExampleRobolectricTest {
 
         controller.restoreDefaultVpnRoute()
         assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+    }
+
+    @Test
+    fun `geminiApiClient injects responseMimeType and responseSchema when structuredOutput is enabled`() {
+        val payload = GeminiApiClient.buildRequestPayload(
+            history = emptyList(),
+            latestUserText = "Разбери задачу",
+            latestAttachments = emptyList(),
+            systemInstruction = "",
+            structuredOutputEnabled = true,
+            structuredOutputSchemaJson = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON
+        )
+        val genConfig = payload.getJSONObject("generationConfig")
+        assertEquals("application/json", genConfig.getString("responseMimeType"))
+        assertTrue(genConfig.has("responseSchema"))
+        assertEquals("OBJECT", genConfig.getJSONObject("responseSchema").getString("type"))
+
+        val stepPayload = GeminiApiClient.buildStructuredStepPayload(
+            promptText = "План",
+            systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
+            thinkingLevel = ThinkingLevel.HIGH,
+            expectJson = true,
+            responseSchemaJson = TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON
+        )
+        val stepGenConfig = stepPayload.getJSONObject("generationConfig")
+        assertEquals("application/json", stepGenConfig.getString("responseMimeType"))
+        assertTrue(stepGenConfig.has("responseSchema"))
+        val props = stepGenConfig.getJSONObject("responseSchema").getJSONObject("properties")
+        assertTrue(props.has("planSummary"))
+        assertTrue(props.has("startUrl"))
+    }
+
+    @Test
+    fun `playgroundWebBridge parses readiness, send result, and streamed thoughts snapshot cleanly`() {
+        val ready = PlaygroundWebBridge.parseReadinessJson(
+            """"{\"status\":\"READY\",\"url\":\"https://aistudio.google.com/prompts/new_chat\",\"turnCount\":2}""""
+        )
+        assertEquals(PlaygroundStatus.READY, ready.status)
+        assertEquals(2, ready.turnCount)
+
+        val login = PlaygroundWebBridge.parseReadinessJson(
+            """{"status":"LOGIN_REQUIRED","url":"https://accounts.google.com/ServiceLogin","turnCount":0}"""
+        )
+        assertEquals(PlaygroundStatus.LOGIN_REQUIRED, login.status)
+
+        val sendRes = PlaygroundWebBridge.parseSendResultJson(
+            """{"sent":true,"status":"SENT","beforeTurnCount":4}"""
+        )
+        assertTrue(sendRes.sent)
+        assertEquals("SENT", sendRes.status)
+        assertEquals(4, sendRes.beforeTurnCount)
+
+        val snap = PlaygroundWebBridge.parsePollSnapshotJson(
+            """{
+              "status":"STREAMING",
+              "thoughtText":"Сначала проверю формулу.",
+              "answerText":"Готовый ответ",
+              "isGenerating":true,
+              "turnCount":6,
+              "chatUrl":"https://aistudio.google.com/prompts/abc",
+              "sources":[{"title":"Docs","url":"https://ai.google.dev/"}]
+            }""".trimIndent()
+        )
+        assertEquals("STREAMING", snap.status)
+        assertEquals("Сначала проверю формулу.", snap.thoughtText)
+        assertEquals("Готовый ответ", snap.answerText)
+        assertTrue(snap.isGenerating)
+        assertEquals(1, snap.sources.size)
+        assertEquals("https://ai.google.dev/", snap.sources.first().url)
+    }
+
+    @Test
+    fun `taskAgentProtocol schemas are valid JSON objects and ViewModel hides Task mode unless experimental enabled`() {
+        listOf(
+            StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
+            StudioCatalog.TASK_ACTION_SCHEMA_JSON,
+            TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON,
+            TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
+            TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON
+        ).forEach { schema ->
+            val obj = JSONObject(schema)
+            assertEquals("OBJECT", obj.getString("type"))
+            assertTrue(obj.has("properties"))
+        }
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        assertTrue(vm.uiState.value.preferences.usePlaygroundBridge)
+        assertFalse(vm.uiState.value.preferences.showTaskModeExperimental)
+
+        vm.setShowTaskModeExperimental(true)
+        vm.setTaskModeEnabled(true)
+        assertTrue(vm.uiState.value.preferences.showTaskModeExperimental)
+        assertTrue(vm.uiState.value.preferences.taskModeEnabled)
+
+        vm.setShowTaskModeExperimental(false)
+        assertFalse(vm.uiState.value.preferences.showTaskModeExperimental)
+        assertFalse(vm.uiState.value.preferences.taskModeEnabled)
+
+        vm.setStructuredOutputEnabled(true)
+        vm.setStructuredOutputSchemaJson(StudioCatalog.TASK_ACTION_SCHEMA_JSON)
+        assertTrue(vm.uiState.value.preferences.structuredOutputEnabled)
+        assertTrue(vm.uiState.value.preferences.structuredOutputSchemaJson.contains("action"))
     }
 }

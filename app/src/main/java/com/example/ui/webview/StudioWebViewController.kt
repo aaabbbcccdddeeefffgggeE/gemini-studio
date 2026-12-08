@@ -157,6 +157,40 @@ class StudioWebViewController {
 
     fun hasAttachedWebView(): Boolean = webViewRef?.get() != null
 
+    suspend fun inspectPlaygroundReadiness(): PlaygroundReadiness {
+        val webView = webViewRef?.get() ?: return PlaygroundReadiness(status = PlaygroundStatus.LOADING)
+        return PlaygroundWebBridge.inspectReadiness(webView)
+    }
+
+    suspend fun openNewPlaygroundChat(temporary: Boolean = false) {
+        val webView = webViewRef?.get() ?: return
+        PlaygroundWebBridge.openNewChat(webView, temporary = temporary)
+    }
+
+    suspend fun openPlaygroundUrl(url: String) {
+        val webView = webViewRef?.get() ?: return
+        PlaygroundWebBridge.openUrl(webView, url)
+    }
+
+    suspend fun sendPromptToPlayground(config: PlaygroundSendConfig): PlaygroundSendResult {
+        val webView = webViewRef?.get() ?: return PlaygroundSendResult(
+            sent = false,
+            status = "NO_WEBVIEW",
+            message = "Браузер AI Studio ещё запускается."
+        )
+        return PlaygroundWebBridge.sendPrompt(webView, config)
+    }
+
+    suspend fun pollPlaygroundTurn(beforeTurnCount: Int): PlaygroundPollSnapshot {
+        val webView = webViewRef?.get() ?: return PlaygroundPollSnapshot(status = "NO_WEBVIEW", isGenerating = false)
+        return PlaygroundWebBridge.pollTurn(webView, beforeTurnCount)
+    }
+
+    suspend fun stopPlaygroundGeneration() {
+        val webView = webViewRef?.get() ?: return
+        PlaygroundWebBridge.stopGeneration(webView)
+    }
+
     fun extractPageConversation(onResult: (title: String?, payload: String?) -> Unit) {
         val webView = webViewRef?.get()
         if (webView == null) {

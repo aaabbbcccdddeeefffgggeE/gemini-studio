@@ -218,8 +218,8 @@ fun StudioApp(
                 .imePadding()
         ) {
             if (uiState.isInitialized) {
-                // Keep WebView alive once opened so Web AI Studio & import work seamlessly
-                if (uiState.hasOpenedWebStudio || uiState.activeWorkspaceMode.isWebWorkspace) {
+                // Keep WebView alive silently underneath Gemini GUI so Playground preloads at launch
+                if (uiState.preferences.usePlaygroundBridge || uiState.hasOpenedWebStudio || uiState.activeWorkspaceMode.isWebWorkspace) {
                     StudioWebViewPane(
                         initialUrl = uiState.initialUrl,
                         currentUrl = uiState.currentUrl,
@@ -241,7 +241,9 @@ fun StudioApp(
                 }
 
                 // Dedicated Task Browser WebView (kept off-layer when hidden so viewport & cookies persist)
-                if (uiState.taskAgentState.hasActiveBrowserSession || uiState.preferences.taskModeEnabled) {
+                if (uiState.taskAgentState.hasActiveBrowserSession ||
+                    (uiState.preferences.showTaskModeExperimental && uiState.preferences.taskModeEnabled)
+                ) {
                     TaskBrowserOverlayHost(
                         isVisible = uiState.taskAgentState.isBrowserVisible,
                         taskState = uiState.taskAgentState,
@@ -255,7 +257,7 @@ fun StudioApp(
                     )
                 }
 
-                // Gemini App mode (native API-key chat, edge drawer history, multimodal, Task & tools)
+                // Gemini App mode (instant native GUI backed by Playground bridge or direct API)
                 if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
                     Box(
                         modifier = Modifier
@@ -273,6 +275,11 @@ fun StudioApp(
                             codeExecutionEnabled = uiState.preferences.codeExecutionEnabled,
                             showThinkingInChat = uiState.preferences.showThinkingInChat,
                             customSystemInstruction = uiState.preferences.customSystemInstruction,
+                            usePlaygroundBridge = uiState.preferences.usePlaygroundBridge,
+                            playgroundStatus = uiState.playgroundStatus,
+                            structuredOutputEnabled = uiState.preferences.structuredOutputEnabled,
+                            structuredOutputSchemaJson = uiState.preferences.structuredOutputSchemaJson,
+                            showTaskModeExperimental = uiState.preferences.showTaskModeExperimental,
                             messages = uiState.chatMessages,
                             chatSessions = uiState.chatSessions,
                             activeChatId = uiState.activeChatId,
@@ -293,6 +300,10 @@ fun StudioApp(
                             onToggleUrlContext = viewModel::setUrlContextEnabled,
                             onToggleCodeExecution = viewModel::setCodeExecutionEnabled,
                             onToggleShowThinking = viewModel::setShowThinkingInChat,
+                            onTogglePlaygroundBridge = viewModel::setUsePlaygroundBridge,
+                            onToggleStructuredOutput = viewModel::setStructuredOutputEnabled,
+                            onSaveStructuredSchema = viewModel::setStructuredOutputSchemaJson,
+                            onToggleShowTaskExperimental = viewModel::setShowTaskModeExperimental,
                             onSaveApiKey = { key ->
                                 viewModel.setGeminiApiKey(key)
                                 showMessage(

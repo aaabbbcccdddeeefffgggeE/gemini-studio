@@ -25,9 +25,14 @@ import com.example.model.TaskStepLog
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.model.VisitedPage
+import com.example.R
+import com.example.ui.webview.PlaygroundPollSnapshot
+import com.example.ui.webview.PlaygroundSendConfig
+import com.example.ui.webview.PlaygroundStatus
 import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
 import com.example.ui.webview.TaskNetworkRouter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +74,7 @@ data class StudioUiState(
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val isStreaming: Boolean = false,
     val statusNotice: String? = null,
+    val playgroundStatus: PlaygroundStatus = PlaygroundStatus.LOADING,
     val isBuildMode: Boolean = false,
     val taskAgentState: TaskAgentState = TaskAgentState(),
     val isInitialized: Boolean = false
@@ -279,7 +285,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isBuildMode = false
             )
         }
-        if (_uiState.value.preferences.geminiApiKey.isNotBlank()) {
+        val prefs = _uiState.value.preferences
+        if (prefs.usePlaygroundBridge || prefs.geminiApiKey.isNotBlank()) {
             sendGeminiMessage()
         }
     }
@@ -289,6 +296,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob?.cancel()
         activeTaskJob = null
         lastUserAttachments = emptyList()
+        if (_uiState.value.preferences.usePlaygroundBridge) {
+            viewModelScope.launch {
+                webViewController.openNewPlaygroundChat(temporary = false)
+            }
+        }
         _uiState.update {
             val (cmdThinking, execThinking) = resolveTaskThinkingLevels(it.preferences.thinkingLevel)
             it.copy(
@@ -649,6 +661,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun stopStreaming() {
         activeStreamJob?.cancel()
         activeStreamJob = null
+        if (_uiState.value.preferences.usePlaygroundBridge) {
+            viewModelScope.launch {
+                webViewController.stopPlaygroundGeneration()
+            }
+        }
         if (_uiState.value.taskAgentState.isRunning || _uiState.value.taskAgentState.isPaused || activeTaskJob != null) {
             stopTaskAgent()
             return
@@ -715,10 +732,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        if (state.preferences.taskModeEnabled && attachments.isEmpty()) {
-            startTaskAgent(goal = promptToSend, targetMessageId = modelPlaceholderId)
-        } else {
-            launchStreamForMessage(
+        val runTask = state.preferences.showTaskModeExperimental &&
+            state.preferences.taskModeEnabled &&
+            attachments.isEmpty()
+        when {
+            runTask -> startTaskAgent(goal = promptToSend, targetMessageId = modelPlaceholderId)
+            state.preferences.usePlaygroundBridge -> launchPlaygroundBridgeMessage(
+                modelPlaceholderId = modelPlaceholderId,
+                userText = promptToSend,
+                attachments = attachments
+            )
+            else -> launchStreamForMessage(
                 modelPlaceholderId = modelPlaceholderId,
                 history = historySnapshot,
                 userText = promptToSend,
@@ -1013,12 +1037,242 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        launchStreamForMessage(
-            modelPlaceholderId = modelPlaceholderId,
-            history = priorHistory,
-            userText = lastUserMsg.text,
-            attachments = lastUserAttachments
-        )
+        if (state.preferences.usePlaygroundBridge) {
+            launchPlaygroundBridgeMessage(
+                modelPlaceholderId = modelPlaceholderId,
+                userText = lastUserMsg.text,
+                attachments = lastUserAttachments
+            )
+        } else {
+            launchStreamForMessage(
+                modelPlaceholderId = modelPlaceholderId,
+                history = priorHistory,
+                userText = lastUserMsg.text,
+                attachments = lastUserAttachments
+            )
+        }
+    }
+
+    fun refreshPlaygroundReadiness() {
+        val state = _uiState.value
+        if (!state.preferences.usePlaygroundBridge || !webViewController.hasAttachedWebView()) return
+        if (state.activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) return
+        viewModelScope.launch {
+            val readiness = webViewController.inspectPlaygroundReadiness()
+            _uiState.update { it.copy(playgroundStatus = readiness.status) }
+        }
+    }
+
+    private fun launchPlaygroundBridgeMessage(
+        modelPlaceholderId: String,
+        userText: String,
+        attachments: List<ChatAttachment>
+    ) {
+        val prefs = _uiState.value.preferences
+        val combinedSystemInstruction = buildList {
+            if (prefs.customSystemInstruction.isNotBlank()) {
+                add(prefs.customSystemInstruction.trim())
+            }
+            if (prefs.agentModulesEnabled) {
+                add(StudioCatalog.agentModulesSystemInstruction.trim())
+            }
+        }.joinToString("\n\n")
+
+        activeStreamJob?.cancel()
+        activeStreamJob = viewModelScope.launch {
+            try {
+                // 1. Wait briefly for background Playground WebView to finish loading
+                var readiness = webViewController.inspectPlaygroundReadiness()
+                if (readiness.status == PlaygroundStatus.WRONG_PAGE) {
+                    webViewController.openNewPlaygroundChat(temporary = false)
+                    delay(800L)
+                    readiness = webViewController.inspectPlaygroundReadiness()
+                }
+                val waitDeadline = System.currentTimeMillis() + 20_000L
+                while (readiness.status == PlaygroundStatus.LOADING && System.currentTimeMillis() < waitDeadline) {
+                    _uiState.update {
+                        it.copy(
+                            playgroundStatus = PlaygroundStatus.LOADING,
+                            statusNotice = getApplication<Application>().getString(R.string.playground_waiting_load)
+                        )
+                    }
+                    delay(450L)
+                    readiness = webViewController.inspectPlaygroundReadiness()
+                }
+                _uiState.update { it.copy(playgroundStatus = readiness.status) }
+
+                if (readiness.status == PlaygroundStatus.LOGIN_REQUIRED) {
+                    val msg = getApplication<Application>().getString(R.string.playground_login_needed_msg)
+                    failPlaygroundMessage(modelPlaceholderId, msg, PlaygroundStatus.LOGIN_REQUIRED)
+                    return@launch
+                }
+                if (readiness.status != PlaygroundStatus.READY) {
+                    failPlaygroundMessage(
+                        modelPlaceholderId = modelPlaceholderId,
+                        errorMessage = getApplication<Application>().getString(R.string.playground_waiting_load),
+                        status = readiness.status
+                    )
+                    return@launch
+                }
+
+                // 2. Submit prompt & attachments directly to Playground DOM
+                val config = PlaygroundSendConfig(
+                    promptText = userText,
+                    attachments = attachments,
+                    modelLabel = StudioCatalog.modelById(prefs.selectedModelId).label,
+                    thinkingLevel = prefs.thinkingLevel,
+                    systemInstruction = combinedSystemInstruction,
+                    googleSearchEnabled = prefs.googleSearchEnabled,
+                    urlContextEnabled = prefs.urlContextEnabled,
+                    codeExecutionEnabled = prefs.codeExecutionEnabled,
+                    structuredOutputEnabled = prefs.structuredOutputEnabled,
+                    structuredOutputSchemaJson = prefs.structuredOutputSchemaJson
+                )
+                val sendResult = webViewController.sendPromptToPlayground(config)
+                if (!sendResult.sent) {
+                    val nextStatus = if (sendResult.status == "LOGIN_REQUIRED") {
+                        PlaygroundStatus.LOGIN_REQUIRED
+                    } else {
+                        PlaygroundStatus.LOADING
+                    }
+                    val errText = if (nextStatus == PlaygroundStatus.LOGIN_REQUIRED) {
+                        getApplication<Application>().getString(R.string.playground_login_needed_msg)
+                    } else {
+                        sendResult.message ?: "Не удалось отправить запрос в AI Studio Playground (${sendResult.status})."
+                    }
+                    failPlaygroundMessage(modelPlaceholderId, errText, nextStatus)
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(playgroundStatus = PlaygroundStatus.READY, statusNotice = null)
+                }
+
+                // 3. Stream thoughts + answer live from Playground DOM
+                var lastThought = ""
+                var lastAnswer = ""
+                var idleTicks = 0
+                val streamDeadline = System.currentTimeMillis() + 180_000L
+
+                while (System.currentTimeMillis() < streamDeadline) {
+                    delay(220L)
+                    val snap: PlaygroundPollSnapshot = webViewController.pollPlaygroundTurn(sendResult.beforeTurnCount)
+                    if (snap.status == "LOGIN_REQUIRED") {
+                        val msg = getApplication<Application>().getString(R.string.playground_login_needed_msg)
+                        failPlaygroundMessage(modelPlaceholderId, msg, PlaygroundStatus.LOGIN_REQUIRED)
+                        return@launch
+                    }
+
+                    val thoughtChanged = snap.thoughtText != lastThought
+                    val answerChanged = snap.answerText != lastAnswer
+                    if (thoughtChanged || answerChanged || snap.sources.isNotEmpty()) {
+                        lastThought = snap.thoughtText
+                        lastAnswer = snap.answerText
+                        _uiState.update { current ->
+                            val updated = current.chatMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(
+                                        thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
+                                        text = if (snap.answerText.isNotBlank()) snap.answerText else msg.text,
+                                        groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(chatMessages = updated, statusNotice = null)
+                        }
+                    }
+
+                    val readyToFinish = !snap.isGenerating && (snap.answerText.isNotBlank() || snap.errorText != null)
+                    if (readyToFinish && !thoughtChanged && !answerChanged) {
+                        idleTicks++
+                    } else {
+                        idleTicks = 0
+                    }
+
+                    if (readyToFinish && idleTicks >= 3) {
+                        val finalAnswer = snap.answerText.ifBlank { snap.errorText.orEmpty() }
+                        val finalIsError = snap.answerText.isBlank() && !snap.errorText.isNullOrBlank()
+                        _uiState.update { current ->
+                            val updated = current.chatMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) {
+                                    msg.copy(
+                                        thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
+                                        text = finalAnswer,
+                                        groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources,
+                                        isStreaming = false,
+                                        isError = finalIsError
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                            current.copy(
+                                chatMessages = updated,
+                                isStreaming = false,
+                                statusNotice = null,
+                                playgroundStatus = PlaygroundStatus.READY
+                            )
+                        }
+                        persistActiveSession()
+                        return@launch
+                    }
+                }
+
+                // Timeout fallback
+                _uiState.update { current ->
+                    val updated = current.chatMessages.map { msg ->
+                        if (msg.id == modelPlaceholderId) {
+                            msg.copy(
+                                text = msg.text.ifBlank { "Истекло время ожидания ответа от AI Studio Playground." },
+                                isStreaming = false,
+                                isError = msg.text.isBlank()
+                            )
+                        } else {
+                            msg
+                        }
+                    }
+                    current.copy(chatMessages = updated, isStreaming = false, statusNotice = null)
+                }
+                persistActiveSession()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                failPlaygroundMessage(
+                    modelPlaceholderId = modelPlaceholderId,
+                    errorMessage = t.message ?: "Ошибка связи с AI Studio Playground.",
+                    status = PlaygroundStatus.LOADING
+                )
+            }
+        }
+    }
+
+    private fun failPlaygroundMessage(
+        modelPlaceholderId: String,
+        errorMessage: String,
+        status: PlaygroundStatus
+    ) {
+        _uiState.update { current ->
+            val updated = current.chatMessages.map { msg ->
+                if (msg.id == modelPlaceholderId) {
+                    msg.copy(
+                        text = if (msg.text.isBlank()) errorMessage else "${msg.text}\n\n$errorMessage",
+                        isStreaming = false,
+                        isError = true
+                    )
+                } else {
+                    msg
+                }
+            }
+            current.copy(
+                chatMessages = updated,
+                isStreaming = false,
+                statusNotice = null,
+                playgroundStatus = status
+            )
+        }
+        persistActiveSession()
     }
 
     private fun launchStreamForMessage(
@@ -1051,7 +1305,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 enableGoogleSearch = prefs.googleSearchEnabled,
                 enableUrlContext = prefs.urlContextEnabled,
                 enableCodeExecution = prefs.codeExecutionEnabled,
-                includeThoughts = prefs.showThinkingInChat
+                includeThoughts = prefs.showThinkingInChat,
+                structuredOutputEnabled = prefs.structuredOutputEnabled,
+                structuredOutputSchemaJson = prefs.structuredOutputSchemaJson
             ).collect { event ->
                 when (event) {
                     is GeminiStreamEvent.Delta -> {
@@ -1221,7 +1477,44 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setCustomSystemInstruction(instruction: String) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(customSystemInstruction = instruction)) }
         viewModelScope.launch { settingsRepository.setCustomSystemInstruction(instruction) }
+    }
+
+    fun setUsePlaygroundBridge(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(usePlaygroundBridge = enabled)) }
+        viewModelScope.launch { settingsRepository.setUsePlaygroundBridge(enabled) }
+        if (enabled) {
+            refreshPlaygroundReadiness()
+        }
+    }
+
+    fun setStructuredOutputEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(preferences = it.preferences.copy(structuredOutputEnabled = enabled)) }
+        viewModelScope.launch { settingsRepository.setStructuredOutputEnabled(enabled) }
+    }
+
+    fun setStructuredOutputSchemaJson(schemaJson: String) {
+        val trimmed = schemaJson.trim()
+        _uiState.update { it.copy(preferences = it.preferences.copy(structuredOutputSchemaJson = trimmed)) }
+        viewModelScope.launch { settingsRepository.setStructuredOutputSchemaJson(trimmed) }
+    }
+
+    fun setShowTaskModeExperimental(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                preferences = it.preferences.copy(
+                    showTaskModeExperimental = enabled,
+                    taskModeEnabled = if (enabled) it.preferences.taskModeEnabled else false
+                )
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.setShowTaskModeExperimental(enabled)
+            if (!enabled) {
+                settingsRepository.setTaskModeEnabled(false)
+            }
+        }
     }
 
     fun toggleDesktopMode() {
@@ -1360,7 +1653,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 hasError = false,
                 errorDescription = null,
                 canGoBack = canBack,
-                canGoForward = canForward
+                canGoForward = canForward,
+                playgroundStatus = if (it.preferences.usePlaygroundBridge && url?.contains("accounts.google.com") == true) {
+                    PlaygroundStatus.LOGIN_REQUIRED
+                } else if (it.preferences.usePlaygroundBridge && it.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB) {
+                    PlaygroundStatus.LOADING
+                } else {
+                    it.playgroundStatus
+                }
             )
         }
     }
@@ -1371,6 +1671,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 loadProgress = progress,
                 isLoading = progress < 100
             )
+        }
+        if (progress >= 90) {
+            refreshPlaygroundReadiness()
         }
     }
 
@@ -1422,6 +1725,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 recentPages = updatedHistory
             )
         }
+        refreshPlaygroundReadiness()
         if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&
             ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)
         ) {

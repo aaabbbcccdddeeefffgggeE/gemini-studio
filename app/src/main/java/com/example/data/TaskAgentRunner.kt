@@ -1,10 +1,15 @@
 package com.example.data
 
 import com.example.model.BrowserActionResponse
+import com.example.model.ChatAttachment
 import com.example.model.DomSnapshot
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
 import com.example.model.TaskStepLog
+import com.example.model.ThinkingLevel
+import com.example.ui.webview.PlaygroundSendConfig
+import com.example.ui.webview.PlaygroundWebBridge
+import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -65,6 +70,7 @@ object TaskAgentRunner {
                     thinkingLevel = state.commanderThinking,
                     includeThoughts = true,
                     expectJson = true,
+                    responseSchemaJson = TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON,
                     onRetryNotice = onStatusNotice
                 )
 
@@ -167,6 +173,7 @@ object TaskAgentRunner {
                     screenshotJpegBase64 = screenshot,
                     includeThoughts = true,
                     expectJson = true,
+                    responseSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
                     onRetryNotice = onStatusNotice
                 )
 
@@ -419,6 +426,7 @@ object TaskAgentRunner {
             screenshotJpegBase64 = screenshotBase64,
             includeThoughts = true,
             expectJson = true,
+            responseSchemaJson = TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON,
             onRetryNotice = onStatusNotice
         )
         return when (res) {
@@ -457,5 +465,166 @@ object TaskAgentRunner {
             appendLine()
             appendLine(snapshot.visibleText.take(1200))
         }
+    }
+
+    /**
+     * Blueprint runner for Web Playground 2-chat Task architecture:
+     * 1. Main Playground chat (4 Hydrogen, High, Structured JSON) plans the task -> captures plannerChatUrl.
+     * 2. Temporary Playground chat (4 Hydrogen, Low, Structured JSON) receives site screenshot + DOM coordinates,
+     *    decides click/type coordinates or finishes subgoal.
+     * 3. Results are sent back to the original plannerChatUrl (High) for final review.
+     */
+    suspend fun runViaPlaygroundBlueprint(
+        goal: String,
+        playgroundController: StudioWebViewController,
+        browserController: TaskBrowserController,
+        onThoughtDelta: (String) -> Unit,
+        onCompleted: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val initSnapshot = browserController.extractDomSnapshot()
+        val planPrompt = TaskAgentProtocol.buildCommanderPlanPrompt(
+            userGoal = goal,
+            currentBrowserUrl = initSnapshot.url,
+            currentBrowserTitle = initSnapshot.title
+        )
+        playgroundController.openNewPlaygroundChat(temporary = false)
+        delay(1_200L)
+
+        val planSend = playgroundController.sendPromptToPlayground(
+            PlaygroundSendConfig(
+                promptText = planPrompt,
+                modelLabel = "4 Hydrogen",
+                thinkingLevel = ThinkingLevel.HIGH,
+                systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
+                structuredOutputEnabled = true,
+                structuredOutputSchemaJson = TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON
+            )
+        )
+        if (!planSend.sent) {
+            onError(planSend.message ?: "Playground не готов для запуска планирования.")
+            return
+        }
+
+        val planSnap = awaitPlaygroundDone(playgroundController, planSend.beforeTurnCount, onThoughtDelta)
+        val plannerChatUrl = planSnap.chatUrl.ifBlank { PlaygroundWebBridge.NEW_CHAT_URL }
+        val plan = TaskAgentProtocol.parseCommanderPlan(planSnap.answerText, planSnap.thoughtText)
+
+        if (!plan.startUrl.isNullOrBlank()) {
+            browserController.executeAction(
+                BrowserActionResponse(thought = "Start", action = "navigate", url = plan.startUrl),
+                initSnapshot
+            )
+        }
+
+        var currentSubgoal = plan.subgoal
+        val logs = mutableListOf<TaskStepLog>()
+        var lastSummary = ""
+
+        for (step in 1..8) {
+            val dom = browserController.extractDomSnapshot()
+            val screenshotB64 = browserController.captureScreenshotBase64()
+            val stepPrompt = TaskAgentProtocol.buildExecutorStepPrompt(
+                userGoal = goal,
+                subgoal = currentSubgoal,
+                snapshot = dom,
+                recentLogs = logs,
+                stepNumber = step,
+                maxSteps = 8
+            )
+            val attachments = if (!screenshotB64.isNullOrBlank()) {
+                listOf(
+                    ChatAttachment(
+                        fileName = "site_step_$step.jpg",
+                        mimeType = "image/jpeg",
+                        base64Data = screenshotB64,
+                        isImage = true
+                    )
+                )
+            } else {
+                emptyList()
+            }
+
+            // Open Temporary Chat (Hydrogen Low) with screenshot + structured schema
+            playgroundController.openNewPlaygroundChat(temporary = true)
+            delay(1_000L)
+            val execSend = playgroundController.sendPromptToPlayground(
+                PlaygroundSendConfig(
+                    promptText = stepPrompt,
+                    attachments = attachments,
+                    modelLabel = "4 Hydrogen",
+                    thinkingLevel = ThinkingLevel.LOW,
+                    systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
+                    structuredOutputEnabled = true,
+                    structuredOutputSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
+                    temporaryChat = true
+                )
+            )
+            if (!execSend.sent) break
+            val execSnap = awaitPlaygroundDone(playgroundController, execSend.beforeTurnCount, onThoughtDelta)
+            val action = TaskAgentProtocol.parseBrowserAction(execSnap.answerText, execSnap.thoughtText)
+
+            if (action.action == "done" || action.action == "need_human") {
+                lastSummary = action.result ?: action.reason ?: action.thought
+                break
+            }
+            val outcome = browserController.executeAction(action, dom)
+            logs += TaskStepLog(stepNumber = step, actor = "Браузер", summary = outcome, url = dom.url)
+        }
+
+        // Return to original High chat with collected result
+        playgroundController.openPlaygroundUrl(plannerChatUrl)
+        delay(1_200L)
+        val afterDom = browserController.extractDomSnapshot()
+        val reviewPrompt = TaskAgentProtocol.buildCommanderReviewPrompt(
+            userGoal = goal,
+            currentSubgoal = currentSubgoal,
+            executorSummary = lastSummary.ifBlank { "Шаги в браузере выполнены." },
+            snapshot = afterDom,
+            recentLogs = logs,
+            stepsRemaining = 0
+        )
+        val reviewSend = playgroundController.sendPromptToPlayground(
+            PlaygroundSendConfig(
+                promptText = reviewPrompt,
+                modelLabel = "4 Hydrogen",
+                thinkingLevel = ThinkingLevel.HIGH,
+                systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
+                structuredOutputEnabled = true,
+                structuredOutputSchemaJson = TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON
+            )
+        )
+        if (!reviewSend.sent) {
+            onCompleted(lastSummary.ifBlank { afterDom.visibleText.take(1000) })
+            return
+        }
+        val reviewSnap = awaitPlaygroundDone(playgroundController, reviewSend.beforeTurnCount, onThoughtDelta)
+        val review = TaskAgentProtocol.parseCommanderReview(reviewSnap.answerText, reviewSnap.thoughtText)
+        onCompleted(review.finalAnswer ?: reviewSnap.answerText)
+    }
+
+    private suspend fun awaitPlaygroundDone(
+        controller: StudioWebViewController,
+        beforeTurnCount: Int,
+        onThoughtDelta: (String) -> Unit
+    ): com.example.ui.webview.PlaygroundPollSnapshot {
+        var lastThoughtLen = 0
+        var stableIdleCount = 0
+        var latest = com.example.ui.webview.PlaygroundPollSnapshot()
+        for (i in 0 until 240) {
+            delay(250L)
+            latest = controller.pollPlaygroundTurn(beforeTurnCount)
+            if (latest.thoughtText.length > lastThoughtLen) {
+                onThoughtDelta(latest.thoughtText.substring(lastThoughtLen))
+                lastThoughtLen = latest.thoughtText.length
+            }
+            if (!latest.isGenerating && (latest.answerText.isNotBlank() || !latest.errorText.isNullOrBlank())) {
+                stableIdleCount++
+                if (stableIdleCount >= 3) break
+            } else {
+                stableIdleCount = 0
+            }
+        }
+        return latest
     }
 }

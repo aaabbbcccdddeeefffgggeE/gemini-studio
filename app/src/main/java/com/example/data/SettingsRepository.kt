@@ -37,7 +37,11 @@ data class StudioPreferences(
     val urlContextEnabled: Boolean = true,
     val codeExecutionEnabled: Boolean = true,
     val showThinkingInChat: Boolean = true,
-    val taskModeEnabled: Boolean = false
+    val taskModeEnabled: Boolean = false,
+    val usePlaygroundBridge: Boolean = true,
+    val structuredOutputEnabled: Boolean = false,
+    val structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
+    val showTaskModeExperimental: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -60,6 +64,10 @@ class SettingsRepository(private val context: Context) {
         val CODE_EXECUTION_ENABLED = booleanPreferencesKey("code_execution_enabled")
         val SHOW_THINKING_IN_CHAT = booleanPreferencesKey("show_thinking_in_chat")
         val TASK_MODE_ENABLED = booleanPreferencesKey("task_mode_enabled")
+        val USE_PLAYGROUND_BRIDGE = booleanPreferencesKey("use_playground_bridge")
+        val STRUCTURED_OUTPUT_ENABLED = booleanPreferencesKey("structured_output_enabled")
+        val STRUCTURED_OUTPUT_SCHEMA_JSON = stringPreferencesKey("structured_output_schema_json")
+        val SHOW_TASK_MODE_EXPERIMENTAL = booleanPreferencesKey("show_task_mode_experimental")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -89,7 +97,12 @@ class SettingsRepository(private val context: Context) {
             urlContextEnabled = prefs[Keys.URL_CONTEXT_ENABLED] ?: true,
             codeExecutionEnabled = prefs[Keys.CODE_EXECUTION_ENABLED] ?: true,
             showThinkingInChat = prefs[Keys.SHOW_THINKING_IN_CHAT] ?: true,
-            taskModeEnabled = prefs[Keys.TASK_MODE_ENABLED] ?: false
+            taskModeEnabled = prefs[Keys.TASK_MODE_ENABLED] ?: false,
+            usePlaygroundBridge = prefs[Keys.USE_PLAYGROUND_BRIDGE] ?: true,
+            structuredOutputEnabled = prefs[Keys.STRUCTURED_OUTPUT_ENABLED] ?: false,
+            structuredOutputSchemaJson = prefs[Keys.STRUCTURED_OUTPUT_SCHEMA_JSON]
+                ?: StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
+            showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: false
         )
     }
 
@@ -159,5 +172,21 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setTaskModeEnabled(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.TASK_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setUsePlaygroundBridge(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.USE_PLAYGROUND_BRIDGE] = enabled }
+    }
+
+    suspend fun setStructuredOutputEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.STRUCTURED_OUTPUT_ENABLED] = enabled }
+    }
+
+    suspend fun setStructuredOutputSchemaJson(schemaJson: String) {
+        context.studioDataStore.edit { it[Keys.STRUCTURED_OUTPUT_SCHEMA_JSON] = schemaJson }
+    }
+
+    suspend fun setShowTaskModeExperimental(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.SHOW_TASK_MODE_EXPERIMENTAL] = enabled }
     }
 }
