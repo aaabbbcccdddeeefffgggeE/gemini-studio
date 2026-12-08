@@ -151,7 +151,8 @@ object TaskAgentRunner {
                 val screenshot = browserController.captureScreenshotBase64()
                 state = state.copy(
                     currentUrl = snapshot.url.ifBlank { state.currentUrl },
-                    pageTitle = snapshot.title.ifBlank { state.pageTitle }
+                    pageTitle = snapshot.title.ifBlank { state.pageTitle },
+                    latestScreenshotBase64 = screenshot ?: state.latestScreenshotBase64
                 )
                 onStateChange(state)
 
@@ -468,17 +469,19 @@ object TaskAgentRunner {
     }
 
     /**
-     * Zero-API-key Web Playground 2-chat Task runner:
-     * 1. Original Playground chat (Gemini 4 Hydrogen, High, Structured JSON) plans the task -> saves plannerChatUrl.
-     * 2. Temporary Playground chat (?temporary=true, Gemini 4 Hydrogen, Low, Structured JSON) receives live
-     *    site screenshots + DOM element coordinates (0..1000) and controls the separate Task Browser.
-     * 3. Findings & final screenshots are sent back to the original plannerChatUrl (Hydrogen High) for review.
+     * Universal zero-API-key 3-window Playground Task runner:
+     * 1. Main window (Gemini 4 Hydrogen, user's selected ThinkingLevel, Structured JSON) plans & reviews.
+     * 2. Dual Temporary Chat pool (`Low-1` <-> `Low-2`, Gemini 4 Hydrogen Low, Structured JSON) alternates
+     *    steps in ping-pong fashion: after each step completes, the active Low slot resets asynchronously
+     *    while the next step immediately runs in the other preloaded Low slot.
+     * 3. Findings & latest site screenshot return to the open Main window for review & final answer.
      */
     suspend fun runViaPlayground(
         initialState: TaskAgentState,
         isResuming: Boolean,
         attachments: List<ChatAttachment> = emptyList(),
-        playgroundController: StudioWebViewController,
+        poolController: com.example.ui.webview.TaskPlaygroundPoolController,
+        poolResetScope: kotlinx.coroutines.CoroutineScope,
         browserController: TaskBrowserController,
         onStateChange: (TaskAgentState) -> Unit,
         onThoughtDelta: (String) -> Unit,
@@ -507,21 +510,16 @@ object TaskAgentRunner {
             return
         }
 
-        // Wait for AI Studio Playground WebView readiness (no API key needed)
-        onStatusNotice("Подключаюсь к AI Studio Playground…")
-        var pgReady = playgroundController.awaitPlaygroundReady(20_000L)
-        if (pgReady.status == com.example.ui.webview.PlaygroundStatus.WRONG_PAGE) {
-            playgroundController.openNewPlaygroundChat(temporary = false)
-            pgReady = playgroundController.awaitPlaygroundReady(16_000L)
+        // Ensure 3-window pool WebViews are attached & warmed up
+        onStatusNotice("Проверяю пул окон AI Studio (Main + Low-1 + Low-2)…")
+        var attachWait = 0
+        while (!poolController.mainController.hasAttachedWebView() && attachWait < 16) {
+            delay(250L)
+            attachWait++
         }
-        if (pgReady.status == com.example.ui.webview.PlaygroundStatus.LOGIN_REQUIRED) {
+        if (!poolController.mainController.hasAttachedWebView()) {
             val failed = state.copy(phase = TaskAgentPhase.ERROR)
-            onError("Нужен вход в Google AI Studio, чтобы запускать режим «Задача» без API-ключа.", failed)
-            return
-        }
-        if (pgReady.status != com.example.ui.webview.PlaygroundStatus.READY) {
-            val failed = state.copy(phase = TaskAgentPhase.ERROR)
-            onError("AI Studio Playground ещё не готов (${pgReady.status}). Проверьте вкладку AI Studio.", failed)
+            onError("Пул окон AI Studio ещё не инициализирован.", failed)
             return
         }
 
@@ -529,31 +527,44 @@ object TaskAgentRunner {
             if (!isResuming) {
                 state = state.copy(phase = TaskAgentPhase.PLANNING)
                 onStateChange(state)
-                onStatusNotice("Hydrogen (High) составляет план в Playground…")
+                onStatusNotice("Main (${state.commanderThinking.label}) составляет план в Playground…")
 
-                // Open a clean normal chat for Commander (Hydrogen High)
-                playgroundController.openNewPlaygroundChat(temporary = false)
-                delay(450L)
-                val plannerReady = playgroundController.awaitPlaygroundReady(16_000L)
+                val plannerReady = poolController.ensureMainReadyForPlanning(20_000L)
                 if (plannerReady.status == com.example.ui.webview.PlaygroundStatus.LOGIN_REQUIRED) {
                     val failed = state.copy(phase = TaskAgentPhase.ERROR)
                     onError("Нужен вход в Google AI Studio, чтобы запускать режим «Задача».", failed)
                     return
                 }
+                if (plannerReady.status != com.example.ui.webview.PlaygroundStatus.READY) {
+                    poolController.releaseMainSlot(ready = false)
+                    val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                    onError("Основное окно AI Studio ещё не готово (${plannerReady.status}).", failed)
+                    return
+                }
 
                 val initSnapshot = browserController.extractDomSnapshot()
+                val initScreenshot = if (initSnapshot.url.startsWith("http")) {
+                    browserController.captureScreenshotBase64()
+                } else {
+                    null
+                }
+                if (!initScreenshot.isNullOrBlank()) {
+                    state = state.copy(latestScreenshotBase64 = initScreenshot)
+                    onStateChange(state)
+                }
+
                 val planPrompt = TaskAgentProtocol.buildCommanderPlanPrompt(
                     userGoal = state.goal,
                     currentBrowserUrl = initSnapshot.url.ifBlank { state.currentUrl },
                     currentBrowserTitle = initSnapshot.title
                 )
 
-                val planSend = playgroundController.sendPromptToPlayground(
+                val planSend = poolController.mainController.sendPromptToPlayground(
                     PlaygroundSendConfig(
                         promptText = planPrompt,
                         attachments = attachments,
                         modelLabel = "4 Hydrogen",
-                        thinkingLevel = ThinkingLevel.HIGH,
+                        thinkingLevel = state.commanderThinking,
                         systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
                         structuredOutputEnabled = true,
                         structuredOutputSchemaJson = TaskAgentProtocol.COMMANDER_PLAN_SCHEMA_JSON,
@@ -561,17 +572,20 @@ object TaskAgentRunner {
                     )
                 )
                 if (!planSend.sent) {
+                    poolController.releaseMainSlot(ready = true)
                     val failed = state.copy(phase = TaskAgentPhase.ERROR)
-                    onError(planSend.message ?: "Playground не смог отправить запрос планирования.", failed)
+                    onError(planSend.message ?: "Основное окно Playground не смогло отправить запрос планирования.", failed)
                     return
                 }
 
                 val planSnap = awaitPlaygroundDone(
-                    controller = playgroundController,
+                    controller = poolController.mainController,
                     beforeTurnCount = planSend.beforeTurnCount,
-                    thoughtPrefix = "План (Hydrogen High): ",
+                    thoughtPrefix = "План (Main · ${state.commanderThinking.label}): ",
                     onThoughtDelta = onThoughtDelta
                 )
+                poolController.releaseMainSlot(ready = true)
+
                 if (planSnap.status == "LOGIN_REQUIRED") {
                     val failed = state.copy(phase = TaskAgentPhase.ERROR)
                     onError("Требуется вход в аккаунт Google в AI Studio (Web).", failed)
@@ -583,7 +597,7 @@ object TaskAgentRunner {
                     return
                 }
 
-                val savedUrl = playgroundController.waitForSavedPlaygroundChatUrl(1_600L)
+                val savedUrl = poolController.mainController.waitForSavedPlaygroundChatUrl(1_200L)
                     .ifBlank { planSnap.chatUrl }
                     .ifBlank { PlaygroundWebBridge.NEW_CHAT_URL }
                 val plan = TaskAgentProtocol.parseCommanderPlan(planSnap.answerText, planSnap.thoughtText)
@@ -596,7 +610,8 @@ object TaskAgentRunner {
                         stepNumber = state.stepCount,
                         actor = "План",
                         summary = plan.planSummary,
-                        url = initSnapshot.url
+                        url = initSnapshot.url,
+                        slotTag = "Main · ${state.commanderThinking.label}"
                     )
                 )
                 onStateChange(state)
@@ -618,6 +633,15 @@ object TaskAgentRunner {
                         ),
                         initSnapshot
                     )
+                    delay(350L)
+                    val postNavSnap = browserController.extractDomSnapshot()
+                    val postNavShot = browserController.captureScreenshotBase64()
+                    state = state.copy(
+                        currentUrl = postNavSnap.url.ifBlank { targetStartUrl },
+                        pageTitle = postNavSnap.title.ifBlank { state.pageTitle },
+                        latestScreenshotBase64 = postNavShot ?: state.latestScreenshotBase64
+                    )
+                    onStateChange(state)
                 }
 
                 if (plan.needsHumanFirst) {
@@ -630,7 +654,8 @@ object TaskAgentRunner {
                             stepNumber = state.stepCount,
                             actor = "Пауза",
                             summary = plan.humanReason ?: "Ожидание ручного входа пользователя",
-                            isPauseOrError = true
+                            isPauseOrError = true,
+                            slotTag = "Main"
                         )
                     )
                     onStateChange(paused)
@@ -639,9 +664,6 @@ object TaskAgentRunner {
             }
 
             var currentStep = state.stepCount
-            var tempChatOpen = false
-            var tempTurnsUsed = 0
-
             while (currentCoroutineContext().isActive && currentStep < state.maxSteps) {
                 currentStep++
                 state = state.copy(
@@ -650,36 +672,33 @@ object TaskAgentRunner {
                 )
                 onStateChange(state)
 
-                delay(400L)
+                delay(350L)
                 val snapshot = browserController.extractDomSnapshot()
                 val screenshot = browserController.captureScreenshotBase64()
                 state = state.copy(
                     currentUrl = snapshot.url.ifBlank { state.currentUrl },
-                    pageTitle = snapshot.title.ifBlank { state.pageTitle }
+                    pageTitle = snapshot.title.ifBlank { state.pageTitle },
+                    latestScreenshotBase64 = screenshot ?: state.latestScreenshotBase64
                 )
                 onStateChange(state)
 
-                // Open Temporary Chat (Hydrogen Low) once per cycle (refresh every 5 turns to keep context light)
-                if (!tempChatOpen || tempTurnsUsed >= 5) {
-                    onStatusNotice("Открываю Temporary Chat (Hydrogen Low) · шаг $currentStep…")
-                    playgroundController.openNewPlaygroundChat(temporary = true)
-                    delay(500L)
-                    val tempReady = playgroundController.awaitPlaygroundReady(16_000L)
-                    if (tempReady.status == com.example.ui.webview.PlaygroundStatus.LOGIN_REQUIRED) {
-                        val failed = state.copy(phase = TaskAgentPhase.ERROR)
-                        onError("Требуется вход в аккаунт Google в AI Studio (Web).", failed)
-                        return
+                // Acquire next ready Low slot (ping-pong Low-1 <-> Low-2)
+                onStatusNotice("Подключаю свободный Temporary Chat (Low) · шаг $currentStep…")
+                val activeSlot = poolController.acquireNextReadyLowSlot(20_000L)
+                if (activeSlot == null) {
+                    val poolSnap = poolController.poolState.value
+                    val msg = if (poolSnap.needsLogin) {
+                        "Требуется вход в аккаунт Google в AI Studio (Web)."
+                    } else {
+                        "Окна Temporary Chat (Low-1 / Low-2) не успели загрузиться."
                     }
-                    if (tempReady.status != com.example.ui.webview.PlaygroundStatus.READY) {
-                        val failed = state.copy(phase = TaskAgentPhase.ERROR)
-                        onError("Не удалось открыть Temporary Chat в AI Studio Playground.", failed)
-                        return
-                    }
-                    tempChatOpen = true
-                    tempTurnsUsed = 0
+                    val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                    onError(msg, failed)
+                    return
                 }
+                val execController = poolController.controllerFor(activeSlot)
 
-                onStatusNotice("Temporary Chat (Low) изучает скриншот сайта…")
+                onStatusNotice("${activeSlot.label} (Temp Low) анализирует экран сайта…")
                 val stepPrompt = TaskAgentProtocol.buildExecutorStepPrompt(
                     userGoal = state.goal,
                     subgoal = state.currentSubgoal.ifBlank { state.goal },
@@ -701,7 +720,7 @@ object TaskAgentRunner {
                     emptyList()
                 }
 
-                val execSend = playgroundController.sendPromptToPlayground(
+                val execSend = execController.sendPromptToPlayground(
                     PlaygroundSendConfig(
                         promptText = stepPrompt,
                         attachments = stepAttachments,
@@ -714,18 +733,20 @@ object TaskAgentRunner {
                     )
                 )
                 if (!execSend.sent) {
+                    poolController.releaseAndResetLowSlot(activeSlot, poolResetScope)
                     val failed = state.copy(phase = TaskAgentPhase.ERROR)
-                    onError(execSend.message ?: "Не удалось отправить скриншот в Temporary Chat.", failed)
+                    onError(execSend.message ?: "Не удалось отправить скриншот в ${activeSlot.label}.", failed)
                     return
                 }
-                tempTurnsUsed++
 
                 val execSnap = awaitPlaygroundDone(
-                    controller = playgroundController,
+                    controller = execController,
                     beforeTurnCount = execSend.beforeTurnCount,
-                    thoughtPrefix = "Шаг $currentStep (Temp Low): ",
+                    thoughtPrefix = "Шаг $currentStep (${activeSlot.label}): ",
                     onThoughtDelta = onThoughtDelta
                 )
+                // Immediately rotate to the alternate Low slot and reset used slot asynchronously
+                poolController.releaseAndResetLowSlot(activeSlot, poolResetScope)
                 onStatusNotice(null)
 
                 if (execSnap.status == "LOGIN_REQUIRED") {
@@ -742,8 +763,9 @@ object TaskAgentRunner {
                 val action = TaskAgentProtocol.parseBrowserAction(execSnap.answerText, execSnap.thoughtText)
                 val execThought = action.thought.ifBlank { execSnap.thoughtText }
                 if (execThought.isNotBlank() && execSnap.thoughtText.isBlank()) {
-                    onThoughtDelta("Шаг $currentStep (Temp Low): $execThought\n")
+                    onThoughtDelta("Шаг $currentStep (${activeSlot.label}): $execThought\n")
                 }
+                val coordsBadge = formatActionCoordinatesBadge(action, snapshot)
 
                 when (action.action) {
                     "need_human" -> {
@@ -753,12 +775,15 @@ object TaskAgentRunner {
                             phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                             isBrowserVisible = true,
                             pauseReason = reason,
+                            lastActionSummary = reason,
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
                                 actor = "Пауза",
                                 summary = "Пауза: $reason",
                                 url = snapshot.url,
-                                isPauseOrError = true
+                                isPauseOrError = true,
+                                slotTag = activeSlot.label,
+                                coordinatesText = coordsBadge
                             )
                         )
                         onStateChange(paused)
@@ -769,18 +794,19 @@ object TaskAgentRunner {
                         val report = action.result ?: action.thought
                         state = state.copy(
                             phase = TaskAgentPhase.REVIEWING,
+                            lastActionSummary = "Проверка результата в Main",
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
-                                actor = "Temp Chat",
-                                summary = "Передал данные в Hydrogen (High): ${report.take(120)}",
-                                url = snapshot.url
+                                actor = activeSlot.label,
+                                summary = "Передал данные в Main (${state.commanderThinking.label}): ${report.take(120)}",
+                                url = snapshot.url,
+                                slotTag = activeSlot.label
                             )
                         )
                         onStateChange(state)
-                        tempChatOpen = false
 
                         val reviewOutcome = runPlaygroundCommanderReview(
-                            playgroundController = playgroundController,
+                            poolController = poolController,
                             state = state,
                             executorSummary = report,
                             snapshot = snapshot,
@@ -806,7 +832,8 @@ object TaskAgentRunner {
                                         actor = "Пауза",
                                         summary = "Нужен вход: ${reviewOutcome.reason}",
                                         url = snapshot.url,
-                                        isPauseOrError = true
+                                        isPauseOrError = true,
+                                        slotTag = "Main"
                                     )
                                 )
                                 onStateChange(paused)
@@ -820,7 +847,8 @@ object TaskAgentRunner {
                                         stepNumber = currentStep,
                                         actor = "План",
                                         summary = "Следующая цель: $nextSubgoal",
-                                        url = snapshot.url
+                                        url = snapshot.url,
+                                        slotTag = "Main"
                                     )
                                 )
                                 onStateChange(state)
@@ -833,7 +861,8 @@ object TaskAgentRunner {
                                         stepNumber = currentStep,
                                         actor = "Готово",
                                         summary = "Итоговый отчёт готов",
-                                        url = snapshot.url
+                                        url = snapshot.url,
+                                        slotTag = "Main"
                                     )
                                 )
                                 onStateChange(finished)
@@ -845,15 +874,21 @@ object TaskAgentRunner {
 
                     else -> {
                         val execOutcome = browserController.executeAction(action, snapshot)
+                        delay(260L)
                         val afterSnapshot = browserController.extractDomSnapshot()
+                        val afterScreenshot = browserController.captureScreenshotBase64()
                         state = state.copy(
                             currentUrl = afterSnapshot.url.ifBlank { state.currentUrl },
                             pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
+                            latestScreenshotBase64 = afterScreenshot ?: state.latestScreenshotBase64,
+                            lastActionSummary = execOutcome,
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
                                 actor = "Браузер",
                                 summary = execOutcome,
-                                url = afterSnapshot.url
+                                url = afterSnapshot.url,
+                                slotTag = activeSlot.label,
+                                coordinatesText = coordsBadge
                             )
                         )
                         onStateChange(state)
@@ -861,10 +896,9 @@ object TaskAgentRunner {
                         if (currentStep % 5 == 0 || currentStep >= state.maxSteps) {
                             state = state.copy(phase = TaskAgentPhase.REVIEWING)
                             onStateChange(state)
-                            tempChatOpen = false
-                            val checkpointShot = browserController.captureScreenshotBase64()
+                            val checkpointShot = afterScreenshot ?: browserController.captureScreenshotBase64()
                             val reviewOutcome = runPlaygroundCommanderReview(
-                                playgroundController = playgroundController,
+                                poolController = poolController,
                                 state = state,
                                 executorSummary = "Выполнен шаг $currentStep ($execOutcome). Проверь прогресс.",
                                 snapshot = afterSnapshot,
@@ -888,7 +922,8 @@ object TaskAgentRunner {
                                             stepNumber = currentStep,
                                             actor = "Пауза",
                                             summary = "Нужен вход: ${reviewOutcome.reason}",
-                                            isPauseOrError = true
+                                            isPauseOrError = true,
+                                            slotTag = "Main"
                                         )
                                     )
                                     onStateChange(paused)
@@ -902,7 +937,8 @@ object TaskAgentRunner {
                                                 stepNumber = currentStep,
                                                 actor = "План",
                                                 summary = "Корректировка: ${reviewOutcome.nextSubgoal}",
-                                                url = afterSnapshot.url
+                                                url = afterSnapshot.url,
+                                                slotTag = "Main"
                                             )
                                         )
                                         onStateChange(state)
@@ -921,7 +957,8 @@ object TaskAgentRunner {
                                             stepNumber = currentStep,
                                             actor = "Готово",
                                             summary = "Итоговый отчёт готов",
-                                            url = afterSnapshot.url
+                                            url = afterSnapshot.url,
+                                            slotTag = "Main"
                                         )
                                     )
                                     onStateChange(finished)
@@ -936,6 +973,7 @@ object TaskAgentRunner {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            poolController.releaseMainSlot(ready = true)
             val failed = state.copy(phase = TaskAgentPhase.ERROR)
             onError(
                 t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Ошибка выполнения задачи в Playground",
@@ -944,8 +982,24 @@ object TaskAgentRunner {
         }
     }
 
+    private fun formatActionCoordinatesBadge(
+        action: BrowserActionResponse,
+        snapshot: DomSnapshot
+    ): String? {
+        if (action.action != "click" && action.action != "type") return null
+        val matched = action.elementId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+        val cx = matched?.cx ?: action.x
+        val cy = matched?.cy ?: action.y
+        return when {
+            action.elementId != null && cx != null && cy != null -> "#${action.elementId} ($cx, $cy)"
+            cx != null && cy != null -> "($cx, $cy)"
+            action.elementId != null -> "#${action.elementId}"
+            else -> null
+        }
+    }
+
     private suspend fun runPlaygroundCommanderReview(
-        playgroundController: StudioWebViewController,
+        poolController: com.example.ui.webview.TaskPlaygroundPoolController,
         state: TaskAgentState,
         executorSummary: String,
         snapshot: DomSnapshot,
@@ -954,22 +1008,14 @@ object TaskAgentRunner {
         onThoughtDelta: (String) -> Unit,
         onStatusNotice: (String?) -> Unit
     ): ReviewDecision {
-        val targetChatUrl = state.plannerChatUrl
-            ?.takeIf { it.startsWith("http") && !it.contains("temporary=true") }
-            ?: PlaygroundWebBridge.NEW_CHAT_URL
-
-        onStatusNotice("Возвращаю результат в исходный чат Hydrogen (High)…")
-        if (!targetChatUrl.endsWith("/new_chat")) {
-            playgroundController.openPlaygroundUrl(targetChatUrl)
-        } else {
-            playgroundController.openNewPlaygroundChat(temporary = false)
-        }
-        delay(500L)
-        val ready = playgroundController.awaitPlaygroundReady(16_000L)
+        onStatusNotice("Передаю данные в открытый чат Main (${state.commanderThinking.label})…")
+        val ready = poolController.ensureMainReadyForReview(state.plannerChatUrl, 16_000L)
         if (ready.status == com.example.ui.webview.PlaygroundStatus.LOGIN_REQUIRED) {
+            poolController.releaseMainSlot(ready = false)
             return ReviewDecision.Error("Требуется вход в аккаунт Google в AI Studio (Web).")
         }
         if (ready.status != com.example.ui.webview.PlaygroundStatus.READY) {
+            poolController.releaseMainSlot(ready = false)
             return ReviewDecision.Complete(buildFallbackSummary(state, snapshot, executorSummary))
         }
 
@@ -994,12 +1040,12 @@ object TaskAgentRunner {
             emptyList()
         }
 
-        val reviewSend = playgroundController.sendPromptToPlayground(
+        val reviewSend = poolController.mainController.sendPromptToPlayground(
             PlaygroundSendConfig(
                 promptText = reviewPrompt,
                 attachments = finalAttachments,
                 modelLabel = "4 Hydrogen",
-                thinkingLevel = ThinkingLevel.HIGH,
+                thinkingLevel = state.commanderThinking,
                 systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
                 structuredOutputEnabled = true,
                 structuredOutputSchemaJson = TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON,
@@ -1007,15 +1053,17 @@ object TaskAgentRunner {
             )
         )
         if (!reviewSend.sent) {
+            poolController.releaseMainSlot(ready = true)
             return ReviewDecision.Complete(buildFallbackSummary(state, snapshot, executorSummary))
         }
 
         val reviewSnap = awaitPlaygroundDone(
-            controller = playgroundController,
+            controller = poolController.mainController,
             beforeTurnCount = reviewSend.beforeTurnCount,
-            thoughtPrefix = "\nИтоговый разбор (Hydrogen High): ",
+            thoughtPrefix = "\nИтоговый разбор (Main · ${state.commanderThinking.label}): ",
             onThoughtDelta = onThoughtDelta
         )
+        poolController.releaseMainSlot(ready = true)
         onStatusNotice(null)
 
         if (reviewSnap.errorText != null && reviewSnap.answerText.isBlank()) {

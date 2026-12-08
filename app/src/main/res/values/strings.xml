@@ -244,6 +244,13 @@
     <string name="task_action_take_over">Войти самому</string>
     <string name="task_action_resume">Продолжить</string>
     <string name="task_paused_human_default">Войдите на сайт или примите куки, затем нажмите «Продолжить».</string>
+    <string name="task_pool_ready">Пул Задачи готов: %1$d/3</string>
+    <string name="task_pool_warming">Подготовка окон Задачи: %1$d/3…</string>
+    <string name="task_pool_login_needed">Войдите в Google AI Studio, чтобы активировать окна Задачи</string>
+    <string name="task_preview_tap_to_open">Открыть живой браузер</string>
+    <string name="task_live_preview_cd">Мини-превью экрана целевого сайта</string>
+    <string name="task_timeline_header">Ход выполнения</string>
+    <string name="task_plan_header">План</string>
     <string name="task_cookies_title">Cookies и сессия браузера</string>
     <string name="task_cookies_short">Куки</string>
     <string name="task_cookies_desc">Все входы и куки сохраняются между запусками. Вы можете войти на сайт вручную в браузере или вставить cookies ниже.</string>

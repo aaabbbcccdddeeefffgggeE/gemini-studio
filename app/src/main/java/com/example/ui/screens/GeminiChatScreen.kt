@@ -111,6 +111,7 @@ import com.example.model.ChatSession
 import com.example.model.StudioCatalog
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskPoolState
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.ui.components.ApiKeySetupDialog
@@ -126,6 +127,7 @@ import com.example.ui.components.MediaAttachmentHelper
 import com.example.ui.components.MediaImagePreviewDialog
 import com.example.ui.components.PreviewImagePayload
 import com.example.ui.components.TaskAgentLiveCard
+import com.example.ui.components.TaskPoolStatusBanner
 import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
 import com.example.ui.components.rememberAttachmentThumbnail
@@ -191,11 +193,13 @@ fun GeminiChatScreen(
     onShowMessage: (String) -> Unit,
     taskModeEnabled: Boolean = false,
     taskAgentState: TaskAgentState = TaskAgentState(),
+    taskPoolState: TaskPoolState = taskAgentState.poolState,
     onToggleTaskMode: (Boolean) -> Unit = {},
     onOpenTaskBrowser: () -> Unit = {},
     onPauseTaskAgent: () -> Unit = {},
     onResumeTaskAgent: () -> Unit = {},
     onStopTaskAgent: () -> Unit = {},
+    onDismissTaskCard: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -713,10 +717,13 @@ fun GeminiChatScreen(
                 }
             }
 
-            // Live Task Agent status card (only shown when experimental Task mode is enabled or actively running)
+            // Live Task Agent status card & 3-window Pool readiness banner
             val showTaskLiveCard = (showTaskModeExperimental || taskAgentState.isRunning || taskAgentState.isPaused) &&
                 taskAgentState.phase != TaskAgentPhase.IDLE &&
-                (taskAgentState.isRunning || taskAgentState.isPaused || taskAgentState.phase == TaskAgentPhase.ERROR)
+                (taskAgentState.isRunning ||
+                    taskAgentState.isPaused ||
+                    taskAgentState.phase == TaskAgentPhase.ERROR ||
+                    (taskModeEnabled && taskAgentState.phase == TaskAgentPhase.COMPLETED))
             if (showTaskLiveCard) {
                 Box(
                     modifier = Modifier
@@ -730,6 +737,21 @@ fun GeminiChatScreen(
                         onPauseAndTakeOver = onPauseTaskAgent,
                         onResume = onResumeTaskAgent,
                         onStop = onStopTaskAgent,
+                        onDismissCompleted = onDismissTaskCard,
+                        modifier = Modifier.widthIn(max = 780.dp)
+                    )
+                }
+            } else if (showTaskModeExperimental && taskModeEnabled && usePlaygroundBridge) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TaskPoolStatusBanner(
+                        poolState = taskPoolState,
+                        commanderThinkingLabel = effectiveThinkingLabel,
+                        onOpenWebLogin = { onSwitchToWebStudio(StudioCatalog.sectionById("new_chat").url) },
                         modifier = Modifier.widthIn(max = 780.dp)
                     )
                 }

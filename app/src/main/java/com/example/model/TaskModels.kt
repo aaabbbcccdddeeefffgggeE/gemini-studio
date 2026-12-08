@@ -11,12 +11,65 @@ enum class TaskAgentPhase {
     ERROR
 }
 
+enum class TaskPoolSlot(val label: String) {
+    MAIN("Main"),
+    LOW_1("Low-1"),
+    LOW_2("Low-2");
+
+    fun otherLow(): TaskPoolSlot = if (this == LOW_1) LOW_2 else LOW_1
+}
+
+enum class PoolSlotStatus {
+    UNINITIALIZED,
+    LOADING,
+    READY,
+    LOGIN_REQUIRED,
+    BUSY
+}
+
+data class TaskPoolState(
+    val isWarmingUp: Boolean = false,
+    val mainStatus: PoolSlotStatus = PoolSlotStatus.UNINITIALIZED,
+    val low1Status: PoolSlotStatus = PoolSlotStatus.UNINITIALIZED,
+    val low2Status: PoolSlotStatus = PoolSlotStatus.UNINITIALIZED,
+    val activeLowSlot: TaskPoolSlot = TaskPoolSlot.LOW_1
+) {
+    val readyCount: Int
+        get() = listOf(mainStatus, low1Status, low2Status)
+            .count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
+
+    val needsLogin: Boolean
+        get() = mainStatus == PoolSlotStatus.LOGIN_REQUIRED ||
+            low1Status == PoolSlotStatus.LOGIN_REQUIRED ||
+            low2Status == PoolSlotStatus.LOGIN_REQUIRED
+
+    val isMainReady: Boolean
+        get() = mainStatus == PoolSlotStatus.READY || mainStatus == PoolSlotStatus.BUSY
+
+    val isAnyLowReady: Boolean
+        get() = low1Status == PoolSlotStatus.READY || low2Status == PoolSlotStatus.READY
+
+    fun statusFor(slot: TaskPoolSlot): PoolSlotStatus = when (slot) {
+        TaskPoolSlot.MAIN -> mainStatus
+        TaskPoolSlot.LOW_1 -> low1Status
+        TaskPoolSlot.LOW_2 -> low2Status
+    }
+
+    fun withSlotStatus(slot: TaskPoolSlot, status: PoolSlotStatus): TaskPoolState = when (slot) {
+        TaskPoolSlot.MAIN -> copy(mainStatus = status)
+        TaskPoolSlot.LOW_1 -> copy(low1Status = status)
+        TaskPoolSlot.LOW_2 -> copy(low2Status = status)
+    }
+}
+
 data class TaskStepLog(
     val stepNumber: Int,
     val actor: String,
     val summary: String,
     val url: String = "",
-    val isPauseOrError: Boolean = false
+    val isPauseOrError: Boolean = false,
+    val slotTag: String? = null,
+    val coordinatesText: String? = null
 )
 
 data class TaskAgentState(
@@ -24,8 +77,8 @@ data class TaskAgentState(
     val goal: String = "",
     val commanderModelId: String = "gemini-4-hydrogen",
     val commanderThinking: ThinkingLevel = ThinkingLevel.HIGH,
-    val executorModelId: String = "gemini-3.8-flash",
-    val executorThinking: ThinkingLevel = ThinkingLevel.HIGH,
+    val executorModelId: String = "gemini-4-hydrogen",
+    val executorThinking: ThinkingLevel = ThinkingLevel.LOW,
     val planSummary: String = "",
     val currentSubgoal: String = "",
     val currentUrl: String = "about:blank",
@@ -37,7 +90,10 @@ data class TaskAgentState(
     val pauseReason: String? = null,
     val stepLogs: List<TaskStepLog> = emptyList(),
     val targetMessageId: String? = null,
-    val plannerChatUrl: String? = null
+    val plannerChatUrl: String? = null,
+    val poolState: TaskPoolState = TaskPoolState(),
+    val latestScreenshotBase64: String? = null,
+    val lastActionSummary: String? = null
 ) {
     val isRunning: Boolean
         get() = phase == TaskAgentPhase.PLANNING ||

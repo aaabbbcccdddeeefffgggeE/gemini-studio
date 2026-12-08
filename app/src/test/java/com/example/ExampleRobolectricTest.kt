@@ -10,10 +10,13 @@ import com.example.data.GeminiStreamEvent
 import com.example.data.TaskAgentProtocol
 import com.example.model.ChatAttachment
 import com.example.model.ChatRole
+import com.example.model.PoolSlotStatus
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.TaskAgentPhase
+import com.example.model.TaskPoolSlot
+import com.example.model.TaskPoolState
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import androidx.compose.ui.graphics.Color
@@ -28,6 +31,7 @@ import com.example.ui.components.parseMessageSegments
 import com.example.ui.webview.PlaygroundStatus
 import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.TaskBrowserController
+import com.example.ui.webview.TaskPlaygroundPoolController
 import com.example.ui.webview.TaskRouteMode
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -870,8 +874,8 @@ class ExampleRobolectricTest {
         val defaults = vm.uiState.value.taskAgentState
         assertEquals("gemini-4-hydrogen", defaults.commanderModelId)
         assertEquals(ThinkingLevel.HIGH, defaults.commanderThinking)
-        assertEquals("gemini-3.8-flash", defaults.executorModelId)
-        assertEquals(ThinkingLevel.HIGH, defaults.executorThinking)
+        assertEquals("gemini-4-hydrogen", defaults.executorModelId)
+        assertEquals(ThinkingLevel.LOW, defaults.executorThinking)
         assertEquals(TaskAgentPhase.IDLE, defaults.phase)
         assertFalse(defaults.isBrowserVisible)
 
@@ -881,11 +885,17 @@ class ExampleRobolectricTest {
 
         vm.setThinkingLevel(ThinkingLevel.MEDIUM)
         assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
 
         vm.setThinkingLevel(ThinkingLevel.XHIGH)
         assertEquals(ThinkingLevel.XHIGH, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
+
+        // Direct API fallback resolves Commander XHigh and Executor High (3.8 Flash)
+        assertEquals(
+            ThinkingLevel.XHIGH to ThinkingLevel.HIGH,
+            vm.resolveTaskThinkingLevels(ThinkingLevel.XHIGH, usePlayground = false)
+        )
 
         vm.setThinkingLevel(ThinkingLevel.HIGH)
         vm.setTaskModeEnabled(true)
@@ -907,6 +917,49 @@ class ExampleRobolectricTest {
 
         vm.stopTaskAgent()
         assertFalse(vm.uiState.value.taskAgentState.isBrowserVisible)
+
+        vm.dismissTaskCard()
+        assertEquals(TaskAgentPhase.IDLE, vm.uiState.value.taskAgentState.phase)
+    }
+
+    @Test
+    fun `taskPlaygroundPoolController alternates Low-1 and Low-2 slots and tracks readiness flags`() {
+        assertEquals(TaskPoolSlot.LOW_2, TaskPoolSlot.LOW_1.otherLow())
+        assertEquals(TaskPoolSlot.LOW_1, TaskPoolSlot.LOW_2.otherLow())
+
+        val poolController = TaskPlaygroundPoolController()
+
+        val allReady = TaskPoolState(
+            mainStatus = PoolSlotStatus.READY,
+            low1Status = PoolSlotStatus.READY,
+            low2Status = PoolSlotStatus.READY,
+            activeLowSlot = TaskPoolSlot.LOW_1
+        )
+        assertEquals(3, allReady.readyCount)
+        assertTrue(allReady.isMainReady)
+        assertTrue(allReady.isAnyLowReady)
+        assertFalse(allReady.needsLogin)
+        assertEquals(TaskPoolSlot.LOW_1, poolController.selectCandidateLowSlot(allReady))
+
+        // While Low-1 is resetting (LOADING) after finishing a step, orchestrator selects preloaded Low-2
+        val pingPongToTwo = allReady.copy(
+            low1Status = PoolSlotStatus.LOADING,
+            low2Status = PoolSlotStatus.READY,
+            activeLowSlot = TaskPoolSlot.LOW_2
+        )
+        assertEquals(TaskPoolSlot.LOW_2, poolController.selectCandidateLowSlot(pingPongToTwo))
+
+        // If preferred slot is BUSY or LOADING, falls back immediately to ready alternate
+        val fallbackToLow1 = TaskPoolState(
+            mainStatus = PoolSlotStatus.READY,
+            low1Status = PoolSlotStatus.READY,
+            low2Status = PoolSlotStatus.BUSY,
+            activeLowSlot = TaskPoolSlot.LOW_2
+        )
+        assertEquals(TaskPoolSlot.LOW_1, poolController.selectCandidateLowSlot(fallbackToLow1))
+
+        val loginRequired = allReady.copy(low2Status = PoolSlotStatus.LOGIN_REQUIRED)
+        assertTrue(loginRequired.needsLogin)
     }
 
     @Test

@@ -64,6 +64,7 @@ import com.example.ui.screens.StudioTopBar
 import com.example.ui.screens.ToolsScreen
 import com.example.ui.webview.StudioWebViewPane
 import com.example.ui.webview.TaskBrowserOverlayHost
+import com.example.ui.webview.TaskPlaygroundPoolHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -257,6 +258,21 @@ fun StudioApp(
                     )
                 }
 
+                // 3-window Playground Pool for Task Mode (Main + alternating Low-1 <-> Low-2)
+                if (uiState.preferences.usePlaygroundBridge &&
+                    uiState.preferences.showTaskModeExperimental &&
+                    (uiState.preferences.taskModeEnabled ||
+                        uiState.taskAgentState.hasActiveBrowserSession ||
+                        uiState.taskAgentState.isRunning ||
+                        uiState.taskAgentState.isPaused)
+                ) {
+                    TaskPlaygroundPoolHost(
+                        poolController = viewModel.taskPoolController,
+                        onSlotPageStarted = viewModel::onTaskPoolSlotStarted,
+                        onSlotPageFinished = viewModel::onTaskPoolSlotFinished
+                    )
+                }
+
                 // Gemini App mode (instant native GUI backed by Playground bridge or direct API)
                 if (uiState.activeWorkspaceMode == StudioWorkspaceMode.GEMINI_APP) {
                     Box(
@@ -343,11 +359,13 @@ fun StudioApp(
                             onShowMessage = ::showMessage,
                             taskModeEnabled = uiState.preferences.taskModeEnabled,
                             taskAgentState = uiState.taskAgentState,
+                            taskPoolState = uiState.taskAgentState.poolState,
                             onToggleTaskMode = viewModel::setTaskModeEnabled,
                             onOpenTaskBrowser = viewModel::openTaskBrowser,
                             onPauseTaskAgent = viewModel::pauseTaskAgent,
                             onResumeTaskAgent = viewModel::resumeTaskAgent,
-                            onStopTaskAgent = viewModel::stopTaskAgent
+                            onStopTaskAgent = viewModel::stopTaskAgent,
+                            onDismissTaskCard = viewModel::dismissTaskCard
                         )
                     }
                 }

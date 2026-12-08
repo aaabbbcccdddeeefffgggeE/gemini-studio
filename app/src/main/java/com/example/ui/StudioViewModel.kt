@@ -32,6 +32,7 @@ import com.example.ui.webview.PlaygroundStatus
 import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
 import com.example.ui.webview.TaskNetworkRouter
+import com.example.ui.webview.TaskPlaygroundPoolController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -86,10 +87,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val chatHistoryRepository = ChatHistoryRepository(application.applicationContext)
     val webViewController = StudioWebViewController()
     val taskBrowserController = TaskBrowserController()
+    val taskPoolController = TaskPlaygroundPoolController()
 
     private var activeStreamJob: Job? = null
     private var activeTaskJob: Job? = null
     private var autoSyncJob: Job? = null
+    private var warmUpPoolJob: Job? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
 
     private val _uiState = MutableStateFlow(StudioUiState())
@@ -98,10 +101,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     init {
         TaskNetworkRouter.ensureInitialized(application.applicationContext)
         viewModelScope.launch {
+            taskPoolController.poolState.collect { pool ->
+                _uiState.update { state ->
+                    state.copy(taskAgentState = state.taskAgentState.copy(poolState = pool))
+                }
+            }
+        }
+        viewModelScope.launch {
             val initialPrefs = settingsRepository.preferencesFlow.first()
             val savedSessions = chatHistoryRepository.loadSessions()
             val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
-            val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(initialPrefs.thinkingLevel)
+            val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(
+                requested = initialPrefs.thinkingLevel,
+                usePlayground = initialPrefs.usePlaygroundBridge
+            )
 
             _uiState.update {
                 it.copy(
@@ -114,19 +127,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     taskAgentState = it.taskAgentState.copy(
                         commanderThinking = initCmdThinking,
+                        executorModelId = if (initialPrefs.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
                         executorThinking = initExecThinking,
-                        hasActiveBrowserSession = initialPrefs.taskModeEnabled
+                        hasActiveBrowserSession = initialPrefs.taskModeEnabled,
+                        poolState = taskPoolController.poolState.value
                     ),
                     isInitialized = true
                 )
             }
+            if (initialPrefs.showTaskModeExperimental && initialPrefs.taskModeEnabled && initialPrefs.usePlaygroundBridge) {
+                warmUpTaskPool()
+            }
             settingsRepository.preferencesFlow.collect { prefs ->
-                val (cmdThinking, execThinking) = resolveTaskThinkingLevels(prefs.thinkingLevel)
+                val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                    requested = prefs.thinkingLevel,
+                    usePlayground = prefs.usePlaygroundBridge
+                )
                 _uiState.update {
                     it.copy(
                         preferences = prefs,
                         taskAgentState = it.taskAgentState.copy(
                             commanderThinking = cmdThinking,
+                            executorModelId = if (prefs.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
                             executorThinking = execThinking,
                             hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || prefs.taskModeEnabled
                         )
@@ -173,6 +195,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val previousMode = _uiState.value.activeWorkspaceMode
         if (previousMode == StudioWorkspaceMode.WEB_STUDIO && mode == StudioWorkspaceMode.GEMINI_APP) {
             syncVisitedWebChatNow()
+            if (_uiState.value.preferences.usePlaygroundBridge &&
+                (_uiState.value.preferences.taskModeEnabled || taskPoolController.poolState.value.needsLogin)
+            ) {
+                viewModelScope.launch {
+                    taskPoolController.reloadPoolAfterLogin()
+                }
+            }
         }
         if (_uiState.value.taskAgentState.isBrowserVisible) {
             taskBrowserController.flushCookies()
@@ -302,7 +331,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         _uiState.update {
-            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(it.preferences.thinkingLevel)
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                requested = it.preferences.thinkingLevel,
+                usePlayground = it.preferences.usePlaygroundBridge
+            )
             it.copy(
                 activeChatId = UUID.randomUUID().toString(),
                 chatMessages = emptyList(),
@@ -313,10 +345,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isBuildMode = false,
                 taskAgentState = TaskAgentState(
                     commanderThinking = cmdThinking,
+                    executorModelId = if (it.preferences.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
-                    pageTitle = it.taskAgentState.pageTitle
+                    pageTitle = it.taskAgentState.pageTitle,
+                    poolState = taskPoolController.poolState.value
                 )
             )
         }
@@ -754,7 +788,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // ---------- Gemini Task Mode (Hydrogen High Commander + 3.8 Flash Medium Browser) ----------
+    // ---------- Gemini Task Mode (3-Window Playground Pool: Main + Low-1 <-> Low-2) ----------
 
     fun setTaskModeEnabled(enabled: Boolean) {
         _uiState.update { state ->
@@ -767,6 +801,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             settingsRepository.setTaskModeEnabled(enabled)
+        }
+        if (enabled && _uiState.value.preferences.usePlaygroundBridge) {
+            warmUpTaskPool()
+        }
+    }
+
+    fun warmUpTaskPool() {
+        warmUpPoolJob?.cancel()
+        warmUpPoolJob = viewModelScope.launch {
+            taskPoolController.warmUpPool()
+        }
+    }
+
+    fun onTaskPoolSlotStarted(slot: com.example.model.TaskPoolSlot, url: String?) {
+        taskPoolController.onSlotPageStarted(slot, url)
+    }
+
+    fun onTaskPoolSlotFinished(slot: com.example.model.TaskPoolSlot) {
+        viewModelScope.launch {
+            taskPoolController.refreshSlotReadiness(slot)
+        }
+    }
+
+    fun dismissTaskCard() {
+        _uiState.update { state ->
+            val current = state.taskAgentState
+            if (current.isRunning || current.isPaused) state
+            else state.copy(taskAgentState = current.copy(phase = TaskAgentPhase.IDLE))
         }
     }
 
@@ -810,6 +872,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeTaskJob = null
         taskBrowserController.stopLoading()
         taskBrowserController.flushCookies()
+        viewModelScope.launch {
+            taskPoolController.stopAllGeneration()
+        }
         _uiState.update { state ->
             val current = state.taskAgentState
             if (!current.isRunning && current.phase != TaskAgentPhase.PAUSED_FOR_HUMAN) {
@@ -847,7 +912,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val targetMsgId = currentTask.targetMessageId ?: return
 
         taskBrowserController.flushCookies()
-        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(stateSnapshot.preferences.thinkingLevel)
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+            requested = stateSnapshot.preferences.thinkingLevel,
+            usePlayground = stateSnapshot.preferences.usePlaygroundBridge
+        )
         val resumedState = currentTask.copy(
             phase = TaskAgentPhase.EXECUTING_STEP,
             commanderThinking = cmdThinking,
@@ -877,6 +945,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         taskBrowserController.stopLoading()
         taskBrowserController.flushCookies()
         taskBrowserController.restoreDefaultVpnRoute()
+        viewModelScope.launch {
+            taskPoolController.stopAllGeneration()
+        }
         _uiState.update { state ->
             val currentTask = state.taskAgentState
             val updatedMsgs = state.chatMessages.map { msg ->
@@ -912,11 +983,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val snapshot = _uiState.value
         val currentBrowser = snapshot.taskAgentState
         val usePlayground = snapshot.preferences.usePlaygroundBridge
-        val (cmdThinking, execThinking) = if (usePlayground) {
-            ThinkingLevel.HIGH to ThinkingLevel.LOW
-        } else {
-            resolveTaskThinkingLevels(snapshot.preferences.thinkingLevel)
-        }
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+            requested = snapshot.preferences.thinkingLevel,
+            usePlayground = usePlayground
+        )
         val initialTask = TaskAgentState(
             phase = TaskAgentPhase.PLANNING,
             goal = goal,
@@ -929,7 +999,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             hasActiveBrowserSession = true,
             isBrowserVisible = false,
             targetMessageId = targetMessageId,
-            plannerChatUrl = null
+            plannerChatUrl = null,
+            poolState = taskPoolController.poolState.value,
+            latestScreenshotBase64 = currentBrowser.latestScreenshotBase64
         )
         _uiState.update { it.copy(taskAgentState = initialTask) }
         launchTaskRunner(
@@ -940,9 +1012,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    internal fun resolveTaskThinkingLevels(requested: ThinkingLevel): Pair<ThinkingLevel, ThinkingLevel> {
+    internal fun resolveTaskThinkingLevels(
+        requested: ThinkingLevel,
+        usePlayground: Boolean = false
+    ): Pair<ThinkingLevel, ThinkingLevel> {
         val commander = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
-        val executor = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", requested)
+        val executor = if (usePlayground) {
+            ThinkingLevel.LOW
+        } else {
+            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", requested)
+        }
         return commander to executor
     }
 
@@ -962,7 +1041,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 state.copy(
                     isStreaming = if (stopStreamingSpinner) false else state.isStreaming,
                     taskAgentState = updatedTask.copy(
-                        isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible
+                        isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible,
+                        poolState = taskPoolController.poolState.value
                     )
                 )
             }
@@ -1031,7 +1111,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     initialState = initialState,
                     isResuming = isResuming,
                     attachments = attachments,
-                    playgroundController = webViewController,
+                    poolController = taskPoolController,
+                    poolResetScope = viewModelScope,
                     browserController = taskBrowserController,
                     onStateChange = onTaskStateChange,
                     onThoughtDelta = onTaskThoughtDelta,
@@ -1491,11 +1572,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setThinkingLevel(level: ThinkingLevel) {
-        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(level)
-        _uiState.update {
-            it.copy(
-                preferences = it.preferences.copy(thinkingLevel = level),
-                taskAgentState = it.taskAgentState.copy(
+        _uiState.update { state ->
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                requested = level,
+                usePlayground = state.preferences.usePlaygroundBridge
+            )
+            state.copy(
+                preferences = state.preferences.copy(thinkingLevel = level),
+                taskAgentState = state.taskAgentState.copy(
                     commanderThinking = cmdThinking,
                     executorThinking = execThinking
                 )
@@ -1535,10 +1619,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setUsePlaygroundBridge(enabled: Boolean) {
-        _uiState.update { it.copy(preferences = it.preferences.copy(usePlaygroundBridge = enabled)) }
+        _uiState.update { state ->
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                requested = state.preferences.thinkingLevel,
+                usePlayground = enabled
+            )
+            state.copy(
+                preferences = state.preferences.copy(usePlaygroundBridge = enabled),
+                taskAgentState = state.taskAgentState.copy(
+                    commanderThinking = cmdThinking,
+                    executorModelId = if (enabled) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                    executorThinking = execThinking
+                )
+            )
+        }
         viewModelScope.launch { settingsRepository.setUsePlaygroundBridge(enabled) }
         if (enabled) {
             refreshPlaygroundReadiness()
+            if (_uiState.value.preferences.taskModeEnabled && _uiState.value.preferences.showTaskModeExperimental) {
+                warmUpTaskPool()
+            }
         }
     }
 

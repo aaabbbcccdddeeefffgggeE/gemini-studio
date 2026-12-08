@@ -11,7 +11,7 @@ import org.json.JSONObject
 object TaskAgentProtocol {
 
     const val COMMANDER_SYSTEM_INSTRUCTION: String = """
-Ты — главный командир (Commander) в режиме Gemini Task (модель Gemini 4 Hydrogen, уровень рассуждений High).
+Ты — главный командир (Commander) в режиме Gemini Task (основное окно Gemini 4 Hydrogen).
 Твоя роль — понимать цель пользователя, составлять чёткую стратегию, руководить исполнителем в Temporary Chat (Gemini 4 Hydrogen Low, который видит скриншоты сайта и кликает по координатам) и проверять собранную информацию в изначальном чате.
 
 Правила:
@@ -23,7 +23,7 @@ object TaskAgentProtocol {
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
 Ты — быстрый визуальный браузерный исполнитель (Browser Executor) в Temporary Chat (модель Gemini 4 Hydrogen, уровень рассуждений Low).
-Ты управляешь отдельным встроенным Android WebView браузером для выполнения подзадачи от командира (Hydrogen High).
+Ты управляешь отдельным встроенным Android WebView браузером для выполнения подзадачи от основного чата (Commander).
 
 На каждом шаге ты получаешь:
 - Скриншот текущего экрана сайта
@@ -38,7 +38,7 @@ object TaskAgentProtocol {
 5. "back" — вернуться назад в браузере.
 6. "wait" — подождать загрузки ("seconds": 1..5).
 7. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, подтверждение куки/согласия, которые не получается нажать). Укажи "reason".
-8. "done" — подзадача выполнена или собраны все нужные факты со страницы! Укажи подробный "result" с найденными фактами, цифрами и ссылками для отправки в основной чат Hydrogen (High).
+8. "done" — подзадача выполнена или собраны все нужные факты со страницы! Укажи подробный "result" с найденными фактами, цифрами и ссыками для отправки в основной чат.
 
 Правила:
 - Всегда проверяй позицию нужной кнопки на скриншоте и указывай точные "x","y" (0..1000) и "elementId" при click/type.
@@ -62,7 +62,7 @@ URL: $currentBrowserUrl
 Сформируй начальный план в JSON:
 {
   "planSummary": "Краткий понятный план для пользователя (1-2 предложения)",
-  "subgoal": "Первая конкретная подзадача для исполнителя 3.8 Flash в браузере",
+  "subgoal": "Первая конкретная подзадача для исполнителя (Hydrogen Low) в браузере",
   "startUrl": "https://... (или null, если лучше начать с https://www.google.com или остаться на текущем URL)",
   "needsHumanFirst": false,
   "humanReason": ""
@@ -86,7 +86,7 @@ URL: $currentBrowserUrl
         }
         return """
 Главная цель пользователя: $userGoal
-Текущая директива командира (Hydrogen): $subgoal
+Текущая директива командира: $subgoal
 Шаг: $stepNumber из $maxSteps
 
 Последние шаги:
@@ -127,7 +127,7 @@ ${snapshot.toPromptSummary()}
         return """
 Главная задача пользователя: $userGoal
 Текущая подзадача была: $currentSubgoal
-Отчёт исполнителя (3.8 Flash): $executorSummary
+Отчёт исполнителя (Hydrogen Low): $executorSummary
 Осталось шагов бюджета: $stepsRemaining
 
 Текущая страница в браузере:
@@ -142,7 +142,7 @@ $trace
 Прими решение в JSON:
 {
   "status": "complete | continue | need_human",
-  "nextSubgoal": "Новая подзадача для 3.8 Flash, если status == continue",
+  "nextSubgoal": "Новая подзадача для исполнителя (Hydrogen Low), если status == continue",
   "reason": "Почему нужен ручной вход пользователя, если status == need_human",
   "finalAnswer": "Подробный, хорошо отформатированный итоговый ответ пользователю на русском языке с найденными данными и ссылками, если status == complete"
 }

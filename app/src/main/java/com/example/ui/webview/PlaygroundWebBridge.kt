@@ -223,20 +223,26 @@ object PlaygroundWebBridge {
                         }
                     }
 
-                    // Select thinking level (Low / Medium / High) if segmented buttons or dropdown are present
+                    // Select thinking level (Low / Medium / High / XHigh with fallback to High)
                     var targetThinking = $thinkingLabelJson.toLowerCase();
                     var thinkingBtns = queryAllDeep(document, 'mat-button-toggle button, [role="radio"], ms-thinking-level button, [class*="thinking" i] button');
-                    for (var tb = 0; tb < thinkingBtns.length; tb++) {
-                        var btn = thinkingBtns[tb];
-                        var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-                        var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-                        if (txt === targetThinking || aria.indexOf(targetThinking) !== -1) {
-                            var pressed = btn.getAttribute('aria-pressed') === 'true' || btn.getAttribute('aria-checked') === 'true';
-                            if (!pressed) {
-                                try { btn.click(); } catch (e) {}
+                    function trySelectThinking(labelLower) {
+                        for (var tb = 0; tb < thinkingBtns.length; tb++) {
+                            var btn = thinkingBtns[tb];
+                            var txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+                            var aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                            if (txt === labelLower || aria.indexOf(labelLower) !== -1) {
+                                var pressed = btn.getAttribute('aria-pressed') === 'true' || btn.getAttribute('aria-checked') === 'true';
+                                if (!pressed) {
+                                    try { btn.click(); } catch (e) {}
+                                }
+                                return true;
                             }
-                            break;
                         }
+                        return false;
+                    }
+                    if (!trySelectThinking(targetThinking) && targetThinking === 'xhigh') {
+                        trySelectThinking('high');
                     }
 
                     // Toggle Structured Output switch
