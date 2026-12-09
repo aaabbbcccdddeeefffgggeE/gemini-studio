@@ -4,6 +4,7 @@ import com.example.model.BrowserActionResponse
 import com.example.model.CommanderPlanResponse
 import com.example.model.CommanderReviewResponse
 import com.example.model.DomSnapshot
+import com.example.model.PendingCriticalAction
 import com.example.model.TaskStepLog
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,9 +17,11 @@ object TaskAgentProtocol {
 
 Правила:
 1. Никогда не выдумывай факты, цены, статусы или содержимое страниц — всё проверяется через реальный браузер.
-2. Если задача требует авторизации в личном аккаунте, прохождения капчи, 2FA или ручного принятия сложных условий/оплаты — не пытайся подделывать вход: сразу верни needsHumanFirst=true или status="need_human" с понятным объяснением, чтобы пользователь открыл браузер и вошёл сам.
-3. Давай исполнителю конкретные, проверяемые подзадачи (subgoal), указывая куда перейти и что найти/нажать.
-4. Отвечай строго валидным JSON по запрошенной схеме без лишнего текста.
+2. Не завершай задачу (status="complete"), пока целевой сайт реально не открыт и данные пользователя не найдены в браузере (или не получен явный отказ/блокировка).
+3. Если задача требует авторизации в личном аккаунте, прохождения капчи или 2FA — сразу верни needsHumanFirst=true или status="need_human" с понятным объяснением, чтобы пользователь открыл браузер и вошёл сам.
+4. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплачивать покупки, переводить деньги или оформлять финальный заказ без явного подтверждения пользователя (исполнитель обязан использовать "confirm_action" или "need_human").
+5. Давай исполнителю конкретные, проверяемые подзадачи (subgoal), указывая URL, куда перейти и что найти/нажать.
+6. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
     """
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
@@ -37,14 +40,17 @@ object TaskAgentProtocol {
 4. "scroll" — прокрутить страницу ("direction": "down" или "up").
 5. "back" — вернуться назад в браузере.
 6. "wait" — подождать загрузки ("seconds": 1..5).
-7. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, подтверждение куки/согласия, которые не получается нажать). Укажи "reason".
-8. "done" — подзадача выполнена или собраны все нужные факты со страницы! Укажи подробный "result" с найденными фактами, цифрами и ссыками для отправки в основной чат.
+7. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальным нажатием на оплату, покупку, списание средств, подтверждение или оформление заказа! Укажи "elementId"/"x"/"y" кнопки, "confirmationTitle" и "confirmationDetails" (что именно покупается/заказывается и за какую сумму).
+8. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, подтверждение куки/согласия, которые не получается нажать). Укажи "reason".
+9. "done" — подзадача выполнена или собраны все нужные факты со страницы! Укажи подробный "result" с найденными фактами, цифрами и ссылками для отправки в основной чат.
 
 Правила:
-- Всегда проверяй позицию нужной кнопки на скриншоте и указывай точные "x","y" (0..1000) и "elementId" при click/type.
+- Если текущий URL в браузере не относится к цели (например google.com, когда нужно на другой сайт) — первым шагом выполни "navigate" на нужный URL, а не "done"!
+- Всегда проверяй позицию нужной кнопки на скриншоте и указывай точные "x","y" (0..1000) и "elementId" при click/type/confirm_action.
+- Если видишь кнопку оплаты / оформления заказа («Оплатить», «Купить», «Оформить заказ», «Place order», «Pay», «Checkout») — НИКОГДА не используй обычный "click", всегда используй "confirm_action"!
 - Если на экране баннер cookies — нажми кнопку принятия ("Accept all" / "Принять") через click, или если он мешает, запроси need_human.
 - Не повторяй одно и то же действие 3 раза подряд, если оно не меняет страницу: попробуй scroll, back, другой элемент или верни "done" / "need_human".
-- Отвечай строго одним JSON-объектом по схеме без лишнего текста.
+- Отвечай строго одним валидным JSON-объектом по схеме без ```json и лишнего текста.
     """
 
     fun buildCommanderPlanPrompt(
@@ -59,11 +65,11 @@ $userGoal
 URL: $currentBrowserUrl
 Заголовок: ${currentBrowserTitle.ifBlank { "новая вкладка" }}
 
-Сформируй начальный план в JSON:
+Сформируй начальный план в одном JSON-объекте:
 {
   "planSummary": "Краткий понятный план для пользователя (1-2 предложения)",
   "subgoal": "Первая конкретная подзадача для исполнителя (Hydrogen Low) в браузере",
-  "startUrl": "https://... (или null, если лучше начать с https://www.google.com или остаться на текущем URL)",
+  "startUrl": "https://... (если в задаче указан конкретный сайт или сервис, обязательно укажи его полный https URL; иначе https://www.google.com)",
   "needsHumanFirst": false,
   "humanReason": ""
 }
@@ -98,7 +104,7 @@ ${snapshot.toPromptSummary()}
 Верни ровно ОДИН JSON-объект со следующим действием:
 {
   "thought": "Что вижу на скриншоте и какое действие выбираю",
-  "action": "navigate | click | type | scroll | back | wait | need_human | done",
+  "action": "navigate | click | type | scroll | back | wait | confirm_action | need_human | done",
   "elementId": 0,
   "x": 500,
   "y": 500,
@@ -107,6 +113,8 @@ ${snapshot.toPromptSummary()}
   "url": "",
   "direction": "down",
   "seconds": 2,
+  "confirmationTitle": "",
+  "confirmationDetails": "",
   "reason": "",
   "result": ""
 }
@@ -139,7 +147,7 @@ ${snapshot.visibleText.take(2600)}
 Журнал шагов:
 $trace
 
-Прими решение в JSON:
+Прими решение в одном JSON-объекте:
 {
   "status": "complete | continue | need_human",
   "nextSubgoal": "Новая подзадача для исполнителя (Hydrogen Low), если status == continue",
@@ -168,7 +176,7 @@ $trace
   "type": "OBJECT",
   "properties": {
     "thought": { "type": "STRING" },
-    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "back", "wait", "need_human", "done"] },
+    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "back", "wait", "confirm_action", "need_human", "done"] },
     "elementId": { "type": "INTEGER", "nullable": true },
     "x": { "type": "INTEGER", "nullable": true },
     "y": { "type": "INTEGER", "nullable": true },
@@ -177,6 +185,8 @@ $trace
     "url": { "type": "STRING", "nullable": true },
     "direction": { "type": "STRING", "nullable": true },
     "seconds": { "type": "INTEGER", "nullable": true },
+    "confirmationTitle": { "type": "STRING", "nullable": true },
+    "confirmationDetails": { "type": "STRING", "nullable": true },
     "reason": { "type": "STRING", "nullable": true },
     "result": { "type": "STRING", "nullable": true }
   },
@@ -197,40 +207,100 @@ $trace
 }
     """
 
+    fun looksLikeRawJson(text: String?): Boolean {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty()) return false
+        if (t.startsWith("{") || t.startsWith("```json") || t.startsWith("```")) return true
+        return Regex("\"(?:status|nextSubgoal|finalAnswer|planSummary|subgoal|elementId|confirmationTitle)\"\\s*:")
+            .containsMatchIn(t)
+    }
+
+    fun looksLikeIncompleteJson(text: String?): Boolean {
+        val t = text?.trim().orEmpty()
+        if (t.isEmpty()) return false
+        val hasJsonLead = t.startsWith("{") || t.startsWith("```") ||
+            Regex("\"(?:status|action|planSummary|nextSubgoal)\"\\s*:").containsMatchIn(t)
+        if (!hasJsonLead) return false
+        val openBraces = t.count { it == '{' }
+        val closeBraces = t.count { it == '}' }
+        return openBraces == 0 || closeBraces < openBraces
+    }
+
     fun extractJsonObjectString(raw: String): String {
         val trimmed = raw.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
+            .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*```$"), "")
             .trim()
         val start = trimmed.indexOf('{')
         val end = trimmed.lastIndexOf('}')
-        return if (start >= 0 && end > start) {
-            trimmed.substring(start, end + 1)
-        } else {
-            trimmed
+        if (start >= 0 && end > start) {
+            return trimmed.substring(start, end + 1)
         }
+        if (start >= 0) {
+            return trimmed.substring(start) + "}"
+        }
+        if (looksLikeRawJson(trimmed)) {
+            return "{${trimmed.trimEnd(',')}}"
+        }
+        return trimmed
+    }
+
+    private fun extractStringFieldFallback(raw: String, key: String): String? {
+        val regex = Regex(
+            """"${Regex.escape(key)}"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$|\n)"""
+        )
+        val match = regex.find(raw) ?: return null
+        val extracted = match.groupValues[1]
+            .replace("\\\"", "\"")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .trim()
+        return extracted.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+    }
+
+    private fun extractIntFieldFallback(raw: String, key: String): Int? {
+        val regex = Regex(""""${Regex.escape(key)}"\s*:\s*(-?\d+)""")
+        return regex.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    private fun extractBoolFieldFallback(raw: String, key: String): Boolean? {
+        val regex = Regex(""""${Regex.escape(key)}"\s*:\s*(true|false)""", RegexOption.IGNORE_CASE)
+        return regex.find(raw)?.groupValues?.getOrNull(1)?.lowercase()?.toBooleanStrictOrNull()
     }
 
     fun parseCommanderPlan(rawText: String, thoughtText: String = ""): CommanderPlanResponse {
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
-        if (obj == null) {
+        if (obj != null) {
+            val rawStartUrl = obj.optString("startUrl").trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
             return CommanderPlanResponse(
-                planSummary = "Поиск и выполнение задачи в браузере",
-                subgoal = rawText.trim().ifBlank { "Выполнить запрос пользователя в браузере" },
-                startUrl = "https://www.google.com",
+                planSummary = obj.optString("planSummary").ifBlank { "План выполнения задачи подготовлен" },
+                subgoal = obj.optString("subgoal").ifBlank { "Открыть страницу и выполнить задачу" },
+                startUrl = rawStartUrl,
+                needsHumanFirst = obj.optBoolean("needsHumanFirst", false),
+                humanReason = obj.optString("humanReason").takeIf { it.isNotBlank() && it != "null" },
                 thoughtText = thoughtText
             )
         }
-        val rawStartUrl = obj.optString("startUrl").trim()
-            .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+
+        val fbSummary = extractStringFieldFallback(rawText, "planSummary")
+        val fbSubgoal = extractStringFieldFallback(rawText, "subgoal")
+        val fbStartUrl = extractStringFieldFallback(rawText, "startUrl")
+            ?: Regex("https?://[^\\s\"'<>]+").find(rawText)?.value
+        val fbNeedsHuman = extractBoolFieldFallback(rawText, "needsHumanFirst") ?: false
+        val fbHumanReason = extractStringFieldFallback(rawText, "humanReason")
+
+        val safeSubgoal = fbSubgoal
+            ?: rawText.takeUnless { looksLikeRawJson(it) }?.trim()?.takeIf { it.isNotBlank() }
+            ?: "Открыть нужную страницу и выполнить задачу"
+
         return CommanderPlanResponse(
-            planSummary = obj.optString("planSummary").ifBlank { "План выполнения задачи подготовлен" },
-            subgoal = obj.optString("subgoal").ifBlank { "Открыть страницу и выполнить задачу" },
-            startUrl = rawStartUrl,
-            needsHumanFirst = obj.optBoolean("needsHumanFirst", false),
-            humanReason = obj.optString("humanReason").takeIf { it.isNotBlank() && it != "null" },
+            planSummary = fbSummary ?: "Поиск и выполнение задачи в браузере",
+            subgoal = safeSubgoal,
+            startUrl = fbStartUrl ?: "https://www.google.com",
+            needsHumanFirst = fbNeedsHuman,
+            humanReason = fbHumanReason,
             thoughtText = thoughtText
         )
     }
@@ -238,54 +308,184 @@ $trace
     fun parseBrowserAction(rawText: String, fallbackThought: String = ""): BrowserActionResponse {
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
-        if (obj == null) {
+        if (obj != null) {
+            val action = obj.optString("action", "wait").trim().lowercase()
+            val elementId = if (obj.has("elementId") && !obj.isNull("elementId")) {
+                obj.optInt("elementId", -1).takeIf { it >= 0 }
+            } else {
+                null
+            }
+            val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
+            val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
+
             return BrowserActionResponse(
-                thought = fallbackThought.ifBlank { "Не удалось разобрать шаг" },
-                action = "done",
-                result = rawText.trim()
+                thought = obj.optString("thought").ifBlank { fallbackThought },
+                action = action,
+                elementId = elementId,
+                x = x,
+                y = y,
+                text = obj.optString("text").takeIf { it.isNotBlank() && it != "null" },
+                submit = obj.optBoolean("submit", false),
+                url = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" },
+                direction = obj.optString("direction", "down").lowercase(),
+                seconds = obj.optInt("seconds", 2).coerceIn(1, 6),
+                reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
+                result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
+                confirmationTitle = obj.optString("confirmationTitle").takeIf { it.isNotBlank() && it != "null" },
+                confirmationDetails = obj.optString("confirmationDetails").takeIf { it.isNotBlank() && it != "null" }
             )
         }
-        val action = obj.optString("action", "wait").trim().lowercase()
-        val elementId = if (obj.has("elementId") && !obj.isNull("elementId")) {
-            obj.optInt("elementId", -1).takeIf { it >= 0 }
-        } else {
-            null
-        }
-        val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
-        val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
 
+        // Fallback recovery from partial/truncated JSON before failing
+        val recoveredAction = extractStringFieldFallback(rawText, "action")?.lowercase()
+        if (recoveredAction != null) {
+            return BrowserActionResponse(
+                thought = extractStringFieldFallback(rawText, "thought") ?: fallbackThought,
+                action = recoveredAction,
+                elementId = extractIntFieldFallback(rawText, "elementId")?.takeIf { it >= 0 },
+                x = extractIntFieldFallback(rawText, "x")?.takeIf { it in 0..1000 },
+                y = extractIntFieldFallback(rawText, "y")?.takeIf { it in 0..1000 },
+                text = extractStringFieldFallback(rawText, "text"),
+                submit = extractBoolFieldFallback(rawText, "submit") ?: false,
+                url = extractStringFieldFallback(rawText, "url"),
+                direction = extractStringFieldFallback(rawText, "direction")?.lowercase() ?: "down",
+                seconds = extractIntFieldFallback(rawText, "seconds")?.coerceIn(1, 6) ?: 2,
+                reason = extractStringFieldFallback(rawText, "reason"),
+                result = extractStringFieldFallback(rawText, "result"),
+                confirmationTitle = extractStringFieldFallback(rawText, "confirmationTitle"),
+                confirmationDetails = extractStringFieldFallback(rawText, "confirmationDetails")
+            )
+        }
+
+        val recoveredUrl = Regex("https?://[^\\s\"'<>]+").find(rawText)?.value
+        if (recoveredUrl != null && looksLikeRawJson(rawText)) {
+            return BrowserActionResponse(
+                thought = fallbackThought.ifBlank { "Переход по восстановленному URL" },
+                action = "navigate",
+                url = recoveredUrl
+            )
+        }
+
+        // Do NOT treat unparseable response as "done" — let runner retry cleanly
         return BrowserActionResponse(
-            thought = obj.optString("thought").ifBlank { fallbackThought },
-            action = action,
-            elementId = elementId,
-            x = x,
-            y = y,
-            text = obj.optString("text").takeIf { it.isNotBlank() && it != "null" },
-            submit = obj.optBoolean("submit", false),
-            url = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" },
-            direction = obj.optString("direction", "down").lowercase(),
-            seconds = obj.optInt("seconds", 2).coerceIn(1, 6),
-            reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
-            result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" }
+            thought = fallbackThought.ifBlank { "Не удалось разобрать шаг браузера" },
+            action = "malformed_retry",
+            result = rawText.trim().takeUnless { looksLikeRawJson(it) }
         )
     }
 
     fun parseCommanderReview(rawText: String, thoughtText: String = ""): CommanderReviewResponse {
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
-        if (obj == null) {
+        if (obj != null) {
+            val status = obj.optString("status", "complete").trim().lowercase()
+            val nextSubgoal = obj.optString("nextSubgoal").takeIf { it.isNotBlank() && it != "null" }
+            val reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" }
+            val finalAnswer = obj.optString("finalAnswer")
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !looksLikeRawJson(it) }
+            val normalizedStatus = if (status == "complete" && finalAnswer.isNullOrBlank() && !nextSubgoal.isNullOrBlank()) {
+                "continue"
+            } else {
+                status
+            }
             return CommanderReviewResponse(
-                status = "complete",
-                finalAnswer = rawText.trim(),
+                status = normalizedStatus,
+                nextSubgoal = nextSubgoal,
+                reason = reason,
+                finalAnswer = finalAnswer,
                 thoughtText = thoughtText
             )
         }
+
+        // Partial/truncated JSON field recovery (prevents raw JSON from leaking into chat bubble)
+        val fbStatus = extractStringFieldFallback(rawText, "status")?.lowercase()
+        val fbNextSubgoal = extractStringFieldFallback(rawText, "nextSubgoal")
+        val fbReason = extractStringFieldFallback(rawText, "reason")
+        val fbFinalAnswer = extractStringFieldFallback(rawText, "finalAnswer")
+
+        val resolvedStatus = when {
+            fbStatus == "need_human" -> "need_human"
+            fbStatus == "continue" || !fbNextSubgoal.isNullOrBlank() -> "continue"
+            fbStatus == "complete" -> "complete"
+            !fbReason.isNullOrBlank() && fbFinalAnswer.isNullOrBlank() -> "need_human"
+            looksLikeRawJson(rawText) -> "continue"
+            else -> "complete"
+        }
+
+        val safeFinalAnswer = fbFinalAnswer
+            ?: rawText.trim().takeIf { it.isNotBlank() && !looksLikeRawJson(it) }
+
         return CommanderReviewResponse(
-            status = obj.optString("status", "complete").trim().lowercase(),
-            nextSubgoal = obj.optString("nextSubgoal").takeIf { it.isNotBlank() && it != "null" },
-            reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
-            finalAnswer = obj.optString("finalAnswer").takeIf { it.isNotBlank() && it != "null" },
+            status = resolvedStatus,
+            nextSubgoal = fbNextSubgoal,
+            reason = fbReason,
+            finalAnswer = safeFinalAnswer,
             thoughtText = thoughtText
+        )
+    }
+
+    /**
+     * Detects explicit model confirmation requests OR attempts to click/submit sensitive
+     * payment/checkout/order-placement buttons so user confirmation is ALWAYS enforced.
+     */
+    fun detectSensitivePurchaseAction(
+        action: BrowserActionResponse,
+        snapshot: DomSnapshot
+    ): PendingCriticalAction? {
+        if (action.action == "confirm_action") {
+            val safeBrowserAction = if (action.elementId != null || (action.x != null && action.y != null)) {
+                action.copy(action = "click")
+            } else {
+                action.copy(action = "wait", seconds = 1)
+            }
+            val title = action.confirmationTitle?.takeIf { it.isNotBlank() }
+                ?: "Подтверждение оплаты или заказа"
+            val desc = action.confirmationDetails?.takeIf { it.isNotBlank() }
+                ?: action.reason?.takeIf { it.isNotBlank() }
+                ?: action.thought.ifBlank { "Агент просит подтвердить оформление заказа или оплату на ${snapshot.url}" }
+            return PendingCriticalAction(
+                title = title,
+                description = desc,
+                actionType = "payment_or_order",
+                detailsSummary = snapshot.title.ifBlank { snapshot.url },
+                pendingAction = safeBrowserAction,
+                snapshot = snapshot
+            )
+        }
+
+        if (action.action != "click" && !(action.action == "type" && action.submit)) {
+            return null
+        }
+
+        val targetEl = action.elementId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
+        val elementText = listOfNotNull(
+            targetEl?.label,
+            targetEl?.value,
+            targetEl?.href
+        ).joinToString(" ").lowercase()
+        val thoughtAndInput = "${action.thought.lowercase()} ${action.text.orEmpty().lowercase()}"
+
+        val sensitiveTriggerRegex = Regex(
+            """(?:\bоплат[а-яё]*|\bкупить\b|\bзаплатить|\bперевести\b|\bсписать\b|""" +
+                """оформить\s+заказ|подтвердить\s+заказ|разместить\s+заказ|к\s+оплате|""" +
+                """перейти\s+к\s+оплате|оплатить\s+заказ|""" +
+                """\bpay\s+now\b|\bpay\s+\d|\bplace\s+order\b|\bconfirm\s+order\b|\bcheckout\b|""" +
+                """\bcomplete\s+purchase\b|\bsubmit\s+order\b|\bconfirm\s+payment\b|\bmake\s+payment\b|\bbuy\s+now\b)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        val matched = sensitiveTriggerRegex.find(elementText)
+            ?: sensitiveTriggerRegex.find(thoughtAndInput)
+            ?: return null
+
+        val targetDesc = targetEl?.label?.takeIf { it.isNotBlank() } ?: matched.value
+        return PendingCriticalAction(
+            title = "Подтвердите оплату или заказ",
+            description = "Агент собирается выполнить действие: «$targetDesc» на странице ${snapshot.title.ifBlank { snapshot.url }}.",
+            actionType = "payment_or_order",
+            detailsSummary = snapshot.url,
+            pendingAction = action,
+            snapshot = snapshot
         )
     }
 

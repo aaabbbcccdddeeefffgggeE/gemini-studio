@@ -201,16 +201,26 @@ class StudioWebViewController {
         PlaygroundWebBridge.stopGeneration(webView)
     }
 
-    fun extractPageConversation(onResult: (title: String?, payload: String?) -> Unit) {
+    suspend fun disableTemporaryChat() {
+        val webView = webViewRef?.get() ?: return
+        PlaygroundWebBridge.ensureTemporaryChatDisabled(webView)
+    }
+
+    fun extractPageConversation(
+        rawMode: Boolean = false,
+        onResult: (title: String?, payload: String?) -> Unit
+    ) {
         val webView = webViewRef?.get()
         if (webView == null) {
             onResult(null, null)
             return
         }
+        val preserveRaw = rawMode
         val script = """
             (function() {
                 var pageTitle = (document.title || '').trim();
                 var currentUrl = (window.location && window.location.href) ? String(window.location.href) : '';
+                var preserveRaw = $preserveRaw;
                 var turns = [];
 
                 function queryAllDeep(root, selector, out) {
@@ -230,20 +240,26 @@ class StudioWebViewController {
                 function isInsideComposerOrChrome(el) {
                     if (!el) return true;
                     if (el.closest(
-                        'nav, aside, header, footer, form, [contenteditable="true"], iframe, ' +
+                        'nav, aside, header, footer, ' +
+                        'ms-prompt-input-wrapper, ms-system-instructions, ms-composer, ' +
                         'pre.xterm, .xterm, mat-expansion-panel, ' +
                         '[class*="terminal" i], [class*="console" i], [class*="build-log" i], ' +
                         '[class*="file-tree" i], [class*="file-explorer" i], [class*="preview-pane" i], ' +
                         '[class*="artifact" i], [class*="checkpoint" i], [class*="tool-call" i], ' +
-                        '[class*="tool-result" i], [class*="tool-output" i]'
+                        '[class*="tool-result" i], [class*="tool-output" i], iframe'
                     )) return true;
-                    if (el.querySelector('textarea, [contenteditable="true"]')) return true;
+                    var inTurn = !!(el.closest && el.closest('ms-chat-turn, [data-turn-role], [data-message-author-role]'));
+                    if (!inTurn && el.closest && el.closest('form, [contenteditable="true"]')) return true;
+                    if (!inTurn && el.querySelector && el.querySelector('textarea[aria-label*="Type something" i], textarea[aria-label*="prompt" i], textarea[placeholder*="prompt" i]')) {
+                        return true;
+                    }
                     var roleAttr = (el.getAttribute && el.getAttribute('role')) || '';
                     if (roleAttr === 'navigation' || roleAttr === 'banner') return true;
                     return false;
                 }
 
                 function isBuildTelemetryLine(line) {
+                    if (preserveRaw) return false;
                     var t = (line || '').trim();
                     if (!t) return false;
                     if (/^>?\s*Task\s*:\s*[A-Za-z0-9_:-]+(\s+(UP-TO-DATE|NO-SOURCE|FROM-CACHE|SKIPPED|FAILED))?$/i.test(t)) return true;
@@ -264,6 +280,7 @@ class StudioWebViewController {
 
                 function stripBuildNoiseLines(text) {
                     if (!text) return '';
+                    if (preserveRaw) return text.trim();
                     var lines = text.split(/\r?\n/);
                     var kept = [];
                     var skippedCount = 0;
@@ -283,6 +300,7 @@ class StudioWebViewController {
                 }
 
                 function isUiNoiseText(txt) {
+                    if (preserveRaw) return !txt || !txt.trim();
                     var low = txt.trim().toLowerCase();
                     if (!low) return true;
                     var exactNoise = [
@@ -297,8 +315,42 @@ class StudioWebViewController {
                     return false;
                 }
 
+                function extractRawEditorText(el) {
+                    if (!el) return '';
+                    var rawParts = [];
+                    var tas = queryAllDeep(el, 'textarea');
+                    for (var i = 0; i < tas.length; i++) {
+                        var ta = tas[i];
+                        if (ta.closest && ta.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel, ms-prompt-input-wrapper, ms-system-instructions')) {
+                            continue;
+                        }
+                        var val = (typeof ta.value === 'string' && ta.value.length > 0)
+                            ? ta.value
+                            : (ta.textContent || '');
+                        if (val && val.trim().length > 0) {
+                            rawParts.push(val.trim());
+                        }
+                    }
+                    if (rawParts.length > 0) return rawParts.join('\n\n');
+
+                    var editors = queryAllDeep(el, '.cm-content, .view-lines, ms-raw-chunk, ms-raw-prompt');
+                    for (var j = 0; j < editors.length; j++) {
+                        var ed = editors[j];
+                        if (ed.closest && ed.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel')) continue;
+                        var edTxt = (ed.innerText || ed.textContent || '').trim();
+                        if (edTxt.length > 0) rawParts.push(edTxt);
+                    }
+                    return rawParts.join('\n\n');
+                }
+
                 function cleanText(el) {
                     if (!el) return '';
+                    // In AI Studio Raw Mode, turn content lives inside <textarea> / CodeMirror / ms-raw-chunk
+                    var rawModeTxt = extractRawEditorText(el);
+                    if (rawModeTxt && rawModeTxt.length > 0) {
+                        return stripBuildNoiseLines(rawModeTxt);
+                    }
+
                     var clone = el.cloneNode(true);
                     var noise = clone.querySelectorAll(
                         'button, mat-icon, [role="button"], textarea, input, select, ' +
@@ -317,7 +369,7 @@ class StudioWebViewController {
                             noise[n].parentNode.removeChild(noise[n]);
                         }
                     }
-                    var innerSelector = '.user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown';
+                    var innerSelector = '.user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown, pre';
                     var contentBlocks = clone.querySelectorAll(innerSelector);
                     if (!contentBlocks || contentBlocks.length === 0) {
                         contentBlocks = clone.querySelectorAll('.turn-content');
@@ -377,10 +429,12 @@ class StudioWebViewController {
                     if (!role) return;
                     var text = cleanText(el);
                     if (!text || text.length === 0 || isUiNoiseText(text)) return;
-                    text = text
-                        .replace(/^\s*(?:User|Model|Gemini|Assistant|You|Вы|Пользователь)(?:\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*/i, '')
-                        .replace(/^\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*/i, '')
-                        .trim();
+                    if (!preserveRaw) {
+                        text = text
+                            .replace(/^\s*(?:User|Model|Gemini|Assistant|You|Вы|Пользователь)(?:\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*/i, '')
+                            .replace(/^\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*/i, '')
+                            .trim();
+                    }
                     text = stripBuildNoiseLines(text);
                     if (!text || isUiNoiseText(text)) return;
                     var sig = text.slice(0, 180) + '|' + text.length;

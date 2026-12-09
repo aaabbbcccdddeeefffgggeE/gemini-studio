@@ -226,7 +226,7 @@ object TaskNetworkRouter {
                 if (cm != null && physical != null) {
                     directBoundOk = runCatching { cm.bindProcessToNetwork(physical) }.getOrDefault(false)
                     if (!directBoundOk) {
-                        effectiveLabel = "VPN запрещает обход — включите Allow Bypass в VPN"
+                        effectiveLabel = "VPN блокирует обход — в Karing выберите Rule (не Global) + Allow Bypass"
                     }
                 } else if (cm != null && cachedVpnNetwork != null) {
                     directBoundOk = false

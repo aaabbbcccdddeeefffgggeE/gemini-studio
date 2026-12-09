@@ -103,6 +103,8 @@
     <string name="import_title_placeholder">Например: Разбор романа или Старый чат</string>
     <string name="import_content_label">JSON экспорта или текст истории</string>
     <string name="import_content_placeholder">Вставьте JSON из Google AI Studio / ChatGPT, диалог (User: ... Model: ...) или текст истории…</string>
+    <string name="import_raw_mode_label">Режим Raw (сохранить текст как есть)</string>
+    <string name="import_raw_mode_desc">Импортирует raw-сообщения, разметку и JSON без фильтрации строк; также читает Raw-режим AI Studio Web</string>
     <string name="action_import">Импортировать</string>
     <string name="msg_import_success">Импортировано: %1$s (%2$d сообщ.)</string>
     <string name="msg_import_multiple_success">Импортировано чатов: %1$d</string>
@@ -262,6 +264,12 @@
     <string name="task_cookies_apply">Применить куки</string>
     <string name="task_input_placeholder">Опишите задачу…</string>
     <string name="task_route_toggle_cd">Переключить VPN / Без VPN</string>
+    <string name="task_card_minimize_cd">Свернуть карточку задачи</string>
+    <string name="task_card_expand_cd">Развернуть карточку задачи</string>
+    <string name="task_phase_awaiting_confirmation">Требуется подтверждение оплаты/заказа</string>
+    <string name="task_confirm_execute">Подтвердить</string>
+    <string name="task_confirm_manual">Оплачу сам</string>
+    <string name="task_confirm_cancel">Отмена</string>
     <string name="gemini_settings_dialog_title">Настройки</string>
     <string name="action_open_task_browser_settings">Открыть браузер и Cookies (Задача)</string>
 

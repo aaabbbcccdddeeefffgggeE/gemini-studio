@@ -39,6 +39,7 @@ data class PlaygroundSendConfig(
     val codeExecutionEnabled: Boolean = true,
     val structuredOutputEnabled: Boolean = false,
     val structuredOutputSchemaJson: String = "",
+    val useNativeStructuredOutputUi: Boolean = true,
     val temporaryChat: Boolean = false
 )
 
@@ -123,6 +124,70 @@ object PlaygroundWebBridge {
         }
     }
 
+    fun stripTemporaryChatParam(url: String): String {
+        val trimmed = url.trim()
+        if (!trimmed.contains("temporary=", ignoreCase = true)) return trimmed
+        val hashPart = trimmed.substringAfter("#", "")
+        val beforeHash = trimmed.substringBefore("#")
+        val base = beforeHash.substringBefore("?")
+        val query = beforeHash.substringAfter("?", "")
+        val filteredParams = query.split("&")
+            .filter { param ->
+                param.isNotBlank() && !param.substringBefore("=").equals("temporary", ignoreCase = true)
+            }
+        val rebuilt = if (filteredParams.isEmpty()) base else "$base?${filteredParams.joinToString("&")}"
+        return if (hashPart.isNotBlank()) "$rebuilt#$hashPart" else rebuilt
+    }
+
+    suspend fun ensureTemporaryChatDisabled(webView: WebView) {
+        withContext(Dispatchers.Main) {
+            val currentHref = evaluateJsSuspend(
+                webView,
+                "(function(){ return String((window.location && window.location.href) || ''); })();"
+            )?.trim('"').orEmpty()
+            if (currentHref.contains("temporary=true", ignoreCase = true)) {
+                val cleaned = stripTemporaryChatParam(currentHref)
+                webView.loadUrl(cleaned.ifBlank { NEW_CHAT_URL })
+                return@withContext
+            }
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    var h = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
+                    if (h.indexOf('aistudio.google.com') === -1) return 'SKIP';
+                    $QUERY_ALL_DEEP_JS
+                    var tempBtns = queryAllDeep(
+                        document,
+                        'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i], ' +
+                        'button[aria-label*="Private" i], button[aria-label*="Временн" i], button[aria-label*="Приват" i], ' +
+                        '[class*="temporary-chat" i] button, ms-temporary-chat-toggle button'
+                    );
+                    for (var i = 0; i < tempBtns.length; i++) {
+                        var tb = tempBtns[i];
+                        var aria = (tb.getAttribute('aria-label') || tb.getAttribute('mattooltip') || '').toLowerCase();
+                        var cls = (tb.className || '').toString().toLowerCase();
+                        var hostCls = (tb.parentElement && tb.parentElement.className || '').toString().toLowerCase();
+                        var checked = tb.getAttribute('aria-pressed') === 'true' ||
+                            tb.getAttribute('aria-checked') === 'true' ||
+                            tb.getAttribute('aria-selected') === 'true' ||
+                            /\b(active|selected|checked|enabled|toggled|on)\b/.test(cls) ||
+                            /\b(active|selected|checked|enabled|toggled|on)\b/.test(hostCls) ||
+                            aria.indexOf('disable') !== -1 ||
+                            aria.indexOf('turn off') !== -1 ||
+                            aria.indexOf('exit') !== -1 ||
+                            aria.indexOf('выключ') !== -1;
+                        if (checked) {
+                            try { tb.click(); return 'DISABLED'; } catch (e) {}
+                        }
+                    }
+                    return 'ALREADY_OFF';
+                })();
+                """.trimIndent()
+            )
+        }
+    }
+
     suspend fun openUrl(webView: WebView, url: String) {
         withContext(Dispatchers.Main) {
             webView.loadUrl(url)
@@ -157,22 +222,34 @@ object PlaygroundWebBridge {
         val sysJson = JSONObject.quote(config.systemInstruction)
         val modelJson = JSONObject.quote(config.modelLabel)
         val thinkingLabelJson = JSONObject.quote(config.thinkingLevel.label)
-        val useStructured = config.structuredOutputEnabled
-        val schemaJson = JSONObject.quote(config.structuredOutputSchemaJson.trim())
+        val useStructured = config.structuredOutputEnabled && config.useNativeStructuredOutputUi
+        val sanitizedSchema = config.structuredOutputSchemaJson.trim()
+            .replace(Regex(",\\s*\"nullable\"\\s*:\\s*(true|false)", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\"nullable\"\\s*:\\s*(true|false)\\s*,?", RegexOption.IGNORE_CASE), "")
+        val schemaJson = JSONObject.quote(sanitizedSchema)
         val wantTemp = config.temporaryChat
 
-        // Step A: Ensure temporary toggle if requested, open Run settings if hidden on mobile
+        // Step A: Ensure temporary toggle matches wantTemp, open Run settings if hidden on mobile
         val panelState = withContext(Dispatchers.Main) {
             val openScript = """
                 (function() {
                     $QUERY_ALL_DEEP_JS
                     var openedDrawer = false;
+                    var tempBtns = queryAllDeep(
+                        document,
+                        'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i], button[aria-label*="Private" i], button[aria-label*="Временн" i], button[aria-label*="Приват" i]'
+                    );
                     if ($wantTemp && window.location && window.location.href && window.location.href.indexOf('temporary=true') === -1) {
-                        var tempBtns = queryAllDeep(document, 'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i]');
                         for (var t = 0; t < tempBtns.length; t++) {
                             var tb = tempBtns[t];
                             var checked = tb.getAttribute('aria-pressed') === 'true' || tb.getAttribute('aria-checked') === 'true';
                             if (!checked) { try { tb.click(); } catch (e) {} break; }
+                        }
+                    } else if (!$wantTemp) {
+                        for (var t2 = 0; t2 < tempBtns.length; t2++) {
+                            var tb2 = tempBtns[t2];
+                            var checked2 = tb2.getAttribute('aria-pressed') === 'true' || tb2.getAttribute('aria-checked') === 'true';
+                            if (checked2) { try { tb2.click(); } catch (e) {} break; }
                         }
                     }
                     var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
@@ -245,7 +322,7 @@ object PlaygroundWebBridge {
                         trySelectThinking('high');
                     }
 
-                    // Toggle Structured Output switch
+                    // Toggle Structured Output switch (and turn off conflicting tools when Structured Output UI switch is ON)
                     var needEditSchema = false;
                     var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
                     for (var k = 0; k < switches.length; k++) {
@@ -260,7 +337,12 @@ object PlaygroundWebBridge {
                             if ($useStructured) {
                                 needEditSchema = true;
                             }
-                            break;
+                        } else if ($useStructured && checked &&
+                            (label.indexOf('grounding') !== -1 || label.indexOf('google search') !== -1 ||
+                             label.indexOf('code execution') !== -1 || label.indexOf('url context') !== -1 ||
+                             label.indexOf('function calling') !== -1)) {
+                            // AI Studio throws "An internal error has occurred" if Structured Output toggle is mixed with Tools
+                            try { sw.click(); } catch (e) {}
                         }
                     }
 
@@ -308,8 +390,8 @@ object PlaygroundWebBridge {
         }
 
         // If Structured Output is enabled and a schema is specified, try opening Playground's schema "Edit" modal
-        if (config.structuredOutputEnabled &&
-            config.structuredOutputSchemaJson.isNotBlank() &&
+        if (useStructured &&
+            sanitizedSchema.isNotBlank() &&
             settingsResult.contains("\"needEditSchema\":true")
         ) {
             val clickedEdit = withContext(Dispatchers.Main) {
@@ -432,11 +514,11 @@ object PlaygroundWebBridge {
         // 1. Apply system instruction, model, thinking level & Structured Output safely
         applyPlaygroundSettings(webView, config)
 
-        // 2. Attach images/videos/audio/files into Playground if provided
+        // 2. Attach images/videos/audio/files into Playground if provided and wait for upload completion
         if (config.attachments.isNotEmpty()) {
             val attachmentPayload = buildAttachmentsJsonArray(config.attachments)
             if (attachmentPayload.length() > 0) {
-                withContext(Dispatchers.Main) {
+                val attachStatus = withContext(Dispatchers.Main) {
                     val quotedArr = JSONObject.quote(attachmentPayload.toString())
                     val attachJs = """
                         (function() {
@@ -484,9 +566,36 @@ object PlaygroundWebBridge {
                             }
                         })();
                     """.trimIndent()
-                    evaluateJsSuspend(webView, attachJs)
+                    evaluateJsSuspend(webView, attachJs)?.trim('"').orEmpty()
                 }
-                delay(480L)
+                if (attachStatus == "INPUT_ATTACHED" || attachStatus == "PASTED") {
+                    for (waitIdx in 0 until 14) {
+                        delay(260L)
+                        val uploadState = withContext(Dispatchers.Main) {
+                            evaluateJsSuspend(
+                                webView,
+                                """
+                                (function() {
+                                    $QUERY_ALL_DEEP_JS
+                                    var wrappers = queryAllDeep(document, 'ms-prompt-input-wrapper, ms-prompt-chunk, form, footer');
+                                    var scopeRoot = wrappers.length > 0 ? wrappers[0] : document;
+                                    var spinners = queryAllDeep(scopeRoot, 'mat-spinner, mat-progress-spinner, [role="progressbar"]');
+                                    var chips = queryAllDeep(scopeRoot, 'img, ms-media-thumbnail, [class*="attachment" i], [class*="chip" i], button[aria-label*="Remove" i]');
+                                    if (spinners.length > 0) return 'UPLOADING';
+                                    if (chips.length > 0) return 'ATTACHED';
+                                    return 'WAITING';
+                                })();
+                                """.trimIndent()
+                            )?.trim('"').orEmpty()
+                        }
+                        if (uploadState == "ATTACHED" && waitIdx >= 1) {
+                            delay(180L)
+                            break
+                        }
+                    }
+                } else {
+                    delay(480L)
+                }
             }
         }
 
@@ -757,12 +866,18 @@ object PlaygroundWebBridge {
             $QUERY_ALL_DEEP_JS
 
             function isStopBtnActive() {
-                var runBtns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
+                var runBtns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button.stop-button');
                 for (var r = 0; r < runBtns.length; r++) {
                     var rb = runBtns[r];
                     var aria = (rb.getAttribute('aria-label') || '').toLowerCase();
                     var txt = (rb.innerText || rb.textContent || '').toLowerCase();
-                    if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1 || txt.indexOf('stop_circle') !== -1) {
+                    var cls = (rb.className || '').toString().toLowerCase();
+                    if (aria.indexOf('stop') !== -1 || aria.indexOf('останов') !== -1 || aria.indexOf('прерват') !== -1 ||
+                        txt.indexOf('stop') !== -1 || txt.indexOf('stop_circle') !== -1 || txt.indexOf('останов') !== -1 ||
+                        cls.indexOf('stop') !== -1) {
+                        return true;
+                    }
+                    if (rb.closest && rb.closest('ms-run-button') && rb.querySelector && rb.querySelector('svg rect')) {
                         return true;
                     }
                 }
@@ -1074,10 +1189,11 @@ object PlaygroundWebBridge {
                 .replace(/^\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*\n*/i, '')
                 .trim();
 
-            // Extract error banner if any
+            // Extract error banner cleanly without material-icon ligature text ("error ")
             var errNodes = queryAllDeep(targetTurn, '.error-container, [class*="error-message" i], [class*="error-banner" i]');
             var errEl = errNodes.length > 0 ? errNodes[0] : document.querySelector('mat-snack-bar-container .mdc-snackbar__label');
-            var errorText = errEl ? (errEl.innerText || errEl.textContent || '').trim() : '';
+            var rawErr = errEl ? extractReadableText(errEl, isAnswerExcluded) : '';
+            var errorText = rawErr.replace(/^(?:error|warning|info|close)\s+/i, '').trim();
 
             // Grounding sources (deduplicated)
             var sources = [];
@@ -1176,12 +1292,16 @@ object PlaygroundWebBridge {
 
     private const val FIND_RUN_BUTTON_JS = """
         function isStopButtonVisible() {
-            var btns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button.stop-button');
+            var btns = queryAllDeep(document, 'ms-run-button button, button[aria-label*="Stop" i], button[aria-label*="Остановить" i], button.stop-button');
             for (var i = 0; i < btns.length; i++) {
                 var b = btns[i];
                 var aria = (b.getAttribute('aria-label') || '').toLowerCase();
                 var txt = (b.innerText || b.textContent || '').toLowerCase();
-                if (aria.indexOf('stop') !== -1 || txt.indexOf('stop') !== -1) return true;
+                var cls = (b.className || '').toString().toLowerCase();
+                if (aria.indexOf('stop') !== -1 || aria.indexOf('останов') !== -1 ||
+                    txt.indexOf('stop') !== -1 || txt.indexOf('останов') !== -1 ||
+                    cls.indexOf('stop') !== -1) return true;
+                if (b.closest && b.closest('ms-run-button') && b.querySelector && b.querySelector('svg rect')) return true;
             }
             return false;
         }

@@ -16,6 +16,7 @@ import com.example.model.ChatAttachmentMeta
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
+import com.example.model.PendingCriticalAction
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
@@ -29,6 +30,7 @@ import com.example.R
 import com.example.ui.webview.PlaygroundPollSnapshot
 import com.example.ui.webview.PlaygroundSendConfig
 import com.example.ui.webview.PlaygroundStatus
+import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
 import com.example.ui.webview.TaskNetworkRouter
@@ -101,6 +103,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         TaskNetworkRouter.ensureInitialized(application.applicationContext)
+        taskBrowserController.onLiveScreenshotCaptured = { url, title, base64 ->
+            _uiState.update { state ->
+                val cur = state.taskAgentState
+                state.copy(
+                    taskAgentState = cur.copy(
+                        currentUrl = url.ifBlank { cur.currentUrl },
+                        pageTitle = title.ifBlank { cur.pageTitle },
+                        latestScreenshotBase64 = base64
+                    )
+                )
+            }
+        }
         viewModelScope.launch {
             taskPoolController.poolState.collect { pool ->
                 _uiState.update { state ->
@@ -210,7 +224,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!_uiState.value.taskAgentState.isRunning) {
             taskBrowserController.restoreDefaultVpnRoute()
         }
-        val normalizedTarget = targetUrl?.let(::normalizeUrl)
+        val normalizedTarget = targetUrl?.let(::normalizeUrl)?.let { raw ->
+            if (mode == StudioWorkspaceMode.WEB_STUDIO) {
+                PlaygroundWebBridge.stripTemporaryChatParam(raw)
+            } else {
+                raw
+            }
+        }
         var urlToLoad: String? = null
         var resolvedCurrentUrl = _uiState.value.currentUrl
         _uiState.update { state ->
@@ -220,6 +240,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     !isArenaHostUrl(state.currentUrl) -> StudioCatalog.ARENA_URL
                 mode == StudioWorkspaceMode.WEB_STUDIO &&
                     isArenaHostUrl(state.currentUrl) -> StudioCatalog.sectionById(state.preferences.startSectionId).url
+                mode == StudioWorkspaceMode.WEB_STUDIO ->
+                    PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl)
                 else -> state.currentUrl
             }
             resolvedCurrentUrl = resolvedUrl
@@ -245,26 +267,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (mode == StudioWorkspaceMode.GEMINI_APP && _uiState.value.preferences.usePlaygroundBridge) {
             refreshPlaygroundReadiness()
         }
-        if (mode == StudioWorkspaceMode.WEB_STUDIO &&
-            urlToLoad == null &&
-            ChatHistoryImporter.isSyncableAiStudioChatUrl(resolvedCurrentUrl)
-        ) {
-            scheduleWebChatAutoSync(resolvedCurrentUrl)
+        if (mode == StudioWorkspaceMode.WEB_STUDIO) {
+            viewModelScope.launch {
+                webViewController.disableTemporaryChat()
+                delay(400L)
+                if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                    webViewController.disableTemporaryChat()
+                }
+            }
+            if (urlToLoad == null &&
+                ChatHistoryImporter.isSyncableAiStudioChatUrl(resolvedCurrentUrl)
+            ) {
+                scheduleWebChatAutoSync(resolvedCurrentUrl)
+            }
         }
     }
 
     fun openUrl(url: String) {
-        val normalized = normalizeUrl(url)
+        val rawNormalized = normalizeUrl(url)
         if (_uiState.value.taskAgentState.isBrowserVisible) {
             taskBrowserController.flushCookies()
         }
         if (!_uiState.value.taskAgentState.isRunning) {
             taskBrowserController.restoreDefaultVpnRoute()
         }
-        val targetMode = if (isArenaHostUrl(normalized)) {
+        val targetMode = if (isArenaHostUrl(rawNormalized)) {
             StudioWorkspaceMode.ARENA_WEB
         } else {
             StudioWorkspaceMode.WEB_STUDIO
+        }
+        val normalized = if (targetMode == StudioWorkspaceMode.WEB_STUDIO) {
+            PlaygroundWebBridge.stripTemporaryChatParam(rawNormalized)
+        } else {
+            rawNormalized
         }
         _uiState.update {
             it.copy(
@@ -283,6 +318,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         webViewController.loadUrl(normalized)
+        if (targetMode == StudioWorkspaceMode.WEB_STUDIO &&
+            normalized.contains("aistudio.google.com", ignoreCase = true)
+        ) {
+            viewModelScope.launch {
+                webViewController.disableTemporaryChat()
+                delay(400L)
+                if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                    webViewController.disableTemporaryChat()
+                }
+            }
+        }
     }
 
     fun updateComposerText(text: String) {
@@ -422,15 +468,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importStoryOrHistory(rawContent: String, preferredTitle: String? = null): ChatSession? =
-        importAllStoriesOrHistory(rawContent, preferredTitle).firstOrNull()
+    fun importStoryOrHistory(
+        rawContent: String,
+        preferredTitle: String? = null,
+        rawMode: Boolean = false
+    ): ChatSession? =
+        importAllStoriesOrHistory(rawContent, preferredTitle, rawMode = rawMode).firstOrNull()
 
-    fun importAllStoriesOrHistory(rawContent: String, preferredTitle: String? = null): List<ChatSession> {
+    fun importAllStoriesOrHistory(
+        rawContent: String,
+        preferredTitle: String? = null,
+        rawMode: Boolean = false
+    ): List<ChatSession> {
         val currentModel = _uiState.value.preferences.selectedModelId
         val importedResults = ChatHistoryImporter.parseAll(
             rawContent = rawContent,
             preferredTitle = preferredTitle,
-            fallbackModelId = currentModel
+            fallbackModelId = currentModel,
+            rawMode = rawMode
         )
         if (importedResults.isEmpty()) return emptyList()
 
@@ -469,19 +524,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return importedSessions
     }
 
-    fun importFromWebStudio(onComplete: (imported: ChatSession?) -> Unit) {
+    fun importFromWebStudio(
+        rawMode: Boolean = false,
+        onComplete: (imported: ChatSession?) -> Unit
+    ) {
         if (!webViewController.hasAttachedWebView()) {
             onComplete(null)
             return
         }
         val fallbackUrl = _uiState.value.currentUrl
-        webViewController.extractPageConversation { title, payload ->
+        webViewController.extractPageConversation(rawMode = rawMode) { title, payload ->
             val session = if (!payload.isNullOrBlank()) {
                 upsertSyncedWebSession(
                     rawContent = payload,
                     preferredTitle = title,
                     sourceUrl = fallbackUrl,
-                    switchToSession = true
+                    switchToSession = true,
+                    rawMode = rawMode
                 )
             } else null
             onComplete(session)
@@ -551,14 +610,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         rawContent: String,
         preferredTitle: String? = null,
         sourceUrl: String? = null,
-        switchToSession: Boolean = false
+        switchToSession: Boolean = false,
+        rawMode: Boolean = false
     ): ChatSession? {
         val currentModel = _uiState.value.preferences.selectedModelId
         val importedResults = ChatHistoryImporter.parseAll(
             rawContent = rawContent,
             preferredTitle = preferredTitle,
             fallbackModelId = currentModel,
-            sourceUrlOverride = sourceUrl
+            sourceUrlOverride = sourceUrl,
+            rawMode = rawMode
         )
         if (importedResults.isEmpty()) return null
 
@@ -714,7 +775,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 webViewController.stopPlaygroundGeneration()
             }
         }
-        if (_uiState.value.taskAgentState.isRunning || _uiState.value.taskAgentState.isPaused || activeTaskJob != null) {
+        if (_uiState.value.taskAgentState.isRunning || _uiState.value.taskAgentState.needsUserAttention || activeTaskJob != null) {
             stopTaskAgent()
             return
         }
@@ -838,11 +899,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleTaskCardMinimized() {
+        _uiState.update { state ->
+            val current = state.taskAgentState
+            state.copy(
+                taskAgentState = current.copy(isCardMinimized = !current.isCardMinimized)
+            )
+        }
+    }
+
     fun dismissTaskCard() {
         _uiState.update { state ->
             val current = state.taskAgentState
-            if (current.isRunning || current.isPaused) state
-            else state.copy(taskAgentState = current.copy(phase = TaskAgentPhase.IDLE))
+            if (current.isRunning || current.needsUserAttention) state
+            else state.copy(
+                taskAgentState = current.copy(
+                    phase = TaskAgentPhase.IDLE,
+                    isCardMinimized = false,
+                    pendingConfirmation = null
+                )
+            )
         }
     }
 
@@ -955,6 +1031,71 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         launchTaskRunner(initialState = resumedState, isResuming = true, targetMessageId = targetMsgId)
     }
 
+    fun confirmPendingTaskAction() {
+        val stateSnapshot = _uiState.value
+        val currentTask = stateSnapshot.taskAgentState
+        val pending = currentTask.pendingConfirmation ?: return
+        val targetMsgId = currentTask.targetMessageId ?: return
+
+        taskBrowserController.flushCookies()
+        taskBrowserController.resumeDirectRouteIfNeeded()
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+            requested = stateSnapshot.preferences.thinkingLevel,
+            usePlayground = stateSnapshot.preferences.usePlaygroundBridge
+        )
+        val confirmedState = currentTask.copy(
+            phase = TaskAgentPhase.EXECUTING_STEP,
+            commanderThinking = cmdThinking,
+            executorThinking = execThinking,
+            isBrowserVisible = false,
+            pauseReason = null,
+            pendingConfirmation = null,
+            stepLogs = currentTask.stepLogs + TaskStepLog(
+                stepNumber = currentTask.stepCount,
+                actor = "Вы",
+                summary = "Подтверждено: ${pending.title}",
+                url = currentTask.currentUrl
+            )
+        )
+        _uiState.update {
+            it.copy(
+                isStreaming = true,
+                statusNotice = null,
+                taskAgentState = confirmedState
+            )
+        }
+        launchTaskRunner(
+            initialState = confirmedState,
+            isResuming = true,
+            approvedPendingAction = pending,
+            targetMessageId = targetMsgId
+        )
+    }
+
+    fun cancelPendingTaskAction() {
+        val currentTask = _uiState.value.taskAgentState
+        if (!currentTask.isAwaitingConfirmation) return
+        val cancelledState = currentTask.copy(
+            phase = TaskAgentPhase.PAUSED_BY_USER,
+            pauseReason = "Действие отменено пользователем. Откройте браузер или нажмите «Продолжить» / Стоп.",
+            pendingConfirmation = null,
+            stepLogs = currentTask.stepLogs + TaskStepLog(
+                stepNumber = currentTask.stepCount,
+                actor = "Вы",
+                summary = "Оплата / заказ отменён пользователем",
+                url = currentTask.currentUrl,
+                isPauseOrError = true
+            )
+        )
+        _uiState.update {
+            it.copy(
+                isStreaming = false,
+                statusNotice = null,
+                taskAgentState = cancelledState
+            )
+        }
+    }
+
     fun stopTaskAgent() {
         activeTaskJob?.cancel()
         activeTaskJob = null
@@ -983,7 +1124,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = currentTask.copy(
                     phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
                     isBrowserVisible = false,
-                    pauseReason = null
+                    pauseReason = null,
+                    pendingConfirmation = null
                 )
             )
         }
@@ -1044,6 +1186,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun launchTaskRunner(
         initialState: TaskAgentState,
         isResuming: Boolean,
+        approvedPendingAction: PendingCriticalAction? = null,
         targetMessageId: String,
         attachments: List<ChatAttachment> = emptyList()
     ) {
@@ -1053,11 +1196,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val onTaskStateChange: (TaskAgentState) -> Unit = { updatedTask ->
             _uiState.update { state ->
-                val stopStreamingSpinner = updatedTask.isPaused
+                val stopStreamingSpinner = updatedTask.needsUserAttention
+                val keepMinimized = (updatedTask.isCardMinimized || state.taskAgentState.isCardMinimized) &&
+                    !updatedTask.isAwaitingConfirmation
                 state.copy(
                     isStreaming = if (stopStreamingSpinner) false else state.isStreaming,
                     taskAgentState = updatedTask.copy(
                         isBrowserVisible = updatedTask.isBrowserVisible || state.taskAgentState.isBrowserVisible,
+                        isCardMinimized = keepMinimized,
                         poolState = taskPoolController.poolState.value
                     )
                 )
@@ -1092,7 +1238,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chatMessages = updated,
                     isStreaming = false,
                     statusNotice = null,
-                    taskAgentState = finalState.copy(isBrowserVisible = false)
+                    taskAgentState = finalState.copy(
+                        isBrowserVisible = false,
+                        isCardMinimized = true,
+                        pendingConfirmation = null
+                    )
                 )
             }
             persistActiveSession()
@@ -1126,6 +1276,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 TaskAgentRunner.runViaPlayground(
                     initialState = initialState,
                     isResuming = isResuming,
+                    approvedPendingAction = approvedPendingAction,
                     attachments = attachments,
                     poolController = taskPoolController,
                     poolResetScope = viewModelScope,
@@ -1141,6 +1292,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     apiKey = apiKey,
                     initialState = initialState,
                     isResuming = isResuming,
+                    approvedPendingAction = approvedPendingAction,
                     browserController = taskBrowserController,
                     onStateChange = onTaskStateChange,
                     onThoughtDelta = onTaskThoughtDelta,
@@ -1288,7 +1440,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                // 2. Submit prompt & attachments directly to Playground DOM
+                // 2. Submit prompt & attachments directly to Playground DOM (with 1 clean retry on internal error)
                 val config = PlaygroundSendConfig(
                     promptText = userText,
                     attachments = attachments,
@@ -1301,96 +1453,114 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     structuredOutputEnabled = prefs.structuredOutputEnabled,
                     structuredOutputSchemaJson = prefs.structuredOutputSchemaJson
                 )
-                val sendResult = webViewController.sendPromptToPlayground(config)
-                if (!sendResult.sent) {
-                    val nextStatus = if (sendResult.status == "LOGIN_REQUIRED") {
-                        PlaygroundStatus.LOGIN_REQUIRED
-                    } else {
-                        PlaygroundStatus.LOADING
-                    }
-                    val errText = if (nextStatus == PlaygroundStatus.LOGIN_REQUIRED) {
-                        getApplication<Application>().getString(R.string.playground_login_needed_msg)
-                    } else {
-                        sendResult.message ?: "Не удалось отправить запрос в AI Studio Playground (${sendResult.status})."
-                    }
-                    failPlaygroundMessage(modelPlaceholderId, errText, nextStatus)
-                    return@launch
-                }
 
-                _uiState.update {
-                    it.copy(playgroundStatus = PlaygroundStatus.READY, statusNotice = null)
-                }
-
-                // 3. Stream thoughts + answer live from Playground DOM
-                var lastThought = ""
-                var lastAnswer = ""
-                var idleTicks = 0
-                val streamDeadline = System.currentTimeMillis() + 180_000L
-
-                while (System.currentTimeMillis() < streamDeadline) {
-                    delay(220L)
-                    val snap: PlaygroundPollSnapshot = webViewController.pollPlaygroundTurn(sendResult.beforeTurnCount)
-                    if (snap.status == "LOGIN_REQUIRED") {
-                        val msg = getApplication<Application>().getString(R.string.playground_login_needed_msg)
-                        failPlaygroundMessage(modelPlaceholderId, msg, PlaygroundStatus.LOGIN_REQUIRED)
+                var attempt = 0
+                while (attempt < 2) {
+                    val sendResult = webViewController.sendPromptToPlayground(config)
+                    if (!sendResult.sent) {
+                        val nextStatus = if (sendResult.status == "LOGIN_REQUIRED") {
+                            PlaygroundStatus.LOGIN_REQUIRED
+                        } else {
+                            PlaygroundStatus.LOADING
+                        }
+                        val errText = if (nextStatus == PlaygroundStatus.LOGIN_REQUIRED) {
+                            getApplication<Application>().getString(R.string.playground_login_needed_msg)
+                        } else {
+                            sendResult.message ?: "Не удалось отправить запрос в AI Studio Playground (${sendResult.status})."
+                        }
+                        failPlaygroundMessage(modelPlaceholderId, errText, nextStatus)
                         return@launch
                     }
 
-                    val thoughtChanged = snap.thoughtText != lastThought
-                    val answerChanged = snap.answerText != lastAnswer
-                    if (thoughtChanged || answerChanged || snap.sources.isNotEmpty()) {
-                        lastThought = snap.thoughtText
-                        lastAnswer = snap.answerText
-                        _uiState.update { current ->
-                            val updated = current.chatMessages.map { msg ->
-                                if (msg.id == modelPlaceholderId) {
-                                    msg.copy(
-                                        thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
-                                        text = if (snap.answerText.isNotBlank()) snap.answerText else msg.text,
-                                        groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources
-                                    )
-                                } else {
-                                    msg
+                    _uiState.update {
+                        it.copy(playgroundStatus = PlaygroundStatus.READY, statusNotice = null)
+                    }
+
+                    // 3. Stream thoughts + answer live from Playground DOM
+                    var lastThought = ""
+                    var lastAnswer = ""
+                    var idleTicks = 0
+                    val streamDeadline = System.currentTimeMillis() + 180_000L
+                    var shouldRetryInternalError = false
+
+                    while (System.currentTimeMillis() < streamDeadline) {
+                        delay(220L)
+                        val snap: PlaygroundPollSnapshot = webViewController.pollPlaygroundTurn(sendResult.beforeTurnCount)
+                        if (snap.status == "LOGIN_REQUIRED") {
+                            val msg = getApplication<Application>().getString(R.string.playground_login_needed_msg)
+                            failPlaygroundMessage(modelPlaceholderId, msg, PlaygroundStatus.LOGIN_REQUIRED)
+                            return@launch
+                        }
+
+                        val thoughtChanged = snap.thoughtText != lastThought
+                        val answerChanged = snap.answerText != lastAnswer
+                        if (thoughtChanged || answerChanged || snap.sources.isNotEmpty()) {
+                            lastThought = snap.thoughtText
+                            lastAnswer = snap.answerText
+                            _uiState.update { current ->
+                                val updated = current.chatMessages.map { msg ->
+                                    if (msg.id == modelPlaceholderId) {
+                                        msg.copy(
+                                            thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
+                                            text = if (snap.answerText.isNotBlank()) snap.answerText else msg.text,
+                                            groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources
+                                        )
+                                    } else {
+                                        msg
+                                    }
                                 }
+                                current.copy(chatMessages = updated, statusNotice = null)
                             }
-                            current.copy(chatMessages = updated, statusNotice = null)
+                        }
+
+                        val readyToFinish = !snap.isGenerating && (snap.answerText.isNotBlank() || snap.errorText != null)
+                        if (readyToFinish && !thoughtChanged && !answerChanged) {
+                            idleTicks++
+                        } else {
+                            idleTicks = 0
+                        }
+
+                        if (readyToFinish && idleTicks >= 5) {
+                            val isTransientInternal = snap.answerText.isBlank() &&
+                                snap.errorText?.contains("internal", ignoreCase = true) == true
+                            if (isTransientInternal && attempt == 0) {
+                                shouldRetryInternalError = true
+                                break
+                            }
+                            val finalAnswer = snap.answerText.ifBlank { snap.errorText.orEmpty() }
+                            val finalIsError = snap.answerText.isBlank() && !snap.errorText.isNullOrBlank()
+                            _uiState.update { current ->
+                                val updated = current.chatMessages.map { msg ->
+                                    if (msg.id == modelPlaceholderId) {
+                                        msg.copy(
+                                            thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
+                                            text = finalAnswer,
+                                            groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources,
+                                            isStreaming = false,
+                                            isError = finalIsError
+                                        )
+                                    } else {
+                                        msg
+                                    }
+                                }
+                                current.copy(
+                                    chatMessages = updated,
+                                    isStreaming = false,
+                                    statusNotice = null,
+                                    playgroundStatus = PlaygroundStatus.READY
+                                )
+                            }
+                            persistActiveSession()
+                            return@launch
                         }
                     }
 
-                    val readyToFinish = !snap.isGenerating && (snap.answerText.isNotBlank() || snap.errorText != null)
-                    if (readyToFinish && !thoughtChanged && !answerChanged) {
-                        idleTicks++
-                    } else {
-                        idleTicks = 0
+                    if (!shouldRetryInternalError) break
+                    attempt++
+                    _uiState.update {
+                        it.copy(statusNotice = "Временный сбой Playground — повторяю отправку…")
                     }
-
-                    if (readyToFinish && idleTicks >= 4) {
-                        val finalAnswer = snap.answerText.ifBlank { snap.errorText.orEmpty() }
-                        val finalIsError = snap.answerText.isBlank() && !snap.errorText.isNullOrBlank()
-                        _uiState.update { current ->
-                            val updated = current.chatMessages.map { msg ->
-                                if (msg.id == modelPlaceholderId) {
-                                    msg.copy(
-                                        thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
-                                        text = finalAnswer,
-                                        groundingSources = if (snap.sources.isNotEmpty()) snap.sources else msg.groundingSources,
-                                        isStreaming = false,
-                                        isError = finalIsError
-                                    )
-                                } else {
-                                    msg
-                                }
-                            }
-                            current.copy(
-                                chatMessages = updated,
-                                isStreaming = false,
-                                statusNotice = null,
-                                playgroundStatus = PlaygroundStatus.READY
-                            )
-                        }
-                        persistActiveSession()
-                        return@launch
-                    }
+                    delay(900L)
                 }
 
                 // Timeout fallback
@@ -1926,10 +2096,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         refreshPlaygroundReadiness()
-        if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&
-            ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)
-        ) {
-            scheduleWebChatAutoSync(safeUrl)
+        if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+            if (safeUrl.contains("aistudio.google.com", ignoreCase = true)) {
+                viewModelScope.launch {
+                    webViewController.disableTemporaryChat()
+                }
+            }
+            if (ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)) {
+                scheduleWebChatAutoSync(safeUrl)
+            }
         }
     }
 

@@ -183,8 +183,8 @@ fun GeminiChatScreen(
     onApplyStarterPrompt: (prompt: String) -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
-    onImportHistoryRaw: (rawContent: String, preferredTitle: String?) -> List<ChatSession>,
-    onImportFromWebStudio: () -> Unit,
+    onImportHistoryRaw: (rawContent: String, preferredTitle: String?, rawMode: Boolean) -> List<ChatSession>,
+    onImportFromWebStudio: (rawMode: Boolean) -> Unit,
     onRefreshWebSync: () -> Unit = {},
     onSwitchToWebStudio: (url: String?) -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -198,6 +198,9 @@ fun GeminiChatScreen(
     onOpenTaskBrowser: () -> Unit = {},
     onPauseTaskAgent: () -> Unit = {},
     onResumeTaskAgent: () -> Unit = {},
+    onConfirmPendingTaskAction: () -> Unit = {},
+    onCancelPendingTaskAction: () -> Unit = {},
+    onToggleTaskCardMinimized: () -> Unit = {},
     onStopTaskAgent: () -> Unit = {},
     onDismissTaskCard: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -688,7 +691,7 @@ fun GeminiChatScreen(
                             } else {
                                 val isLastModel = msg.id == messages.lastOrNull { it.role == ChatRole.MODEL }?.id
                                 val isTaskActiveForMsg = msg.id == taskAgentState.targetMessageId &&
-                                    (taskAgentState.isRunning || taskAgentState.isPaused)
+                                    (taskAgentState.isRunning || taskAgentState.needsUserAttention)
                                 ModelMessageBlock(
                                     message = msg,
                                     isLastModelMessage = isLastModel,
@@ -718,10 +721,10 @@ fun GeminiChatScreen(
             }
 
             // Live Task Agent status card & 3-window Pool readiness banner
-            val showTaskLiveCard = (showTaskModeExperimental || taskAgentState.isRunning || taskAgentState.isPaused) &&
+            val showTaskLiveCard = (showTaskModeExperimental || taskAgentState.isRunning || taskAgentState.needsUserAttention) &&
                 taskAgentState.phase != TaskAgentPhase.IDLE &&
                 (taskAgentState.isRunning ||
-                    taskAgentState.isPaused ||
+                    taskAgentState.needsUserAttention ||
                     taskAgentState.phase == TaskAgentPhase.ERROR ||
                     (taskModeEnabled && taskAgentState.phase == TaskAgentPhase.COMPLETED))
             if (showTaskLiveCard) {
@@ -736,6 +739,9 @@ fun GeminiChatScreen(
                         onOpenBrowser = onOpenTaskBrowser,
                         onPauseAndTakeOver = onPauseTaskAgent,
                         onResume = onResumeTaskAgent,
+                        onConfirmPendingAction = onConfirmPendingTaskAction,
+                        onCancelPendingAction = onCancelPendingTaskAction,
+                        onToggleMinimized = onToggleTaskCardMinimized,
                         onStop = onStopTaskAgent,
                         onDismissCompleted = onDismissTaskCard,
                         modifier = Modifier.widthIn(max = 780.dp)
@@ -1251,8 +1257,8 @@ fun GeminiChatScreen(
     if (showImportDialog) {
         ImportHistoryDialog(
             hasOpenedWebStudio = hasOpenedWebStudio || usePlaygroundBridge,
-            onImportRaw = { raw, title ->
-                val imported = onImportHistoryRaw(raw, title)
+            onImportRaw = { raw, title, rawMode ->
+                val imported = onImportHistoryRaw(raw, title, rawMode)
                 when {
                     imported.size > 1 -> {
                         onShowMessage(

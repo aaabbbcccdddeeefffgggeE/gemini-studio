@@ -308,6 +308,14 @@ object StudioCatalog {
 
     val aiStudioSections: List<StudioSection> = listOf(
         StudioSection(
+            id = "new_chat",
+            title = "Чат",
+            subtitle = "Веб-чат Google AI Studio Playground (обычный режим)",
+            url = "https://aistudio.google.com/prompts/new_chat",
+            badge = "Chat",
+            kind = SectionKind.NEW_CHAT
+        ),
+        StudioSection(
             id = "apikey",
             title = "Получить Gemini API-ключ",
             subtitle = "Создать бесплатный Gemini API key в Google AI Studio",

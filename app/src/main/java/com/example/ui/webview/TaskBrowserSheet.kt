@@ -102,6 +102,8 @@ fun TaskBrowserOverlayHost(
     onUrlOrTitleChanged: (url: String, title: String) -> Unit,
     onPauseAgent: () -> Unit,
     onResumeAgent: () -> Unit,
+    onConfirmPendingAction: () -> Unit = {},
+    onCancelPendingAction: () -> Unit = {},
     onStopAgent: () -> Unit,
     onCloseOverlay: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -126,6 +128,7 @@ fun TaskBrowserOverlayHost(
         if (canGoBack) {
             controller.goBack()
         } else {
+            controller.triggerLivePreviewCapture(force = true)
             onCloseOverlay()
         }
     }
@@ -335,9 +338,12 @@ fun TaskBrowserOverlayHost(
                             }
                         }
                         IconButton(
-                            onClick = onCloseOverlay,
+                            onClick = {
+                                controller.triggerLivePreviewCapture(force = true)
+                                onCloseOverlay()
+                            },
                             modifier = Modifier
-                                .size(38.dp)
+                                .minimumInteractiveComponentSize()
                                 .testTag("task_browser_close_button")
                         ) {
                             Icon(
@@ -523,80 +529,125 @@ fun TaskBrowserOverlayHost(
             }
 
             // Bottom Task Control Bar inside the separate browser
-            if (taskState.isRunning || taskState.isPaused) {
+            if (taskState.isRunning || taskState.needsUserAttention) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    val pending = taskState.pendingConfirmation
+                    if (taskState.isAwaitingConfirmation && pending != null) {
                         Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = when {
-                                    taskState.isPaused -> taskState.pauseReason
-                                        ?: stringResource(R.string.task_paused_human_default)
-                                    else -> "Шаг ${taskState.stepCount}/${taskState.maxSteps}: ${taskState.currentSubgoal}"
-                                },
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (taskState.isPaused) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
+                                text = pending.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = pending.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (taskState.isPaused) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Button(
-                                    onClick = onResumeAgent,
+                                    onClick = onConfirmPendingAction,
                                     modifier = Modifier
+                                        .weight(1f)
                                         .minimumInteractiveComponentSize()
-                                        .testTag("task_browser_resume_button")
+                                        .testTag("task_browser_confirm_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(stringResource(R.string.task_action_resume))
+                                    Text(stringResource(R.string.task_confirm_execute), maxLines = 1)
                                 }
-                            } else if (taskState.isRunning) {
                                 OutlinedButton(
-                                    onClick = onPauseAgent,
+                                    onClick = onCancelPendingAction,
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
-                                        .testTag("task_browser_pause_button")
+                                        .testTag("task_browser_cancel_confirm_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Pause,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(stringResource(R.string.task_action_take_over))
+                                    Text(stringResource(R.string.task_confirm_cancel), maxLines = 1)
                                 }
                             }
-                            IconButton(
-                                onClick = onStopAgent,
-                                modifier = Modifier.minimumInteractiveComponentSize()
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Stop,
-                                    contentDescription = stringResource(R.string.cd_stop),
-                                    tint = MaterialTheme.colorScheme.error
+                                Text(
+                                    text = when {
+                                        taskState.isPaused -> taskState.pauseReason
+                                            ?: stringResource(R.string.task_paused_human_default)
+                                        else -> "Шаг ${taskState.stepCount}/${taskState.maxSteps}: ${taskState.currentSubgoal}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = if (taskState.isPaused) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (taskState.isPaused) {
+                                    Button(
+                                        onClick = onResumeAgent,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("task_browser_resume_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.task_action_resume))
+                                    }
+                                } else if (taskState.isRunning) {
+                                    OutlinedButton(
+                                        onClick = onPauseAgent,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("task_browser_pause_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Pause,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.task_action_take_over))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = onStopAgent,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Stop,
+                                        contentDescription = stringResource(R.string.cd_stop),
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                         }
                     }

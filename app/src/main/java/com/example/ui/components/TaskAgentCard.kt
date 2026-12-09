@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
@@ -45,6 +46,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,6 +69,8 @@ import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
 import com.example.model.TaskPoolSlot
 import com.example.model.TaskPoolState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun TaskPoolStatusBanner(
@@ -205,6 +209,9 @@ fun TaskAgentLiveCard(
     onOpenBrowser: () -> Unit,
     onPauseAndTakeOver: () -> Unit,
     onResume: () -> Unit,
+    onConfirmPendingAction: () -> Unit = {},
+    onCancelPendingAction: () -> Unit = {},
+    onToggleMinimized: () -> Unit = {},
     onStop: () -> Unit,
     onDismissCompleted: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -212,8 +219,18 @@ fun TaskAgentLiveCard(
     if (taskState.phase == TaskAgentPhase.IDLE) return
 
     var showAllSteps by remember { mutableStateOf(false) }
-    val previewBitmap = remember(taskState.latestScreenshotBase64) {
-        decodeBase64ImageBitmap(taskState.latestScreenshotBase64)
+    val previewBitmap by produceState<ImageBitmap?>(
+        initialValue = null,
+        key1 = taskState.latestScreenshotBase64
+    ) {
+        val raw = taskState.latestScreenshotBase64
+        value = if (raw.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) {
+                decodeBase64ImageBitmap(raw)
+            }
+        }
     }
 
     val phaseTitle = when (taskState.phase) {
@@ -226,6 +243,7 @@ fun TaskAgentLiveCard(
         TaskAgentPhase.REVIEWING -> stringResource(R.string.task_phase_reviewing)
         TaskAgentPhase.PAUSED_FOR_HUMAN -> stringResource(R.string.task_phase_paused_human)
         TaskAgentPhase.PAUSED_BY_USER -> stringResource(R.string.task_phase_paused_user)
+        TaskAgentPhase.AWAITING_CONFIRMATION -> stringResource(R.string.task_phase_awaiting_confirmation)
         TaskAgentPhase.COMPLETED -> stringResource(R.string.task_phase_completed)
         TaskAgentPhase.ERROR -> stringResource(R.string.task_phase_error)
         TaskAgentPhase.IDLE -> ""
@@ -234,18 +252,18 @@ fun TaskAgentLiveCard(
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (taskState.isPaused) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = when {
+                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f)
+                taskState.isPaused -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
             }
         ),
         border = BorderStroke(
             width = 1.dp,
-            color = if (taskState.isPaused) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
+            color = when {
+                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.error
+                taskState.isPaused -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.outlineVariant
             }
         ),
         modifier = modifier
@@ -253,12 +271,14 @@ fun TaskAgentLiveCard(
             .testTag("task_agent_live_card")
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = if (taskState.isCardMinimized) 10.dp else 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header row: status spinner/icon, title, Main thinking badge & expand/dismiss
+            // Header row: status spinner/icon, title, Main thinking badge & minimize/dismiss
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleMinimized),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -281,7 +301,11 @@ fun TaskAgentLiveCard(
                         else -> Icon(
                             imageVector = Icons.Rounded.TravelExplore,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = if (taskState.isAwaitingConfirmation) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -305,31 +329,33 @@ fun TaskAgentLiveCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer
-                    ) {
-                        Text(
-                            text = "Main · ${taskState.commanderThinking.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    if (taskState.stepLogs.size > 3) {
-                        IconButton(
-                            onClick = { showAllSteps = !showAllSteps },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("task_card_expand_steps_button")
+                    if (!taskState.isCardMinimized) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
-                            Icon(
-                                imageVector = if (showAllSteps) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = stringResource(R.string.task_timeline_header)
+                            Text(
+                                text = "Main · ${taskState.commanderThinking.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
-                    if (!taskState.isRunning && !taskState.isPaused) {
+                    IconButton(
+                        onClick = onToggleMinimized,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("task_card_minimize_button")
+                    ) {
+                        Icon(
+                            imageVector = if (taskState.isCardMinimized) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = stringResource(
+                                if (taskState.isCardMinimized) R.string.task_card_expand_cd else R.string.task_card_minimize_cd
+                            )
+                        )
+                    }
+                    if (!taskState.isRunning && !taskState.needsUserAttention) {
                         IconButton(
                             onClick = onDismissCompleted,
                             modifier = Modifier
@@ -346,58 +372,61 @@ fun TaskAgentLiveCard(
                 }
             }
 
-            // Plan & active subgoal block
-            if (taskState.planSummary.isNotBlank() || (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED)) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (taskState.planSummary.isNotBlank()) {
-                            Text(
-                                text = "${stringResource(R.string.task_plan_header)}: ${taskState.planSummary}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED) {
-                            Text(
-                                text = "${stringResource(R.string.task_subgoal_prefix)} ${taskState.currentSubgoal}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+            AnimatedVisibility(visible = !taskState.isCardMinimized) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Plan & active subgoal block
+                    if (taskState.planSummary.isNotBlank() || (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED)) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (taskState.planSummary.isNotBlank()) {
+                                    Text(
+                                        text = "${stringResource(R.string.task_plan_header)}: ${taskState.planSummary}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                if (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED) {
+                                    Text(
+                                        text = "${stringResource(R.string.task_subgoal_prefix)} ${taskState.currentSubgoal}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            // Live Site Preview card (tappable to expand full TaskBrowser)
-            if (previewBitmap != null || (taskState.currentUrl.isNotBlank() && taskState.currentUrl != "about:blank")) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenBrowser)
-                        .testTag("task_card_live_preview")
-                ) {
-                    if (previewBitmap != null) {
-                        Box(
+                    // Live Site Preview card (tappable to expand full TaskBrowser)
+                    if (previewBitmap != null || (taskState.currentUrl.isNotBlank() && taskState.currentUrl != "about:blank")) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(132.dp)
+                                .clickable(onClick = onOpenBrowser)
+                                .testTag("task_card_live_preview")
                         ) {
-                            Image(
-                                bitmap = previewBitmap,
-                                contentDescription = stringResource(R.string.task_live_preview_cd),
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            if (previewBitmap != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(140.dp)
+                                ) {
+                                    Image(
+                                        bitmap = previewBitmap!!,
+                                        contentDescription = stringResource(R.string.task_live_preview_cd),
+                                        alignment = Alignment.TopCenter,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -461,79 +490,155 @@ fun TaskAgentLiveCard(
                 }
             }
 
-            if (taskState.isPaused && !taskState.pauseReason.isNullOrBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = taskState.pauseReason,
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                    )
-                }
-            }
-
-            // Gemini-style Step Timeline
-            if (taskState.stepLogs.isNotEmpty()) {
-                val visibleLogs = if (showAllSteps) taskState.stepLogs else taskState.stepLogs.takeLast(3)
-                AnimatedVisibility(visible = visibleLogs.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        visibleLogs.forEach { log ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    val pending = taskState.pendingConfirmation
+                    if (taskState.isAwaitingConfirmation && pending != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_card_confirmation_panel")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(top = 5.dp)
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                log.isPauseOrError -> MaterialTheme.colorScheme.error
-                                                log.actor == "Готово" -> MaterialTheme.colorScheme.secondary
-                                                else -> MaterialTheme.colorScheme.primary
-                                            }
-                                        )
+                                Text(
+                                    text = pending.title,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.error
                                 )
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
+                                Text(
+                                    text = pending.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (pending.detailsSummary.isNotBlank()) {
                                     Text(
-                                        text = "#${log.stepNumber} ${log.summary}",
+                                        text = pending.detailsSummary,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (log.isPauseOrError) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        maxLines = 2,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (!log.slotTag.isNullOrBlank() || !log.coordinatesText.isNullOrBlank()) {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            log.slotTag?.takeIf { it.isNotBlank() }?.let { slot ->
-                                                Text(
-                                                    text = slot,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                            }
-                                            log.coordinatesText?.takeIf { it.isNotBlank() }?.let { coords ->
-                                                Text(
-                                                    text = coords,
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontFamily = FontFamily.Monospace
-                                                    ),
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = onConfirmPendingAction,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("task_card_confirm_button")
+                                    ) {
+                                        Text(stringResource(R.string.task_confirm_execute), maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenBrowser,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("task_card_manual_pay_button")
+                                    ) {
+                                        Text(stringResource(R.string.task_confirm_manual), maxLines = 1)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelPendingAction,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("task_card_cancel_confirm_button")
+                                    ) {
+                                        Text(stringResource(R.string.task_confirm_cancel), maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (taskState.isPaused && !taskState.pauseReason.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = taskState.pauseReason,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    // Gemini-style Step Timeline
+                    if (taskState.stepLogs.isNotEmpty()) {
+                        val visibleLogs = if (showAllSteps) taskState.stepLogs else taskState.stepLogs.takeLast(3)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (taskState.stepLogs.size > 3) {
+                                Text(
+                                    text = if (showAllSteps) "Свернуть шаги (${taskState.stepLogs.size})" else "Показать все шаги (${taskState.stepLogs.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clickable { showAllSteps = !showAllSteps }
+                                        .padding(vertical = 2.dp)
+                                        .testTag("task_card_expand_steps_button")
+                                )
+                            }
+                            visibleLogs.forEach { log ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 5.dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    log.isPauseOrError -> MaterialTheme.colorScheme.error
+                                                    log.actor == "Готово" || log.actor == "Подтверждено" -> MaterialTheme.colorScheme.secondary
+                                                    else -> MaterialTheme.colorScheme.primary
+                                                }
+                                            )
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "#${log.stepNumber} ${log.summary}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (log.isPauseOrError) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (!log.slotTag.isNullOrBlank() || !log.coordinatesText.isNullOrBlank()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                log.slotTag?.takeIf { it.isNotBlank() }?.let { slot ->
+                                                    Text(
+                                                        text = slot,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                                log.coordinatesText?.takeIf { it.isNotBlank() }?.let { coords ->
+                                                    Text(
+                                                        text = coords,
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = FontFamily.Monospace
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -541,83 +646,85 @@ fun TaskAgentLiveCard(
                             }
                         }
                     }
-                }
-            }
 
-            // Action Controls (all touch targets >= 48dp)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenBrowser,
-                    modifier = Modifier
-                        .weight(1f)
-                        .minimumInteractiveComponentSize()
-                        .testTag("task_card_open_browser_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.OpenInBrowser,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (taskState.isPaused) {
-                            stringResource(R.string.task_action_open_login)
-                        } else {
-                            stringResource(R.string.task_action_open_browser)
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    // Action Controls (all touch targets >= 48dp)
+                    if (!taskState.isAwaitingConfirmation) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButton(
+                                onClick = onOpenBrowser,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("task_card_open_browser_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (taskState.isPaused) {
+                                        stringResource(R.string.task_action_open_login)
+                                    } else {
+                                        stringResource(R.string.task_action_open_browser)
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
 
-                if (taskState.isPaused) {
-                    Button(
-                        onClick = onResume,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("task_card_resume_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.task_action_resume))
-                    }
-                } else if (taskState.isRunning) {
-                    OutlinedButton(
-                        onClick = onPauseAndTakeOver,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("task_card_pause_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Pause,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.task_action_take_over))
-                    }
-                }
+                            if (taskState.isPaused) {
+                                Button(
+                                    onClick = onResume,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_card_resume_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.task_action_resume))
+                                }
+                            } else if (taskState.isRunning) {
+                                OutlinedButton(
+                                    onClick = onPauseAndTakeOver,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_card_pause_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.task_action_take_over))
+                                }
+                            }
 
-                if (taskState.isRunning || taskState.isPaused) {
-                    IconButton(
-                        onClick = onStop,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("task_card_stop_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = stringResource(R.string.cd_stop),
-                            tint = MaterialTheme.colorScheme.error
-                        )
+                            if (taskState.isRunning || taskState.needsUserAttention) {
+                                IconButton(
+                                    onClick = onStop,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("task_card_stop_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Stop,
+                                        contentDescription = stringResource(R.string.cd_stop),
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -630,6 +737,9 @@ private fun decodeBase64ImageBitmap(base64: String?): ImageBitmap? {
     return runCatching {
         val clean = base64.substringAfter(",")
         val bytes = Base64.decode(clean, Base64.DEFAULT)
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
     }.getOrNull()
 }

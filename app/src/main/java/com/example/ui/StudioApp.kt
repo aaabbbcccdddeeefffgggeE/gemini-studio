@@ -252,6 +252,8 @@ fun StudioApp(
                         onUrlOrTitleChanged = viewModel::onTaskBrowserUrlOrTitleChanged,
                         onPauseAgent = viewModel::pauseTaskAgent,
                         onResumeAgent = viewModel::resumeTaskAgent,
+                        onConfirmPendingAction = viewModel::confirmPendingTaskAction,
+                        onCancelPendingAction = viewModel::cancelPendingTaskAction,
                         onStopAgent = viewModel::stopTaskAgent,
                         onCloseOverlay = viewModel::closeTaskBrowser,
                         onShowMessage = ::showMessage
@@ -264,7 +266,7 @@ fun StudioApp(
                     (uiState.preferences.taskModeEnabled ||
                         uiState.taskAgentState.hasActiveBrowserSession ||
                         uiState.taskAgentState.isRunning ||
-                        uiState.taskAgentState.isPaused)
+                        uiState.taskAgentState.needsUserAttention)
                 ) {
                     TaskPlaygroundPoolHost(
                         poolController = viewModel.taskPoolController,
@@ -333,9 +335,11 @@ fun StudioApp(
                             onApplyStarterPrompt = viewModel::applyStarterPrompt,
                             onSelectSession = viewModel::selectChatSession,
                             onDeleteSession = viewModel::deleteChatSession,
-                            onImportHistoryRaw = viewModel::importAllStoriesOrHistory,
-                            onImportFromWebStudio = {
-                                viewModel.importFromWebStudio { imported ->
+                            onImportHistoryRaw = { raw, title, rawMode ->
+                                viewModel.importAllStoriesOrHistory(raw, title, rawMode = rawMode)
+                            },
+                            onImportFromWebStudio = { rawMode ->
+                                viewModel.importFromWebStudio(rawMode = rawMode) { imported ->
                                     if (imported != null) {
                                         showMessage(
                                             context.getString(
@@ -364,6 +368,9 @@ fun StudioApp(
                             onOpenTaskBrowser = viewModel::openTaskBrowser,
                             onPauseTaskAgent = viewModel::pauseTaskAgent,
                             onResumeTaskAgent = viewModel::resumeTaskAgent,
+                            onConfirmPendingTaskAction = viewModel::confirmPendingTaskAction,
+                            onCancelPendingTaskAction = viewModel::cancelPendingTaskAction,
+                            onToggleTaskCardMinimized = viewModel::toggleTaskCardMinimized,
                             onStopTaskAgent = viewModel::stopTaskAgent,
                             onDismissTaskCard = viewModel::dismissTaskCard
                         )

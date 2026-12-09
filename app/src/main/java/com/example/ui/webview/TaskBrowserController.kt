@@ -49,6 +49,11 @@ class TaskBrowserController {
     @Volatile
     private var suppressNextAbortError: Boolean = false
 
+    @Volatile
+    private var lastLiveCaptureMs: Long = 0L
+
+    var onLiveScreenshotCaptured: ((url: String, title: String, base64: String) -> Unit)? = null
+
     private var currentAttemptId: Long = 0L
     private var currentAttemptUrl: String = ""
     private var currentAttemptHasFallback: Boolean = false
@@ -165,6 +170,9 @@ class TaskBrowserController {
             TaskNetworkRouter.updateStatusLabel(
                 if (currentState.mode == TaskRouteMode.DIRECT) "Открыто без VPN" else null
             )
+        }
+        if (clean.startsWith("http")) {
+            triggerLivePreviewCapture(force = false)
         }
     }
 
@@ -447,40 +455,53 @@ class TaskBrowserController {
         }
     }
 
-    suspend fun captureScreenshotBase64(maxWidthPx: Int = 900, quality: Int = 72): String? {
-        val rawBitmap = withContext(Dispatchers.Main) {
+    fun triggerLivePreviewCapture(force: Boolean = false) {
+        if (onLiveScreenshotCaptured == null) return
+        val now = SystemClock.uptimeMillis()
+        if (!force && now - lastLiveCaptureMs < 900L) return
+        lastLiveCaptureMs = now
+        controllerScope.launch {
+            if (force) delay(120L) else delay(220L)
+            val wv = webViewRef?.get() ?: return@launch
+            val currentUrl = wv.url?.takeIf { it.startsWith("http") && !isErrorUrl(it) }
+                ?: currentAttemptUrl.takeIf { it.startsWith("http") && !isErrorUrl(it) }
+                ?: return@launch
+            val currentTitle = wv.title.orEmpty()
+            val shot = captureScreenshotBase64() ?: return@launch
+            onLiveScreenshotCaptured?.invoke(currentUrl, currentTitle, shot)
+        }
+    }
+
+    suspend fun captureScreenshotBase64(maxWidthPx: Int = 720, quality: Int = 76): String? {
+        val scaledBitmap = withContext(Dispatchers.Main) {
             val wv = webViewRef?.get() ?: return@withContext null
             val w = wv.width
             val h = wv.height
             if (w <= 8 || h <= 8) return@withContext null
             runCatching {
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val scale = (maxWidthPx.toFloat() / w.toFloat()).coerceAtMost(1f)
+                val targetW = (w * scale).toInt().coerceAtLeast(1)
+                val targetH = (h * scale).toInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
                 val canvas = Canvas(bmp)
+                if (scale < 0.999f) {
+                    canvas.scale(scale, scale)
+                }
                 wv.draw(canvas)
                 bmp
             }.getOrNull()
         } ?: return null
 
         return withContext(Dispatchers.Default) {
-            var workingBitmap = rawBitmap
             try {
-                if (rawBitmap.width > maxWidthPx) {
-                    val ratio = maxWidthPx.toFloat() / rawBitmap.width.toFloat()
-                    val scaledHeight = (rawBitmap.height * ratio).toInt().coerceAtLeast(1)
-                    val scaled = Bitmap.createScaledBitmap(rawBitmap, maxWidthPx, scaledHeight, true)
-                    if (scaled != rawBitmap) {
-                        rawBitmap.recycle()
-                        workingBitmap = scaled
-                    }
-                }
                 val out = ByteArrayOutputStream()
-                workingBitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
                 Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
             } catch (_: Throwable) {
                 null
             } finally {
-                if (!workingBitmap.isRecycled) {
-                    workingBitmap.recycle()
+                if (!scaledBitmap.isRecycled) {
+                    scaledBitmap.recycle()
                 }
             }
         }
@@ -749,6 +770,8 @@ class TaskBrowserController {
             }
 
             else -> "Пропустил неизвестное действие (${action.action})"
+        }.also {
+            triggerLivePreviewCapture(force = true)
         }
     }
 

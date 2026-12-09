@@ -8,9 +8,13 @@ import com.example.data.GeminiApiClient
 import com.example.data.GeminiHttpResult
 import com.example.data.GeminiStreamEvent
 import com.example.data.TaskAgentProtocol
+import com.example.model.BrowserActionResponse
 import com.example.model.ChatAttachment
 import com.example.model.ChatRole
+import com.example.model.DomElementInfo
+import com.example.model.DomSnapshot
 import com.example.model.PoolSlotStatus
+import com.example.model.SectionKind
 import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
@@ -108,9 +112,14 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `catalog keeps api key section, removes arena_platform and web chat from sections, and exposes gemini 4 and 3_8 live models`() {
+    fun `catalog exposes new_chat section and api key section, excludes arena_platform, and exposes gemini 4 and 3_8 live models`() {
         assertTrue(StudioCatalog.sections.any { it.id == "apikey" && it.url == StudioCatalog.API_KEY_URL })
-        assertTrue(StudioCatalog.sections.none { it.id == "new_chat" || it.id == "arena_web" || it.id == "arena_platform" })
+        val chatSection = StudioCatalog.sections.firstOrNull { it.id == "new_chat" }
+        assertNotNull(chatSection)
+        assertEquals("Чат", chatSection!!.title)
+        assertEquals(SectionKind.NEW_CHAT, chatSection.kind)
+        assertEquals("https://aistudio.google.com/prompts/new_chat", chatSection.url)
+        assertTrue(StudioCatalog.sections.none { it.id == "arena_web" || it.id == "arena_platform" })
         assertEquals(listOf(StudioTab.STUDIO, StudioTab.SECTIONS, StudioTab.PROMPTS, StudioTab.TOOLS), StudioTab.entries)
         assertEquals(listOf("Gemini", "AI Studio", "Arena AI"), StudioWorkspaceMode.entries.map { it.label })
         assertTrue(StudioCatalog.geminiModels.isNotEmpty())
@@ -1226,6 +1235,150 @@ class ExampleRobolectricTest {
         controller.toggleRouteModeAndReload("school.mos.ru")
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertEquals(TaskRouteMode.VPN, controller.routeState.value.mode)
+    }
+
+    @Test
+    fun `taskAgentProtocol recovers truncated JSON without leaking raw JSON into finalAnswer`() {
+        val truncatedReview = """
+            "nextSubgoal": "Перейди на https://school.mos.ru/ (
+            "reason": null,
+        """.trimIndent()
+        val review = TaskAgentProtocol.parseCommanderReview(truncatedReview)
+        assertEquals("continue", review.status)
+        assertNull(review.finalAnswer)
+        assertTrue(TaskAgentProtocol.looksLikeRawJson(truncatedReview))
+        assertTrue(TaskAgentProtocol.looksLikeIncompleteJson("""{"status": "continue", "nextSubgoal": "Открыть"""))
+
+        val truncatedAction = """{"thought": "Пытаюсь нажать на ссылку", "extra": "abc"""
+        val parsedAction = TaskAgentProtocol.parseBrowserAction(truncatedAction)
+        assertEquals("malformed_retry", parsedAction.action)
+    }
+
+    @Test
+    fun `taskAgentProtocol detectSensitivePurchaseAction intercepts payment and order buttons while allowing safe clicks`() {
+        val snapshot = DomSnapshot(
+            url = "https://shop.example.ru/checkout",
+            title = "Оформление заказа",
+            elements = listOf(
+                DomElementInfo(0, "button", "button", "submit", "Оплатить заказ 1490 ₽", "", "", 500, 750),
+                DomElementInfo(1, "button", "button", "button", "Домашние задания", "", "", 300, 200),
+                DomElementInfo(2, "button", "button", "submit", "Place Order", "", "", 500, 820)
+            )
+        )
+
+        val payClick = BrowserActionResponse(thought = "Нажимаю оплату", action = "click", elementId = 0)
+        val interceptedPay = TaskAgentProtocol.detectSensitivePurchaseAction(payClick, snapshot)
+        assertNotNull(interceptedPay)
+        assertEquals("Оплатить заказ 1490 ₽", interceptedPay!!.pendingAction.let { snapshot.elements[0].label })
+
+        val placeOrderClick = BrowserActionResponse(thought = "Submitting", action = "click", elementId = 2)
+        assertNotNull(TaskAgentProtocol.detectSensitivePurchaseAction(placeOrderClick, snapshot))
+
+        val explicitConfirm = BrowserActionResponse(
+            thought = "Нужно подтвердить покупку",
+            action = "confirm_action",
+            elementId = 0,
+            confirmationTitle = "Оплата курса",
+            confirmationDetails = "Списание 1490 ₽"
+        )
+        val interceptedExplicit = TaskAgentProtocol.detectSensitivePurchaseAction(explicitConfirm, snapshot)
+        assertNotNull(interceptedExplicit)
+        assertEquals("click", interceptedExplicit!!.pendingAction.action)
+        assertEquals("Оплата курса", interceptedExplicit.title)
+
+        val safeClick = BrowserActionResponse(thought = "Открываю раздел ДЗ", action = "click", elementId = 1)
+        assertNull(TaskAgentProtocol.detectSensitivePurchaseAction(safeClick, snapshot))
+    }
+
+    @Test
+    fun `viewModel toggles task card minimized state and resets cleanly on new chat`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        assertFalse(vm.uiState.value.taskAgentState.isCardMinimized)
+        vm.toggleTaskCardMinimized()
+        assertTrue(vm.uiState.value.taskAgentState.isCardMinimized)
+        vm.toggleTaskCardMinimized()
+        assertFalse(vm.uiState.value.taskAgentState.isCardMinimized)
+
+        vm.toggleTaskCardMinimized()
+        assertTrue(vm.uiState.value.taskAgentState.isCardMinimized)
+        vm.startNewChat()
+        assertFalse(vm.uiState.value.taskAgentState.isCardMinimized)
+        assertNull(vm.uiState.value.taskAgentState.pendingConfirmation)
+    }
+
+    @Test
+    fun `rawMode import preserves raw text, leading preamble, and unrecognized json verbatim`() {
+        val rawStory = """
+            Предисловие без префикса роли
+            11:34 AM
+            User: Проверь raw JSON: {"foo":"bar"}
+            Model:
+            14:02
+            run `npm run dev`
+            ```json
+            {"raw": true}
+            ```
+        """.trimIndent()
+
+        val importedRaw = ChatHistoryImporter.parseAll(
+            rawContent = rawStory,
+            preferredTitle = "Raw диалог",
+            fallbackModelId = "gemini-4-hydrogen",
+            rawMode = true
+        )
+        assertEquals(1, importedRaw.size)
+        val messages = importedRaw.first().session.messages
+        assertEquals(3, messages.size)
+        assertEquals(ChatRole.USER, messages[0].role)
+        assertTrue(messages[0].text.contains("Предисловие без префикса роли"))
+        assertTrue(messages[0].text.contains("11:34 AM"))
+        assertEquals(ChatRole.USER, messages[1].role)
+        assertTrue(messages[1].text.contains("{\"foo\":\"bar\"}"))
+        assertEquals(ChatRole.MODEL, messages[2].role)
+        assertTrue(messages[2].text.contains("14:02"))
+        assertTrue(messages[2].text.contains("run `npm run dev`"))
+
+        val unrecognizedJson = """{"custom_payload": [1, 2, 3], "mode": "raw"}"""
+        assertTrue(ChatHistoryImporter.parseAll(unrecognizedJson, rawMode = false).isEmpty())
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        val rawSessions = vm.importAllStoriesOrHistory(
+            rawContent = unrecognizedJson,
+            preferredTitle = "Сырой JSON",
+            rawMode = true
+        )
+        assertEquals(1, rawSessions.size)
+        assertEquals(1, rawSessions.first().messages.size)
+        assertEquals(unrecognizedJson, rawSessions.first().messages.first().text)
+    }
+
+    @Test
+    fun `switching to web studio or opening ai studio url strips temporary chat parameter`() {
+        assertEquals(
+            "https://aistudio.google.com/prompts/new_chat",
+            PlaygroundWebBridge.stripTemporaryChatParam("https://aistudio.google.com/prompts/new_chat?temporary=true")
+        )
+        assertEquals(
+            "https://aistudio.google.com/prompts/123?model=gemini-4-hydrogen",
+            PlaygroundWebBridge.stripTemporaryChatParam("https://aistudio.google.com/prompts/123?temporary=true&model=gemini-4-hydrogen")
+        )
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        vm.switchWorkspaceMode(
+            StudioWorkspaceMode.WEB_STUDIO,
+            "https://aistudio.google.com/prompts/new_chat?temporary=true"
+        )
+        assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("https://aistudio.google.com/prompts/new_chat", vm.uiState.value.currentUrl)
+
+        vm.openUrl("https://aistudio.google.com/prompts/abc?temporary=true&usp=sharing")
+        assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("https://aistudio.google.com/prompts/abc?usp=sharing", vm.uiState.value.currentUrl)
     }
 }
 

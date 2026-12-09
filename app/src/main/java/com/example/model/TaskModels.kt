@@ -7,6 +7,7 @@ enum class TaskAgentPhase {
     REVIEWING,
     PAUSED_FOR_HUMAN,
     PAUSED_BY_USER,
+    AWAITING_CONFIRMATION,
     COMPLETED,
     ERROR
 }
@@ -72,6 +73,15 @@ data class TaskStepLog(
     val coordinatesText: String? = null
 )
 
+data class PendingCriticalAction(
+    val title: String,
+    val description: String,
+    val actionType: String = "payment_or_order",
+    val detailsSummary: String = "",
+    val pendingAction: BrowserActionResponse,
+    val snapshot: DomSnapshot
+)
+
 data class TaskAgentState(
     val phase: TaskAgentPhase = TaskAgentPhase.IDLE,
     val goal: String = "",
@@ -93,7 +103,9 @@ data class TaskAgentState(
     val plannerChatUrl: String? = null,
     val poolState: TaskPoolState = TaskPoolState(),
     val latestScreenshotBase64: String? = null,
-    val lastActionSummary: String? = null
+    val lastActionSummary: String? = null,
+    val isCardMinimized: Boolean = false,
+    val pendingConfirmation: PendingCriticalAction? = null
 ) {
     val isRunning: Boolean
         get() = phase == TaskAgentPhase.PLANNING ||
@@ -103,6 +115,12 @@ data class TaskAgentState(
     val isPaused: Boolean
         get() = phase == TaskAgentPhase.PAUSED_FOR_HUMAN ||
             phase == TaskAgentPhase.PAUSED_BY_USER
+
+    val isAwaitingConfirmation: Boolean
+        get() = phase == TaskAgentPhase.AWAITING_CONFIRMATION
+
+    val needsUserAttention: Boolean
+        get() = isPaused || isAwaitingConfirmation
 }
 
 data class DomElementInfo(
@@ -175,7 +193,9 @@ data class BrowserActionResponse(
     val direction: String = "down",
     val seconds: Int = 2,
     val reason: String? = null,
-    val result: String? = null
+    val result: String? = null,
+    val confirmationTitle: String? = null,
+    val confirmationDetails: String? = null
 )
 
 data class CommanderReviewResponse(
