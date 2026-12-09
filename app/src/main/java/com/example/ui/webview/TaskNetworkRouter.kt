@@ -354,6 +354,15 @@ object TaskNetworkRouter {
         return url.openConnection() as HttpURLConnection
     }
 
+    fun openConnectionDirect(url: URL): HttpURLConnection {
+        val physical = cachedPhysicalNetwork ?: requestedPhysicalNetwork
+        if (physical != null) {
+            val bound = runCatching { physical.openConnection(url) as? HttpURLConnection }.getOrNull()
+            if (bound != null) return bound
+        }
+        return url.openConnection() as HttpURLConnection
+    }
+
     fun createVpnSocketFactoryOrNull(): SocketFactory? {
         if (!isDirectBypassActive || isDirectSuspendedForPlayground) return null
         val vpn = cachedVpnNetwork ?: return null

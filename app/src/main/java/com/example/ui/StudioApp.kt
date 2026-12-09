@@ -331,6 +331,9 @@ fun StudioApp(
                             },
                             onSaveSystemInstruction = viewModel::setCustomSystemInstruction,
                             onAddAttachments = viewModel::addAttachments,
+                            onAttachMediaUris = { uris ->
+                                viewModel.attachMediaUris(uris, onMessage = ::showMessage)
+                            },
                             onRemoveAttachment = viewModel::removeAttachment,
                             onApplyStarterPrompt = viewModel::applyStarterPrompt,
                             onSelectSession = viewModel::selectChatSession,

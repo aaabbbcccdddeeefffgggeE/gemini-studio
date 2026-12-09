@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -103,6 +105,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.export.ExportedDocument
+import com.example.model.AttachmentUploadStatus
 import com.example.model.ChatAttachment
 import com.example.model.ChatAttachmentMeta
 import com.example.model.ChatMessage
@@ -179,6 +182,7 @@ fun GeminiChatScreen(
     onSaveApiKey: (String) -> Unit,
     onSaveSystemInstruction: (String) -> Unit,
     onAddAttachments: (List<ChatAttachment>) -> Unit,
+    onAttachMediaUris: (List<Uri>) -> Unit = {},
     onRemoveAttachment: (Int) -> Unit,
     onApplyStarterPrompt: (prompt: String) -> Unit,
     onSelectSession: (String) -> Unit,
@@ -266,24 +270,7 @@ fun GeminiChatScreen(
         contract = ActivityResultContracts.PickMultipleVisualMedia(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
     ) { uris ->
         if (uris.isNotEmpty()) {
-            scope.launch {
-                val loaded = uris.mapNotNull { uri ->
-                    MediaAttachmentHelper.readAttachmentFromUri(context, uri)
-                }
-                if (loaded.isEmpty()) {
-                    onShowMessage(context.getString(R.string.msg_attachment_error))
-                } else {
-                    val remaining = StudioCatalog.MAX_MEDIA_ATTACHMENTS - pendingAttachments.size
-                    if (remaining <= 0) {
-                        onShowMessage(context.getString(R.string.msg_media_limit_reached))
-                    } else {
-                        if (loaded.size > remaining) {
-                            onShowMessage(context.getString(R.string.msg_media_limit_reached))
-                        }
-                        onAddAttachments(loaded.take(remaining))
-                    }
-                }
-            }
+            onAttachMediaUris(uris)
         }
     }
 
@@ -291,18 +278,7 @@ fun GeminiChatScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                if (pendingAttachments.size >= StudioCatalog.MAX_MEDIA_ATTACHMENTS) {
-                    onShowMessage(context.getString(R.string.msg_media_limit_reached))
-                    return@launch
-                }
-                val att = MediaAttachmentHelper.readAttachmentFromUri(context, uri)
-                if (att != null) {
-                    onAddAttachments(listOf(att))
-                } else {
-                    onShowMessage(context.getString(R.string.msg_attachment_error))
-                }
-            }
+            onAttachMediaUris(listOf(uri))
         }
     }
 
@@ -845,15 +821,43 @@ fun GeminiChatScreen(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Up to 10 pending media/file attachments with clickable image preview
+                        // Up to 10 pending media/file attachments with clickable image preview & live upload progress
                         AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "Вложения: ${pendingAttachments.size}/${StudioCatalog.MAX_MEDIA_ATTACHMENTS}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 2.dp)
-                                )
+                            val isAnyLoading = pendingAttachments.any {
+                                it.uploadStatus == AttachmentUploadStatus.PREPARING ||
+                                    it.uploadStatus == AttachmentUploadStatus.UPLOADING
+                            }
+                            val allReady = pendingAttachments.isNotEmpty() &&
+                                pendingAttachments.all { it.uploadStatus == AttachmentUploadStatus.READY }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .padding(horizontal = 2.dp)
+                                        .testTag("attachments_upload_banner")
+                                ) {
+                                    if (isAnyLoading) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.8.dp
+                                        )
+                                    }
+                                    val bannerSuffix = when {
+                                        isAnyLoading -> " · ${stringResource(R.string.attachments_uploading_banner)}"
+                                        allReady && usePlaygroundBridge -> " · ${stringResource(R.string.attachments_ready_banner)}"
+                                        else -> ""
+                                    }
+                                    Text(
+                                        text = "Вложения: ${pendingAttachments.size}/${StudioCatalog.MAX_MEDIA_ATTACHMENTS}$bannerSuffix",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isAnyLoading) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -863,6 +867,7 @@ fun GeminiChatScreen(
                                     pendingAttachments.forEachIndexed { index, att ->
                                         ComposerAttachmentChip(
                                             attachment = att,
+                                            showUploadState = usePlaygroundBridge || att.uploadStatus != AttachmentUploadStatus.READY,
                                             onClickImage = {
                                                 previewImagePayload = PreviewImagePayload(
                                                     title = att.fileName,
@@ -1296,6 +1301,7 @@ fun GeminiChatScreen(
 @Composable
 private fun ComposerAttachmentChip(
     attachment: ChatAttachment,
+    showUploadState: Boolean,
     onClickImage: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -1304,36 +1310,54 @@ private fun ComposerAttachmentChip(
         base64Data = attachment.base64Data,
         isVideo = attachment.isVideo
     )
+    val isUploading = attachment.uploadStatus == AttachmentUploadStatus.PREPARING ||
+        attachment.uploadStatus == AttachmentUploadStatus.UPLOADING
+    val isError = attachment.uploadStatus == AttachmentUploadStatus.ERROR
+
+    val statusLabel = when (attachment.uploadStatus) {
+        AttachmentUploadStatus.PREPARING -> stringResource(R.string.attachment_status_preparing)
+        AttachmentUploadStatus.UPLOADING -> stringResource(R.string.attachment_status_uploading)
+        AttachmentUploadStatus.READY -> if (showUploadState) stringResource(R.string.attachment_status_ready) else ""
+        AttachmentUploadStatus.ERROR -> attachment.uploadError?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.attachment_status_error)
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
+        color = if (isError) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        modifier = Modifier.testTag("attachment_chip_${attachment.id}")
     ) {
         Row(
-            modifier = Modifier.padding(6.dp),
+            modifier = Modifier.padding(start = 6.dp, top = 5.dp, bottom = 5.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            when {
-                attachment.isImage && thumb != null -> {
-                    Image(
-                        bitmap = thumb,
-                        contentDescription = attachment.fileName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .clickable(onClick = onClickImage)
-                    )
-                }
-                attachment.isVideo -> {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .then(
+                        if (attachment.isImage && thumb != null && !isUploading) {
+                            Modifier.clickable(onClick = onClickImage)
+                        } else Modifier
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    attachment.isImage && thumb != null -> {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = attachment.fileName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    attachment.isVideo -> {
                         if (thumb != null) {
                             Image(
                                 bitmap = thumb,
@@ -1342,47 +1366,100 @@ private fun ComposerAttachmentChip(
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
+                        if (!isUploading) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayCircle,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    attachment.isAudio -> {
                         Icon(
-                            imageVector = Icons.Rounded.PlayCircle,
+                            imageVector = Icons.Rounded.GraphicEq,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Rounded.AttachFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-                attachment.isAudio -> {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+
+                if (isUploading) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                    }
+                } else if (isError) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.72f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = statusLabel,
+                            tint = MaterialTheme.colorScheme.onError,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
-                else -> {
-                    Icon(
-                        imageVector = Icons.Rounded.AttachFile,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
+            }
+
+            Column(
+                modifier = Modifier.widthIn(max = 110.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = attachment.fileName,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (statusLabel.isNotBlank()) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            isError -> MaterialTheme.colorScheme.error
+                            isUploading -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.secondary
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("attachment_chip_status_${attachment.id}")
                     )
                 }
             }
 
-            Text(
-                text = attachment.fileName,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 100.dp)
-            )
             IconButton(
                 onClick = onRemove,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(28.dp)
+                    .testTag("attachment_remove_${attachment.id}")
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = stringResource(R.string.action_close),
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(15.dp)
                 )
             }
         }
@@ -1766,14 +1843,26 @@ private fun ModelMessageBlock(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.testTag("model_status_notice")
                 ) {
-                    Text(
-                        text = statusNotice,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (message.isStreaming) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                        Text(
+                            text = statusNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
             }
 

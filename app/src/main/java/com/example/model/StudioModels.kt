@@ -102,6 +102,13 @@ data class GeminiModelOption(
     val supportsXHighThinking: Boolean = false
 )
 
+enum class AttachmentUploadStatus {
+    PREPARING,
+    UPLOADING,
+    READY,
+    ERROR
+}
+
 data class ChatAttachment(
     val fileName: String,
     val mimeType: String,
@@ -110,7 +117,10 @@ data class ChatAttachment(
     val isVideo: Boolean = false,
     val isAudio: Boolean = false,
     val localPath: String? = null,
-    val sizeBytes: Long = 0L
+    val sizeBytes: Long = 0L,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val uploadStatus: AttachmentUploadStatus = AttachmentUploadStatus.READY,
+    val uploadError: String? = null
 ) {
     val isVisualMedia: Boolean
         get() = isImage || isVideo

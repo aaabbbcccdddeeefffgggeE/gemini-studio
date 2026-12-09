@@ -182,13 +182,45 @@ class StudioWebViewController {
         PlaygroundWebBridge.openUrl(webView, url)
     }
 
-    suspend fun sendPromptToPlayground(config: PlaygroundSendConfig): PlaygroundSendResult {
+    suspend fun sendPromptToPlayground(
+        config: PlaygroundSendConfig,
+        onStatusNotice: ((String) -> Unit)? = null
+    ): PlaygroundSendResult {
         val webView = webViewRef?.get() ?: return PlaygroundSendResult(
             sent = false,
             status = "NO_WEBVIEW",
             message = "Браузер AI Studio ещё запускается."
         )
-        return PlaygroundWebBridge.sendPrompt(webView, config)
+        return PlaygroundWebBridge.sendPrompt(webView, config, onStatusNotice = onStatusNotice)
+    }
+
+    suspend fun inspectPlaygroundToolsAvailability(config: PlaygroundSendConfig): PlaygroundToolsStatus {
+        val webView = webViewRef?.get() ?: return PlaygroundToolsStatus()
+        return PlaygroundWebBridge.inspectToolsAvailability(webView, config)
+    }
+
+    suspend fun attachPlaygroundFilesAndWait(
+        attachments: List<com.example.model.ChatAttachment>,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): Boolean {
+        val webView = webViewRef?.get() ?: return false
+        return PlaygroundWebBridge.attachFilesAndWait(
+            webView = webView,
+            attachments = attachments,
+            timeoutMs = timeoutMs,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun inspectPlaygroundAttachmentUploadState(): PlaygroundUploadProbe {
+        val webView = webViewRef?.get() ?: return PlaygroundUploadProbe()
+        return PlaygroundWebBridge.inspectAttachmentUploadState(webView)
+    }
+
+    suspend fun clearPlaygroundComposerAttachments() {
+        val webView = webViewRef?.get() ?: return
+        PlaygroundWebBridge.clearComposerAttachments(webView)
     }
 
     suspend fun pollPlaygroundTurn(beforeTurnCount: Int): PlaygroundPollSnapshot {

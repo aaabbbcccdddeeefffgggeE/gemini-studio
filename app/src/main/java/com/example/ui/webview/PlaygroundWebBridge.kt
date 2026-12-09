@@ -28,9 +28,23 @@ data class PlaygroundReadiness(
     val turnCount: Int = 0
 )
 
+data class PlaygroundToolsStatus(
+    val googleSearchApplied: Boolean = false,
+    val urlContextApplied: Boolean = false,
+    val codeExecutionApplied: Boolean = false
+)
+
+data class PlaygroundUploadProbe(
+    val status: String = "EMPTY",
+    val chipCount: Int = 0,
+    val spinnerCount: Int = 0,
+    val runEnabled: Boolean = false
+)
+
 data class PlaygroundSendConfig(
     val promptText: String,
     val attachments: List<ChatAttachment> = emptyList(),
+    val attachmentsAlreadyUploaded: Boolean = false,
     val modelLabel: String = "4 Hydrogen",
     val thinkingLevel: ThinkingLevel = ThinkingLevel.HIGH,
     val systemInstruction: String = "",
@@ -47,7 +61,8 @@ data class PlaygroundSendResult(
     val sent: Boolean,
     val status: String,
     val beforeTurnCount: Int = 0,
-    val message: String? = null
+    val message: String? = null,
+    val toolsStatus: PlaygroundToolsStatus = PlaygroundToolsStatus()
 )
 
 data class PlaygroundPollSnapshot(
@@ -58,7 +73,8 @@ data class PlaygroundPollSnapshot(
     val errorText: String? = null,
     val turnCount: Int = 0,
     val chatUrl: String = "",
-    val sources: List<GroundingSource> = emptyList()
+    val sources: List<GroundingSource> = emptyList(),
+    val searchQueries: List<String> = emptyList()
 )
 
 object PlaygroundWebBridge {
@@ -218,18 +234,24 @@ object PlaygroundWebBridge {
         }
     }
 
-    private suspend fun applyPlaygroundSettings(webView: WebView, config: PlaygroundSendConfig) {
+    private suspend fun applyPlaygroundSettings(
+        webView: WebView,
+        config: PlaygroundSendConfig
+    ): PlaygroundToolsStatus {
         val sysJson = JSONObject.quote(config.systemInstruction)
         val modelJson = JSONObject.quote(config.modelLabel)
         val thinkingLabelJson = JSONObject.quote(config.thinkingLevel.label)
         val useStructured = config.structuredOutputEnabled && config.useNativeStructuredOutputUi
+        val wantSearch = !useStructured && config.googleSearchEnabled
+        val wantUrlContext = !useStructured && config.urlContextEnabled
+        val wantCodeExec = !useStructured && config.codeExecutionEnabled
         val sanitizedSchema = config.structuredOutputSchemaJson.trim()
             .replace(Regex(",\\s*\"nullable\"\\s*:\\s*(true|false)", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\"nullable\"\\s*:\\s*(true|false)\\s*,?", RegexOption.IGNORE_CASE), "")
         val schemaJson = JSONObject.quote(sanitizedSchema)
         val wantTemp = config.temporaryChat
 
-        // Step A: Ensure temporary toggle matches wantTemp, open Run settings if hidden on mobile
+        // Step A: Ensure temporary toggle matches wantTemp, open Run settings if hidden on mobile, and expand Tools accordion
         val panelState = withContext(Dispatchers.Main) {
             val openScript = """
                 (function() {
@@ -270,6 +292,15 @@ object PlaygroundWebBridge {
                             }
                         }
                     }
+                    var toolsToggles = queryAllDeep(document, 'mat-expansion-panel-header, button[aria-expanded], [role="button"][aria-expanded]');
+                    for (var ti = 0; ti < toolsToggles.length; ti++) {
+                        var tt = toolsToggles[ti];
+                        var tTxt = (tt.innerText || tt.textContent || tt.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if ((tTxt === 'tools' || tTxt.indexOf('tools') === 0 || tTxt.indexOf('инструмент') === 0) &&
+                            tt.getAttribute('aria-expanded') === 'false') {
+                            try { tt.click(); } catch (e) {}
+                        }
+                    }
                     return openedDrawer ? 'OPENED' : 'ALREADY';
                 })();
             """.trimIndent()
@@ -277,10 +308,12 @@ object PlaygroundWebBridge {
         }
 
         if (panelState == "OPENED") {
-            delay(280L)
+            delay(320L)
+        } else {
+            delay(100L)
         }
 
-        // Step B: Configure System Instructions, Thinking Level, and Structured Output toggle
+        // Step B: Configure System Instructions, Thinking Level, Tools (Google Search / URL Context / Code Execution) & Structured Output
         val settingsResult = withContext(Dispatchers.Main) {
             val applyScript = """
                 (function() {
@@ -297,6 +330,17 @@ object PlaygroundWebBridge {
                                 sel.dispatchEvent(new Event('change', { bubbles: true }));
                                 break;
                             }
+                        }
+                    }
+
+                    // Ensure Tools accordion inside drawer is expanded if it just became visible
+                    var toolsToggles = queryAllDeep(document, 'mat-expansion-panel-header, button[aria-expanded], [role="button"][aria-expanded]');
+                    for (var ti = 0; ti < toolsToggles.length; ti++) {
+                        var tt = toolsToggles[ti];
+                        var tTxt = (tt.innerText || tt.textContent || tt.getAttribute('aria-label') || '').trim().toLowerCase();
+                        if ((tTxt === 'tools' || tTxt.indexOf('tools') === 0 || tTxt.indexOf('инструмент') === 0) &&
+                            tt.getAttribute('aria-expanded') === 'false') {
+                            try { tt.click(); } catch (e) {}
                         }
                     }
 
@@ -322,26 +366,57 @@ object PlaygroundWebBridge {
                         trySelectThinking('high');
                     }
 
-                    // Toggle Structured Output switch (and turn off conflicting tools when Structured Output UI switch is ON)
+                    function isSwitchDisabled(sw) {
+                        if (!sw) return true;
+                        if (sw.disabled || sw.getAttribute('aria-disabled') === 'true') return true;
+                        var cls = (sw.className || '').toString().toLowerCase();
+                        return cls.indexOf('disabled') !== -1;
+                    }
+
+                    // Toggle Structured Output & Tools (Grounding with Google Search / URL Context / Code Execution)
                     var needEditSchema = false;
+                    var googleSearchApplied = false;
+                    var urlContextApplied = false;
+                    var codeExecutionApplied = false;
                     var switches = queryAllDeep(document, 'button[role="switch"], [role="switch"]');
                     for (var k = 0; k < switches.length; k++) {
                         var sw = switches[k];
-                        var containerTxt = (sw.parentElement && sw.parentElement.innerText) || '';
-                        var label = (sw.getAttribute('aria-label') || containerTxt).toLowerCase();
-                        var checked = sw.getAttribute('aria-checked') === 'true';
+                        var rowTxt = (sw.closest && sw.closest('div, section, mat-slide-toggle, .tool-item, [class*="setting" i], [class*="toggle" i]'))
+                            ? sw.closest('div, section, mat-slide-toggle, .tool-item, [class*="setting" i], [class*="toggle" i]').innerText
+                            : ((sw.parentElement && sw.parentElement.innerText) || '');
+                        var label = ((sw.getAttribute('aria-label') || '') + ' ' + (rowTxt || '')).toLowerCase();
+                        var checked = sw.getAttribute('aria-checked') === 'true' || sw.getAttribute('aria-pressed') === 'true';
+                        var disabled = isSwitchDisabled(sw);
+
                         if (label.indexOf('structured output') !== -1) {
-                            if (checked !== $useStructured) {
+                            if (!disabled && checked !== $useStructured) {
                                 try { sw.click(); } catch (e) {}
                             }
-                            if ($useStructured) {
+                            if ($useStructured && !disabled) {
                                 needEditSchema = true;
                             }
-                        } else if ($useStructured && checked &&
-                            (label.indexOf('grounding') !== -1 || label.indexOf('google search') !== -1 ||
-                             label.indexOf('code execution') !== -1 || label.indexOf('url context') !== -1 ||
-                             label.indexOf('function calling') !== -1)) {
-                            // AI Studio throws "An internal error has occurred" if Structured Output toggle is mixed with Tools
+                        } else if (label.indexOf('grounding') !== -1 || label.indexOf('google search') !== -1 || label.indexOf('search with google') !== -1) {
+                            if (!disabled) {
+                                if (checked !== $wantSearch) {
+                                    try { sw.click(); checked = !checked; } catch (e) {}
+                                }
+                                if (checked && $wantSearch) googleSearchApplied = true;
+                            }
+                        } else if (label.indexOf('url context') !== -1 || label.indexOf('browse the url') !== -1) {
+                            if (!disabled) {
+                                if (checked !== $wantUrlContext) {
+                                    try { sw.click(); checked = !checked; } catch (e) {}
+                                }
+                                if (checked && $wantUrlContext) urlContextApplied = true;
+                            }
+                        } else if (label.indexOf('code execution') !== -1) {
+                            if (!disabled) {
+                                if (checked !== $wantCodeExec) {
+                                    try { sw.click(); checked = !checked; } catch (e) {}
+                                }
+                                if (checked && $wantCodeExec) codeExecutionApplied = true;
+                            }
+                        } else if ($useStructured && checked && !disabled && label.indexOf('function calling') !== -1) {
                             try { sw.click(); } catch (e) {}
                         }
                     }
@@ -358,7 +433,13 @@ object PlaygroundWebBridge {
                             break;
                         }
                     }
-                    return JSON.stringify({ needEditSchema: needEditSchema, openedModelPicker: openedModelPicker });
+                    return JSON.stringify({
+                        needEditSchema: needEditSchema,
+                        openedModelPicker: openedModelPicker,
+                        googleSearchApplied: googleSearchApplied,
+                        urlContextApplied: urlContextApplied,
+                        codeExecutionApplied: codeExecutionApplied
+                    });
                 })();
             """.trimIndent()
             evaluateJsSuspend(webView, applyScript).orEmpty()
@@ -492,9 +573,287 @@ object PlaygroundWebBridge {
             }
             delay(180L)
         }
+
+        return parseToolsStatusJson(settingsResult)
     }
 
-    suspend fun sendPrompt(webView: WebView, config: PlaygroundSendConfig): PlaygroundSendResult {
+    suspend fun inspectToolsAvailability(
+        webView: WebView,
+        config: PlaygroundSendConfig
+    ): PlaygroundToolsStatus = applyPlaygroundSettings(webView, config)
+
+    suspend fun inspectAttachmentUploadState(webView: WebView): PlaygroundUploadProbe =
+        withContext(Dispatchers.Main) {
+            val raw = evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    $FIND_PROMPT_INPUT_JS
+                    $FIND_RUN_BUTTON_JS
+                    var inp = findPromptInput();
+                    var root = (inp && inp.closest)
+                        ? (inp.closest('ms-prompt-input-wrapper, ms-composer, ms-chunk-editor, footer, form') || inp.parentElement)
+                        : null;
+                    if (!root) {
+                        var wrappers = queryAllDeep(document, 'ms-prompt-input-wrapper, ms-composer, footer');
+                        for (var w = 0; w < wrappers.length; w++) {
+                            if (!wrappers[w].closest || !wrappers[w].closest('ms-chat-turn, ms-system-instructions')) {
+                                root = wrappers[w];
+                                break;
+                            }
+                        }
+                    }
+                    if (!root) root = document;
+
+                    var spinnerNodes = queryAllDeep(
+                        root,
+                        'mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], ' +
+                        '.mdc-circular-progress, .mdc-linear-progress, [aria-busy="true"], [class*="uploading" i]'
+                    );
+                    var spinnerCount = 0;
+                    for (var s = 0; s < spinnerNodes.length; s++) {
+                        var sn = spinnerNodes[s];
+                        if (sn.closest && sn.closest('ms-chat-turn, ms-run-button')) continue;
+                        var sr = sn.getBoundingClientRect();
+                        if (sr.width > 2 && sr.height > 2) spinnerCount++;
+                    }
+
+                    var chipNodes = queryAllDeep(
+                        root,
+                        'img, video, ms-media-thumbnail, ms-image-chunk, ms-video-chunk, ms-audio-chunk, ' +
+                        '[class*="attachment" i], [class*="file-chip" i], [class*="media-chip" i], ' +
+                        'button[aria-label*="Remove" i], button[aria-label*="Delete" i]'
+                    );
+                    var chipCount = 0;
+                    for (var c = 0; c < chipNodes.length; c++) {
+                        var cn = chipNodes[c];
+                        if (cn.closest && cn.closest('ms-chat-turn, ms-run-button, ms-system-instructions')) continue;
+                        if (cn.closest && cn.closest('button[aria-label*="Run" i]')) continue;
+                        var cr = cn.getBoundingClientRect();
+                        if (cr.width > 6 && cr.height > 6) chipCount++;
+                    }
+
+                    var runEnabled = isRunButtonEnabled(findRunButton());
+                    var status = spinnerCount > 0 ? 'UPLOADING' : (chipCount > 0 ? 'READY' : 'EMPTY');
+                    return JSON.stringify({
+                        status: status,
+                        chipCount: chipCount,
+                        spinnerCount: spinnerCount,
+                        runEnabled: runEnabled
+                    });
+                })();
+                """.trimIndent()
+            )
+            parseUploadProbeJson(raw)
+        }
+
+    suspend fun clearComposerAttachments(webView: WebView) {
+        withContext(Dispatchers.Main) {
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    $FIND_PROMPT_INPUT_JS
+                    var inp = findPromptInput();
+                    var root = (inp && inp.closest)
+                        ? (inp.closest('ms-prompt-input-wrapper, ms-composer, ms-chunk-editor, footer, form') || document)
+                        : document;
+                    var btns = queryAllDeep(root, 'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Удалить" i]');
+                    var clicked = 0;
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        if (b.closest && b.closest('ms-chat-turn, ms-system-instructions')) continue;
+                        try { b.click(); clicked++; } catch (e) {}
+                    }
+                    return 'CLEARED:' + clicked;
+                })();
+                """.trimIndent()
+            )
+        }
+    }
+
+    suspend fun attachFilesAndWait(
+        webView: WebView,
+        attachments: List<ChatAttachment>,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): Boolean {
+        if (attachments.isEmpty()) return true
+        val encodedFiles = encodeAttachmentsBase64(attachments)
+        if (encodedFiles.isEmpty()) return false
+
+        // Reset JS upload staging buffer cleanly
+        withContext(Dispatchers.Main) {
+            evaluateJsSuspend(webView, "(function(){ window.__studioUploadItems = []; return 'OK'; })();")
+        }
+
+        // Stream Base64 chunks safely (avoids Android evaluateJavascript Binder size limits on large videos)
+        val chunkSize = 200_000
+        for ((idx, item) in encodedFiles.withIndex()) {
+            val nameJson = JSONObject.quote(item.first)
+            val mimeJson = JSONObject.quote(item.second)
+            val b64 = item.third
+            withContext(Dispatchers.Main) {
+                evaluateJsSuspend(
+                    webView,
+                    "(function(){ window.__studioUploadItems[$idx] = { name: $nameJson, mime: $mimeJson, parts: [] }; return 'INIT'; })();"
+                )
+            }
+            var offset = 0
+            while (offset < b64.length) {
+                val end = minOf(offset + chunkSize, b64.length)
+                val partJson = JSONObject.quote(b64.substring(offset, end))
+                withContext(Dispatchers.Main) {
+                    evaluateJsSuspend(
+                        webView,
+                        "(function(){ if (window.__studioUploadItems[$idx]) window.__studioUploadItems[$idx].parts.push($partJson); return 'CHUNK'; })();"
+                    )
+                }
+                offset = end
+            }
+        }
+
+        val attachStatus = withContext(Dispatchers.Main) {
+            val attachJs = """
+                (function() {
+                    try {
+                        $QUERY_ALL_DEEP_JS
+                        $FIND_PROMPT_INPUT_JS
+                        var items = window.__studioUploadItems || [];
+                        if (!items.length) return 'EMPTY';
+                        var dt = new DataTransfer();
+                        for (var i = 0; i < items.length; i++) {
+                            var it = items[i];
+                            var byteArrays = [];
+                            for (var p = 0; p < it.parts.length; p++) {
+                                var bin = atob(it.parts[p]);
+                                var len = bin.length;
+                                var bytes = new Uint8Array(len);
+                                for (var b = 0; b < len; b++) bytes[b] = bin.charCodeAt(b);
+                                byteArrays.push(bytes);
+                            }
+                            var blob = new Blob(byteArrays, { type: it.mime || 'application/octet-stream' });
+                            var file = new File([blob], it.name || ('file_' + i), { type: it.mime || 'application/octet-stream' });
+                            dt.items.add(file);
+                        }
+                        window.__studioUploadItems = [];
+
+                        var inp = findPromptInput();
+                        var composerRoot = (inp && inp.closest)
+                            ? (inp.closest('ms-prompt-input-wrapper, ms-composer, ms-chunk-editor, footer, form') || inp.parentElement)
+                            : null;
+
+                        var scopedFileInputs = composerRoot ? queryAllDeep(composerRoot, 'input[type="file"]') : [];
+                        var allFileInputs = scopedFileInputs.length > 0
+                            ? scopedFileInputs
+                            : queryAllDeep(document, 'input[type="file"]');
+
+                        for (var f = 0; f < allFileInputs.length; f++) {
+                            var fi = allFileInputs[f];
+                            if (fi.closest && fi.closest('ms-system-instructions, ms-chat-turn')) continue;
+                            try {
+                                fi.files = dt.files;
+                                fi.dispatchEvent(new Event('change', { bubbles: true }));
+                                fi.dispatchEvent(new Event('input', { bubbles: true }));
+                                return 'INPUT_ATTACHED';
+                            } catch (e) {}
+                        }
+
+                        if (inp) {
+                            inp.focus();
+                            try {
+                                var pasteEvt = new ClipboardEvent('paste', {
+                                    bubbles: true,
+                                    cancelable: true,
+                                    clipboardData: dt
+                                });
+                                inp.dispatchEvent(pasteEvt);
+                            } catch (e1) {}
+                            try {
+                                var dropTarget = composerRoot || inp;
+                                var dropEvt = new DragEvent('drop', {
+                                    bubbles: true,
+                                    cancelable: true,
+                                    dataTransfer: dt
+                                });
+                                dropTarget.dispatchEvent(dropEvt);
+                            } catch (e2) {}
+                            return 'PASTED';
+                        }
+                        return 'NO_TARGET';
+                    } catch (e) {
+                        window.__studioUploadItems = [];
+                        return 'ERR:' + e.message;
+                    }
+                })();
+            """.trimIndent()
+            evaluateJsSuspend(webView, attachJs)?.trim('"').orEmpty()
+        }
+
+        if (attachStatus != "INPUT_ATTACHED" && attachStatus != "PASTED") {
+            return false
+        }
+
+        return awaitAttachmentsUploaded(
+            webView = webView,
+            expectedCount = encodedFiles.size,
+            timeoutMs = timeoutMs,
+            onProgress = onProgress
+        )
+    }
+
+    suspend fun awaitAttachmentsUploaded(
+        webView: WebView,
+        expectedCount: Int = 1,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var stableReadyTicks = 0
+        var emptyTicks = 0
+
+        while (System.currentTimeMillis() < deadline) {
+            delay(320L)
+            val probe = inspectAttachmentUploadState(webView)
+            onProgress?.invoke(probe)
+            when {
+                probe.spinnerCount > 0 -> {
+                    stableReadyTicks = 0
+                    emptyTicks = 0
+                }
+                probe.chipCount > 0 -> {
+                    emptyTicks = 0
+                    val enoughChips = probe.chipCount >= expectedCount || expectedCount <= 1
+                    if (enoughChips && (probe.runEnabled || stableReadyTicks >= 2)) {
+                        stableReadyTicks++
+                        if (stableReadyTicks >= 2) {
+                            delay(160L)
+                            return true
+                        }
+                    } else {
+                        stableReadyTicks++
+                    }
+                }
+                else -> {
+                    stableReadyTicks = 0
+                    emptyTicks++
+                    if (emptyTicks >= 16) {
+                        return false
+                    }
+                }
+            }
+        }
+        val finalProbe = inspectAttachmentUploadState(webView)
+        return finalProbe.spinnerCount == 0 && finalProbe.chipCount > 0
+    }
+
+    suspend fun sendPrompt(
+        webView: WebView,
+        config: PlaygroundSendConfig,
+        onStatusNotice: ((String) -> Unit)? = null
+    ): PlaygroundSendResult {
         val beforeReadiness = inspectReadiness(webView)
         if (beforeReadiness.status == PlaygroundStatus.LOGIN_REQUIRED) {
             return PlaygroundSendResult(
@@ -511,90 +870,25 @@ object PlaygroundWebBridge {
             )
         }
 
-        // 1. Apply system instruction, model, thinking level & Structured Output safely
-        applyPlaygroundSettings(webView, config)
+        // 1. Apply system instruction, model, thinking level, Tools & Structured Output safely
+        val toolsStatus = applyPlaygroundSettings(webView, config)
 
-        // 2. Attach images/videos/audio/files into Playground if provided and wait for upload completion
+        // 2. Ensure attachments are uploaded cleanly on Playground before submitting
         if (config.attachments.isNotEmpty()) {
-            val attachmentPayload = buildAttachmentsJsonArray(config.attachments)
-            if (attachmentPayload.length() > 0) {
-                val attachStatus = withContext(Dispatchers.Main) {
-                    val quotedArr = JSONObject.quote(attachmentPayload.toString())
-                    val attachJs = """
-                        (function() {
-                            try {
-                                $QUERY_ALL_DEEP_JS
-                                var items = JSON.parse($quotedArr);
-                                if (!items || !items.length) return 'EMPTY';
-                                var dt = new DataTransfer();
-                                for (var i = 0; i < items.length; i++) {
-                                    var it = items[i];
-                                    var bin = atob(it.base64);
-                                    var bytes = new Uint8Array(bin.length);
-                                    for (var b = 0; b < bin.length; b++) bytes[b] = bin.charCodeAt(b);
-                                    var file = new File([bytes], it.name || ('file_' + i), { type: it.mime || 'image/jpeg' });
-                                    dt.items.add(file);
-                                }
-                                var fileInputs = queryAllDeep(document, 'input[type="file"]');
-                                for (var f = 0; f < fileInputs.length; f++) {
-                                    try {
-                                        fileInputs[f].files = dt.files;
-                                        fileInputs[f].dispatchEvent(new Event('change', { bubbles: true }));
-                                        fileInputs[f].dispatchEvent(new Event('input', { bubbles: true }));
-                                        return 'INPUT_ATTACHED';
-                                    } catch (e) {}
-                                }
-                                var inputs = queryAllDeep(document, '$PROMPT_INPUT_SELECTOR_LIST');
-                                for (var j = 0; j < inputs.length; j++) {
-                                    var inp = inputs[j];
-                                    if (inp.closest && inp.closest('ms-system-instructions, [aria-label*="System instructions" i]')) continue;
-                                    var rect = inp.getBoundingClientRect();
-                                    if (rect.width > 40 && rect.height > 16) {
-                                        inp.focus();
-                                        var pasteEvt = new ClipboardEvent('paste', {
-                                            bubbles: true,
-                                            cancelable: true,
-                                            clipboardData: dt
-                                        });
-                                        inp.dispatchEvent(pasteEvt);
-                                        return 'PASTED';
-                                    }
-                                }
-                                return 'NO_TARGET';
-                            } catch (e) {
-                                return 'ERR:' + e.message;
-                            }
-                        })();
-                    """.trimIndent()
-                    evaluateJsSuspend(webView, attachJs)?.trim('"').orEmpty()
+            val probe = if (config.attachmentsAlreadyUploaded) {
+                inspectAttachmentUploadState(webView)
+            } else {
+                PlaygroundUploadProbe()
+            }
+            when {
+                config.attachmentsAlreadyUploaded && probe.spinnerCount == 0 && probe.chipCount > 0 -> Unit
+                config.attachmentsAlreadyUploaded && probe.spinnerCount > 0 -> {
+                    onStatusNotice?.invoke("Фото и видео ещё загружаются на сайт AI Studio — отправлю автоматически…")
+                    awaitAttachmentsUploaded(webView, config.attachments.size, timeoutMs = 120_000L)
                 }
-                if (attachStatus == "INPUT_ATTACHED" || attachStatus == "PASTED") {
-                    for (waitIdx in 0 until 14) {
-                        delay(260L)
-                        val uploadState = withContext(Dispatchers.Main) {
-                            evaluateJsSuspend(
-                                webView,
-                                """
-                                (function() {
-                                    $QUERY_ALL_DEEP_JS
-                                    var wrappers = queryAllDeep(document, 'ms-prompt-input-wrapper, ms-prompt-chunk, form, footer');
-                                    var scopeRoot = wrappers.length > 0 ? wrappers[0] : document;
-                                    var spinners = queryAllDeep(scopeRoot, 'mat-spinner, mat-progress-spinner, [role="progressbar"]');
-                                    var chips = queryAllDeep(scopeRoot, 'img, ms-media-thumbnail, [class*="attachment" i], [class*="chip" i], button[aria-label*="Remove" i]');
-                                    if (spinners.length > 0) return 'UPLOADING';
-                                    if (chips.length > 0) return 'ATTACHED';
-                                    return 'WAITING';
-                                })();
-                                """.trimIndent()
-                            )?.trim('"').orEmpty()
-                        }
-                        if (uploadState == "ATTACHED" && waitIdx >= 1) {
-                            delay(180L)
-                            break
-                        }
-                    }
-                } else {
-                    delay(480L)
+                else -> {
+                    onStatusNotice?.invoke("Загрузка вложений на сайт AI Studio…")
+                    attachFilesAndWait(webView, config.attachments, timeoutMs = 120_000L)
                 }
             }
         }
@@ -622,15 +916,17 @@ object PlaygroundWebBridge {
                 sent = false,
                 status = "INPUT_NOT_FOUND",
                 beforeTurnCount = fillResult.beforeTurnCount,
-                message = "Не найдено поле ввода в AI Studio Playground."
+                message = "Не найдено поле ввода в AI Studio Playground.",
+                toolsStatus = toolsStatus
             )
         }
         val beforeTurns = fillResult.beforeTurnCount
 
-        // 5. Wait for Angular to enable the Run button (especially after attaching files/text) and click it
+        // 5. Wait for Angular to enable the Run button (allowing extra time if media is still settling) and click it
         var clickedRun = false
-        for (attempt in 0 until 20) {
-            delay(120L)
+        val maxRunAttempts = if (config.attachments.isNotEmpty()) 50 else 24
+        for (attempt in 0 until maxRunAttempts) {
+            delay(if (attempt < 15) 140L else 240L)
             val clickStatusRaw = withContext(Dispatchers.Main) {
                 evaluateJsSuspend(webView, buildTryClickRunScript(beforeTurns, quotedPrompt))
             }
@@ -652,18 +948,21 @@ object PlaygroundWebBridge {
             verifyStatus == "STARTED" || clickedRun -> PlaygroundSendResult(
                 sent = true,
                 status = if (verifyStatus == "STARTED") "SENT" else "SENT_CLICKED",
-                beforeTurnCount = beforeTurns
+                beforeTurnCount = beforeTurns,
+                toolsStatus = toolsStatus
             )
             verifyStatus == "FALLBACK_SENT" -> PlaygroundSendResult(
                 sent = true,
                 status = "SENT_KEY",
-                beforeTurnCount = beforeTurns
+                beforeTurnCount = beforeTurns,
+                toolsStatus = toolsStatus
             )
             else -> PlaygroundSendResult(
                 sent = false,
                 status = "RUN_BUTTON_DISABLED",
                 beforeTurnCount = beforeTurns,
-                message = "Кнопка Run в AI Studio Playground осталась неактивной — проверьте вкладку AI Studio."
+                message = "Кнопка Run в AI Studio Playground осталась неактивной — проверьте вкладку AI Studio.",
+                toolsStatus = toolsStatus
             )
         }
     }
@@ -674,31 +973,52 @@ object PlaygroundWebBridge {
             parsePollSnapshotJson(raw)
         }
 
-    private suspend fun buildAttachmentsJsonArray(attachments: List<ChatAttachment>): JSONArray =
-        withContext(Dispatchers.IO) {
-            val arr = JSONArray()
-            attachments.forEach { att ->
-                val b64 = if (att.base64Data.isNotBlank()) {
-                    att.base64Data
-                } else {
-                    att.localPath?.let { path ->
-                        runCatching {
-                            val bytes = File(path).readBytes()
-                            Base64.encodeToString(bytes, Base64.NO_WRAP)
-                        }.getOrNull()
-                    }.orEmpty()
-                }
-                if (b64.isNotBlank()) {
-                    arr.put(
-                        JSONObject()
-                            .put("name", att.fileName)
-                            .put("mime", att.mimeType)
-                            .put("base64", b64)
-                    )
-                }
+    private suspend fun encodeAttachmentsBase64(
+        attachments: List<ChatAttachment>
+    ): List<Triple<String, String, String>> = withContext(Dispatchers.IO) {
+        attachments.mapNotNull { att ->
+            val b64 = if (att.base64Data.isNotBlank()) {
+                att.base64Data
+            } else {
+                att.localPath?.let { path ->
+                    runCatching {
+                        val file = File(path)
+                        if (!file.exists() || file.length() <= 0L) "" else {
+                            Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                        }
+                    }.getOrNull()
+                }.orEmpty()
             }
-            arr
+            if (b64.isNotBlank()) Triple(att.fileName, att.mimeType, b64) else null
         }
+    }
+
+    private fun parseToolsStatusJson(raw: String): PlaygroundToolsStatus {
+        if (raw.isBlank() || raw == "null") return PlaygroundToolsStatus()
+        return runCatching {
+            val unquoted = JSONTokener(raw).nextValue() as? String ?: raw
+            val obj = JSONObject(unquoted)
+            PlaygroundToolsStatus(
+                googleSearchApplied = obj.optBoolean("googleSearchApplied", false),
+                urlContextApplied = obj.optBoolean("urlContextApplied", false),
+                codeExecutionApplied = obj.optBoolean("codeExecutionApplied", false)
+            )
+        }.getOrDefault(PlaygroundToolsStatus())
+    }
+
+    internal fun parseUploadProbeJson(raw: String?): PlaygroundUploadProbe {
+        if (raw.isNullOrBlank() || raw == "null") return PlaygroundUploadProbe()
+        return runCatching {
+            val unquoted = JSONTokener(raw).nextValue() as? String ?: raw
+            val obj = JSONObject(unquoted)
+            PlaygroundUploadProbe(
+                status = obj.optString("status", "EMPTY"),
+                chipCount = obj.optInt("chipCount", 0),
+                spinnerCount = obj.optInt("spinnerCount", 0),
+                runEnabled = obj.optBoolean("runEnabled", false)
+            )
+        }.getOrDefault(PlaygroundUploadProbe())
+    }
 
     private suspend fun evaluateJsSuspend(webView: WebView, script: String): String? =
         suspendCancellableCoroutine { cont ->
@@ -763,6 +1083,14 @@ object PlaygroundWebBridge {
                     }
                 }
             }
+            val queriesArr = obj.optJSONArray("searchQueries")
+            val searchQueries = mutableListOf<String>()
+            if (queriesArr != null) {
+                for (q in 0 until queriesArr.length()) {
+                    val qTxt = queriesArr.optString(q).trim()
+                    if (qTxt.isNotBlank()) searchQueries += qTxt
+                }
+            }
             PlaygroundPollSnapshot(
                 status = obj.optString("status", "WAITING"),
                 thoughtText = obj.optString("thoughtText"),
@@ -771,7 +1099,8 @@ object PlaygroundWebBridge {
                 errorText = obj.optString("errorText").takeIf { it.isNotBlank() },
                 turnCount = obj.optInt("turnCount", 0),
                 chatUrl = obj.optString("chatUrl"),
-                sources = sources
+                sources = sources,
+                searchQueries = searchQueries
             )
         }.getOrDefault(PlaygroundPollSnapshot())
     }
@@ -1195,10 +1524,15 @@ object PlaygroundWebBridge {
             var rawErr = errEl ? extractReadableText(errEl, isAnswerExcluded) : '';
             var errorText = rawErr.replace(/^(?:error|warning|info|close)\s+/i, '').trim();
 
-            // Grounding sources (deduplicated)
+            // Grounding sources & search queries (deduplicated)
             var sources = [];
             var seenHref = {};
-            var srcLinks = queryAllDeep(targetTurn, 'ms-grounding-sources a[href^="http"], .grounding-sources a[href^="http"], a[class*="source" i][href^="http"]');
+            var srcLinks = queryAllDeep(
+                targetTurn,
+                'ms-grounding-sources a[href^="http"], .grounding-sources a[href^="http"], ' +
+                '[class*="url-context" i] a[href^="http"], [class*="citation" i] a[href^="http"], ' +
+                'a[class*="source" i][href^="http"]'
+            );
             for (var s = 0; s < srcLinks.length; s++) {
                 var a = srcLinks[s];
                 var href = a.href || '';
@@ -1210,6 +1544,14 @@ object PlaygroundWebBridge {
                     url: href
                 });
             }
+            var searchQueries = [];
+            var qNodes = queryAllDeep(targetTurn, 'ms-search-entry-point a, [class*="search-chip" i], [class*="search-query" i]');
+            for (var q = 0; q < qNodes.length; q++) {
+                var qTxt = (qNodes[q].innerText || qNodes[q].textContent || '').trim();
+                if (qTxt && qTxt.length >= 2 && qTxt.length <= 120 && searchQueries.indexOf(qTxt) === -1) {
+                    searchQueries.push(qTxt);
+                }
+            }
 
             return JSON.stringify({
                 status: errorText && !answerText ? 'ERROR' : (isGenerating ? 'STREAMING' : 'DONE'),
@@ -1219,7 +1561,8 @@ object PlaygroundWebBridge {
                 errorText: errorText,
                 turnCount: turns.length,
                 chatUrl: currentUrl,
-                sources: sources
+                sources: sources,
+                searchQueries: searchQueries
             });
         })();
     """.trimIndent()

@@ -8,6 +8,8 @@ import com.example.data.GeminiApiClient
 import com.example.data.GeminiHttpResult
 import com.example.data.GeminiStreamEvent
 import com.example.data.TaskAgentProtocol
+import com.example.data.WebGroundingEngine
+import com.example.model.AttachmentUploadStatus
 import com.example.model.BrowserActionResponse
 import com.example.model.ChatAttachment
 import com.example.model.ChatRole
@@ -1379,6 +1381,113 @@ class ExampleRobolectricTest {
         vm.openUrl("https://aistudio.google.com/prompts/abc?temporary=true&usp=sharing")
         assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
         assertEquals("https://aistudio.google.com/prompts/abc?usp=sharing", vm.uiState.value.currentUrl)
+    }
+
+    @Test
+    fun `webGroundingEngine extracts urls, cleans queries, parses search results, and strips html noise`() {
+        val urls = WebGroundingEngine.extractUrls(
+            "Почитай https://example.com/article?id=1, и ещё (https://docs.test.org/guide)!"
+        )
+        assertEquals(listOf("https://example.com/article?id=1", "https://docs.test.org/guide"), urls)
+
+        assertTrue(WebGroundingEngine.shouldRunWebSearch("найди всю инфу о SPTS (roblox)(все механики, обновления...)"))
+        assertFalse(WebGroundingEngine.shouldRunWebSearch("привет"))
+        assertEquals(
+            "SPTS (roblox)(все механики, обновления...)",
+            WebGroundingEngine.cleanSearchQuery("найди всю инфу о SPTS (roblox)(все механики, обновления...)")
+        )
+
+        assertEquals(
+            "https://roblox.fandom.com/wiki/SPTS",
+            WebGroundingEngine.unwrapDuckDuckGoHref("//duckduckgo.com/l/?uddg=https%3A%2F%2Froblox.fandom.com%2Fwiki%2FSPTS&rut=abc")
+        )
+
+        val ddgHtml = """
+            <div class="result">
+              <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Froblox.fandom.com%2Fwiki%2FSPTS&amp;rut=1">SPTS Wiki | Fandom</a>
+              <a class="result__snippet">All stats, fusions and updates in SPTS.</a>
+            </div>
+        """.trimIndent()
+        val ddgHits = WebGroundingEngine.parseDuckDuckGoResults(ddgHtml)
+        assertEquals(1, ddgHits.size)
+        assertEquals("SPTS Wiki | Fandom", ddgHits.first().title)
+        assertEquals("https://roblox.fandom.com/wiki/SPTS", ddgHits.first().url)
+        assertTrue(ddgHits.first().snippet.contains("All stats"))
+
+        val bingHtml = """
+            <ol id="b_results">
+              <li class="b_algo">
+                <h2><a href="https://spts.example.com/updates">SPTS Changelog</a></h2>
+                <p>Update 14 added new zones.</p>
+              </li>
+            </ol>
+        """.trimIndent()
+        val bingHits = WebGroundingEngine.parseBingResults(bingHtml)
+        assertEquals(1, bingHits.size)
+        assertEquals("https://spts.example.com/updates", bingHits.first().url)
+
+        val pageHtml = """
+            <html>
+              <head><title>SPTS Mechanics &amp; Stats</title><style>.hidden{}</style><script>alert(1)</script></head>
+              <body>
+                <nav>Home | About</nav>
+                <article><h1>Fist Strength</h1><p>Train at the crystal &amp; unlock multipliers.</p></article>
+                <footer>Copyright 2026</footer>
+              </body>
+            </html>
+        """.trimIndent()
+        val parsed = WebGroundingEngine.extractReadablePage(pageHtml, "https://roblox.fandom.com/wiki/SPTS")
+        assertEquals("SPTS Mechanics & Stats", parsed.title)
+        assertTrue(parsed.text.contains("Fist Strength"))
+        assertTrue(parsed.text.contains("Train at the crystal & unlock multipliers."))
+        assertFalse(parsed.text.contains("alert(1)"))
+        assertFalse(parsed.text.contains("Home | About"))
+        assertFalse(parsed.text.contains("Copyright 2026"))
+    }
+
+    @Test
+    fun `playgroundWebBridge parses upload probe json and viewModel queues send while media is uploading`() {
+        val probe = PlaygroundWebBridge.parseUploadProbeJson(
+            """{"status":"UPLOADING","chipCount":2,"spinnerCount":1,"runEnabled":false}"""
+        )
+        assertEquals("UPLOADING", probe.status)
+        assertEquals(2, probe.chipCount)
+        assertEquals(1, probe.spinnerCount)
+        assertFalse(probe.runEnabled)
+
+        val readyProbe = PlaygroundWebBridge.parseUploadProbeJson(
+            """{"status":"READY","chipCount":2,"spinnerCount":0,"runEnabled":true}"""
+        )
+        assertEquals("READY", readyProbe.status)
+        assertTrue(readyProbe.runEnabled)
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        vm.setUsePlaygroundBridge(true)
+
+        val videoAtt = ChatAttachment(
+            fileName = "clip.mp4",
+            mimeType = "video/mp4",
+            base64Data = "AAAA",
+            isVideo = true,
+            sizeBytes = 4096L
+        )
+        vm.addAttachments(listOf(videoAtt))
+        assertEquals(1, vm.uiState.value.pendingAttachments.size)
+        assertEquals(AttachmentUploadStatus.UPLOADING, vm.uiState.value.pendingAttachments.first().uploadStatus)
+
+        vm.updateComposerText("Что на этом видео?")
+        vm.sendGeminiMessage()
+
+        assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+        assertTrue(vm.uiState.value.isStreaming)
+        assertEquals(2, vm.uiState.value.chatMessages.size)
+        assertEquals(
+            app.getString(R.string.attachments_queued_send_notice),
+            vm.uiState.value.statusNotice
+        )
+
+        vm.stopStreaming()
     }
 }
 

@@ -46,6 +46,15 @@
     <string name="msg_media_limit_reached">Можно прикрепить максимум 10 фото/видео к одному запросу</string>
     <string name="msg_camera_denied">Доступ к камере отклонён</string>
     <string name="msg_audio_record_error">Не удалось записать аудио</string>
+    <string name="attachment_status_preparing">Подготовка…</string>
+    <string name="attachment_status_uploading">На сайт…</string>
+    <string name="attachment_status_ready">Готово</string>
+    <string name="attachment_status_error">Ошибка</string>
+    <string name="attachments_uploading_banner">Загрузка на сайт AI Studio…</string>
+    <string name="attachments_ready_banner">Загружено</string>
+    <string name="attachments_queued_send_notice">Фото и видео ещё загружаются на сайт AI Studio — отправлю автоматически сразу после завершения…</string>
+    <string name="web_grounding_fetching_notice">Поиск в Google и загрузка страниц…</string>
+    <string name="web_grounding_ready_notice">Источников загружено: %1$d — формирую ответ…</string>
     <string name="recording_audio_label">Запись аудио</string>
     <string name="cd_stop_recording">Прикрепить запись</string>
     <string name="cd_cancel_recording">Отменить запись</string>
