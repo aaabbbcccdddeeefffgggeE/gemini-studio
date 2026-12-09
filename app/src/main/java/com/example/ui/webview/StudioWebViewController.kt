@@ -218,14 +218,28 @@ class StudioWebViewController {
         )
     }
 
+    suspend fun attachPlaygroundFilesWithResult(
+        attachments: List<com.example.model.ChatAttachment>,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): PlaygroundUploadResult {
+        val webView = webViewRef?.get() ?: return PlaygroundUploadResult(success = false)
+        return PlaygroundWebBridge.attachFilesAndWaitWithResult(
+            webView = webView,
+            attachments = attachments,
+            timeoutMs = timeoutMs,
+            onProgress = onProgress
+        )
+    }
+
     suspend fun inspectPlaygroundAttachmentUploadState(): PlaygroundUploadProbe {
         val webView = webViewRef?.get() ?: return PlaygroundUploadProbe()
         return PlaygroundWebBridge.inspectAttachmentUploadState(webView)
     }
 
-    suspend fun clearPlaygroundComposerAttachments() {
+    suspend fun clearPlaygroundComposerAttachments(dismissAlerts: Boolean = true) {
         val webView = webViewRef?.get() ?: return
-        PlaygroundWebBridge.clearComposerAttachments(webView)
+        PlaygroundWebBridge.clearComposerAttachments(webView, dismissAlerts = dismissAlerts)
     }
 
     suspend fun pollPlaygroundTurn(beforeTurnCount: Int): PlaygroundPollSnapshot {

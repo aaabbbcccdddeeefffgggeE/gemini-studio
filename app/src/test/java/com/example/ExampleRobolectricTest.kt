@@ -1577,5 +1577,64 @@ class ExampleRobolectricTest {
         assertFalse(coldNormalized.taskModeEnabled)
         assertTrue(coldNormalized.showTaskModeExperimental)
     }
+
+    @Test
+    fun `typography scales font sizes ~1_2x with generous line height and parseUploadProbeJson extracts safety errors`() {
+        assertTrue(com.example.ui.theme.StudioTypography.bodyLarge.fontSize.value >= 18f)
+        assertTrue(com.example.ui.theme.StudioTypography.bodyLarge.lineHeight.value >= 30f)
+        assertTrue(com.example.ui.theme.StudioTypography.bodyMedium.fontSize.value >= 16f)
+
+        val safetyProbe = PlaygroundWebBridge.parseUploadProbeJson(
+            """{"status":"ERROR","chipCount":1,"spinnerCount":1,"runEnabled":false,"errorText":"The input image conflicts with our safety policies. Please try again with a different image."}"""
+        )
+        assertEquals("ERROR", safetyProbe.status)
+        assertTrue(TaskAgentProtocol.isImageSafetyPolicyError(safetyProbe.errorText))
+
+        val pollSnap = PlaygroundWebBridge.parsePollSnapshotJson(
+            """{"status":"DONE","thoughtText":"Assessed Current State\n\nI'm focused on the input.","answerText":"На связи!","isGenerating":false,"turnCount":2}"""
+        )
+        assertEquals("DONE", pollSnap.status)
+        assertFalse(pollSnap.isGenerating)
+        assertTrue(pollSnap.thoughtText.contains("Assessed Current State"))
+        assertEquals("На связи!", pollSnap.answerText)
+    }
+
+    @Test
+    fun `rejectUnsafeImageAttachments removes violating image, preserves non-image files, and surfaces error`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        val badPhoto = ChatAttachment(
+            id = "bad-img-1",
+            fileName = "photo.jpg",
+            mimeType = "image/jpeg",
+            base64Data = "BBBB",
+            isImage = true,
+            sizeBytes = 1024L
+        )
+        val notesFile = ChatAttachment(
+            id = "doc-1",
+            fileName = "notes.txt",
+            mimeType = "text/plain",
+            base64Data = "SGVsbG8=",
+            isImage = false,
+            sizeBytes = 128L
+        )
+        vm.addAttachments(listOf(badPhoto, notesFile))
+        assertEquals(2, vm.uiState.value.pendingAttachments.size)
+
+        val errMsg = vm.rejectUnsafeImageAttachments(
+            rejectedIds = setOf("bad-img-1", "doc-1"),
+            errorText = "The input image conflicts with our safety policies. Please try again with a different image."
+        )
+
+        assertTrue(errMsg.contains("политики безопасности"))
+        assertEquals(1, vm.uiState.value.pendingAttachments.size)
+        assertEquals("doc-1", vm.uiState.value.pendingAttachments.first().id)
+        assertEquals(errMsg, vm.uiState.value.attachmentError)
+
+        vm.dismissAttachmentError()
+        assertNull(vm.uiState.value.attachmentError)
+    }
 }
 

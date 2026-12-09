@@ -267,6 +267,7 @@
     <string name="task_timer_done">Таймер завершён — продолжаю</string>
     <string name="task_safety_image_fallback">Скриншот отклонён политикой безопасности — продолжаю по тексту страницы…</string>
     <string name="chat_safety_image_fallback">Изображение отклонено политикой безопасности — повторяю текстовый запрос…</string>
+    <string name="chat_safety_image_removed_error">Изображение нарушает политики безопасности AI Studio и было удалено. Выберите другое изображение или отправьте текстовый запрос.</string>
     <string name="task_cookies_title">Cookies и сессия браузера</string>
     <string name="task_cookies_short">Куки</string>
     <string name="task_cookies_desc">Все входы и куки сохраняются между запусками. Вы можете войти на сайт вручную в браузере или вставить cookies ниже.</string>

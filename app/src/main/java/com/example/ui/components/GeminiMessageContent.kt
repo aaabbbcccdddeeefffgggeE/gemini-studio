@@ -293,11 +293,11 @@ fun GeminiFormattedResponse(
     val mathColor = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
 
     SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(15.dp)) {
             if (segments.isEmpty() && text.isNotBlank()) {
                 Text(
                     text = text,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 31.sp),
                     color = textColor
                 )
             } else {
@@ -305,7 +305,7 @@ fun GeminiFormattedResponse(
                     when (segment) {
                         is MessageSegment.MarkdownText -> {
                             val blocks = remember(segment.text) { parseMarkdownBlocks(segment.text) }
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 blocks.forEach { block ->
                                     MarkdownBlockView(
                                         block = block,
@@ -322,7 +322,7 @@ fun GeminiFormattedResponse(
                             val formattedMath = remember(segment.latex, mathColor) {
                                 LatexMathRenderer.toAnnotatedString(
                                     rawLatex = segment.latex,
-                                    baseFontSize = 17.sp,
+                                    baseFontSize = 20.5.sp,
                                     mathColor = mathColor
                                 )
                             }
@@ -339,14 +339,14 @@ fun GeminiFormattedResponse(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .horizontalScroll(rememberScrollState())
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        .padding(horizontal = 18.dp, vertical = 16.dp),
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     Text(
                                         text = formattedMath,
                                         style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontSize = 17.sp,
-                                            lineHeight = 26.sp,
+                                            fontSize = 20.5.sp,
+                                            lineHeight = 33.sp,
                                             fontWeight = FontWeight.Medium
                                         ),
                                         color = mathColor
@@ -392,13 +392,13 @@ fun GeminiFormattedResponse(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .horizontalScroll(rememberScrollState())
-                                            .padding(12.dp)
+                                            .padding(16.dp)
                                     ) {
                                         Text(
                                             text = segment.code,
                                             fontFamily = JetBrainsMonoFontFamily,
-                                            fontSize = 12.5.sp,
-                                            lineHeight = 18.sp,
+                                            fontSize = 15.sp,
+                                            lineHeight = 24.sp,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
                                     }
@@ -423,7 +423,7 @@ private fun MarkdownBlockView(
     when (block) {
         is MarkdownBlock.Divider -> {
             HorizontalDivider(
-                modifier = Modifier.padding(vertical = 4.dp),
+                modifier = Modifier.padding(vertical = 6.dp),
                 thickness = 1.dp,
                 color = MaterialTheme.colorScheme.outlineVariant
             )
@@ -432,7 +432,11 @@ private fun MarkdownBlockView(
         is MarkdownBlock.Heading -> {
             val style = when (block.level) {
                 1 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                2 -> MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 21.5.sp,
+                    lineHeight = 30.sp
+                )
                 3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                 else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
             }
@@ -449,12 +453,12 @@ private fun MarkdownBlockView(
                 text = styled,
                 style = style,
                 color = textColor,
-                modifier = Modifier.padding(top = 4.dp)
+                modifier = Modifier.padding(top = 6.dp)
             )
         }
 
         is MarkdownBlock.Blockquote -> {
-            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 31.sp)
             val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
                 buildInlineMarkdown(
                     text = block.text,
@@ -472,7 +476,7 @@ private fun MarkdownBlockView(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         shape = RoundedCornerShape(10.dp)
                     )
-                    .padding(end = 12.dp, top = 8.dp, bottom = 8.dp)
+                    .padding(end = 14.dp, top = 12.dp, bottom = 12.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -483,7 +487,7 @@ private fun MarkdownBlockView(
                             shape = RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp)
                         )
                 )
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = styled,
                     style = baseStyle,
@@ -494,7 +498,7 @@ private fun MarkdownBlockView(
         }
 
         is MarkdownBlock.ListItem -> {
-            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 31.sp)
             val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
                 buildInlineMarkdown(
                     text = block.text,
@@ -507,9 +511,9 @@ private fun MarkdownBlockView(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = (block.indentLevel * 14).dp),
+                    .padding(start = (block.indentLevel * 20).dp),
                 verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = block.marker,
@@ -526,7 +530,7 @@ private fun MarkdownBlockView(
         }
 
         is MarkdownBlock.Table -> {
-            val cellStyle: TextStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp)
+            val cellStyle: TextStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 27.sp)
             val colCount = maxOf(
                 block.headers.size,
                 block.rows.maxOfOrNull { it.size } ?: 0
@@ -546,8 +550,8 @@ private fun MarkdownBlockView(
                     Row(
                         modifier = Modifier
                             .background(MaterialTheme.colorScheme.surfaceContainer)
-                            .padding(vertical = 8.dp, horizontal = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            .padding(vertical = 12.dp, horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
                         for (c in 0 until colCount) {
                             val headerText = block.headers.getOrElse(c) { "" }
@@ -582,8 +586,8 @@ private fun MarkdownBlockView(
                                         Color.Transparent
                                     }
                                 )
-                                .padding(vertical = 8.dp, horizontal = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                                .padding(vertical = 12.dp, horizontal = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(20.dp)
                         ) {
                             for (c in 0 until colCount) {
                                 val cellText = row.getOrElse(c) { "" }
@@ -611,7 +615,7 @@ private fun MarkdownBlockView(
         }
 
         is MarkdownBlock.Paragraph -> {
-            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val baseStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 31.sp)
             val styled = remember(block.text, inlineCodeBg, accentColor, mathColor) {
                 buildInlineMarkdown(
                     text = block.text,
@@ -635,7 +639,7 @@ internal fun buildInlineMarkdown(
     inlineCodeBg: Color,
     accentColor: Color,
     mathColor: Color = Color.Unspecified,
-    baseFontSize: TextUnit = 16.sp
+    baseFontSize: TextUnit = 19.sp
 ): AnnotatedString = buildAnnotatedString {
     appendInlineMarkdown(
         text = text,

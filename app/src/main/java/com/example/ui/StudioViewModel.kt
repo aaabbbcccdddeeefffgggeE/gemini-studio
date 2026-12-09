@@ -84,6 +84,7 @@ data class StudioUiState(
     val hasOpenedWebStudio: Boolean = false,
     val composerText: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
+    val attachmentError: String? = null,
     val isStreaming: Boolean = false,
     val statusNotice: String? = null,
     val playgroundStatus: PlaygroundStatus = PlaygroundStatus.LOADING,
@@ -108,6 +109,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var activeAttachmentPrepareJob: Job? = null
     private var activeAttachmentUploadJob: Job? = null
     private val preparedAttachmentsById = mutableMapOf<String, ChatAttachment>()
+    private val rejectedSafetyErrorsById = mutableMapOf<String, String>()
     private var preUploadedBatchSignature: String? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
 
@@ -353,6 +355,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(composerText = text) }
     }
 
+    fun dismissAttachmentError() {
+        _uiState.update { it.copy(attachmentError = null) }
+    }
+
     fun attachMediaUris(
         uris: List<Uri>,
         forceImage: Boolean = false,
@@ -380,7 +386,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             val merged = (state.pendingAttachments + placeholders)
                 .take(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
-            state.copy(pendingAttachments = merged)
+            state.copy(pendingAttachments = merged, attachmentError = null)
         }
 
         val previousPrepareJob = activeAttachmentPrepareJob
@@ -496,7 +502,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             val merged = (state.pendingAttachments + normalized)
                 .take(StudioCatalog.MAX_MEDIA_ATTACHMENTS)
-            state.copy(pendingAttachments = merged)
+            state.copy(pendingAttachments = merged, attachmentError = null)
         }
 
         val currentPending = _uiState.value.pendingAttachments
@@ -514,9 +520,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (index !in state.pendingAttachments.indices) return@update state
             val mutable = state.pendingAttachments.toMutableList()
             removedId = mutable.removeAt(index).id
-            state.copy(pendingAttachments = mutable)
+            state.copy(pendingAttachments = mutable, attachmentError = null)
         }
-        removedId?.let { preparedAttachmentsById.remove(it) }
+        removedId?.let {
+            preparedAttachmentsById.remove(it)
+            rejectedSafetyErrorsById.remove(it)
+        }
         activeAttachmentUploadJob?.cancel()
         activeAttachmentUploadJob = null
         preUploadedBatchSignature = null
@@ -532,6 +541,59 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     startPlaygroundAttachmentPreUpload()
                 }
             }
+        }
+    }
+
+    fun buildSafetyPolicyRemovedMessage(detail: String? = null): String {
+        val app = getApplication<Application>()
+        val base = app.getString(R.string.chat_safety_image_removed_error)
+        val cleanDetail = detail?.trim().orEmpty()
+        return if (cleanDetail.isNotEmpty() && !cleanDetail.equals(base, ignoreCase = true)) {
+            "$base\n($cleanDetail)"
+        } else {
+            base
+        }
+    }
+
+    fun rejectUnsafeImageAttachments(
+        rejectedIds: Set<String>,
+        errorText: String?
+    ): String {
+        val finalError = buildSafetyPolicyRemovedMessage(errorText)
+        preUploadedBatchSignature = null
+        rejectedIds.forEach { id ->
+            val existing = preparedAttachmentsById[id]
+            val matchesPending = _uiState.value.pendingAttachments.firstOrNull { it.id == id }
+            if (existing?.isImage == true || matchesPending?.isImage == true) {
+                rejectedSafetyErrorsById[id] = finalError
+                preparedAttachmentsById.remove(id)
+            }
+        }
+        _uiState.update { state ->
+            val remainingPending = state.pendingAttachments.filterNot { att ->
+                att.id in rejectedIds && att.isImage
+            }
+            state.copy(
+                pendingAttachments = remainingPending,
+                attachmentError = finalError
+            )
+        }
+        return finalError
+    }
+
+    private fun stripImageAttachmentsFromUserMessage(userMessageId: String) {
+        lastUserAttachments = lastUserAttachments.filterNot { it.isImage }
+        _uiState.update { state ->
+            val updatedMessages = state.chatMessages.map { msg ->
+                if (msg.id == userMessageId) {
+                    val keptMetas = msg.attachments.filterNot { it.isImage }
+                    msg.copy(
+                        attachments = keptMetas,
+                        attachmentName = keptMetas.firstOrNull()?.fileName
+                    )
+                } else msg
+            }
+            state.copy(chatMessages = updatedMessages, attachmentError = null)
         }
     }
 
@@ -646,26 +708,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 webViewController.clearPlaygroundComposerAttachments()
-                val uploaded = webViewController.attachPlaygroundFilesAndWait(
+                val uploadResult = webViewController.attachPlaygroundFilesWithResult(
                     attachments = validPending,
                     timeoutMs = 120_000L
                 )
-                if (uploaded) {
+                if (uploadResult.success) {
                     preUploadedBatchSignature = signature
+                    _uiState.update { state ->
+                        state.copy(
+                            pendingAttachments = state.pendingAttachments.map { item ->
+                                if (item.id in validIds) {
+                                    item.copy(uploadStatus = AttachmentUploadStatus.READY, uploadError = null)
+                                        .also { preparedAttachmentsById[it.id] = it }
+                                } else item
+                            }
+                        )
+                    }
+                } else if (uploadResult.isSafetyPolicyError) {
+                    webViewController.clearPlaygroundComposerAttachments(dismissAlerts = true)
+                    rejectUnsafeImageAttachments(
+                        rejectedIds = validIds,
+                        errorText = uploadResult.errorText
+                    )
+                    val remaining = _uiState.value.pendingAttachments.filter {
+                        it.uploadStatus != AttachmentUploadStatus.PREPARING &&
+                            it.uploadStatus != AttachmentUploadStatus.ERROR &&
+                            (it.localPath != null || it.base64Data.isNotBlank())
+                    }
+                    if (remaining.isNotEmpty()) {
+                        startPlaygroundAttachmentPreUpload()
+                    }
                 } else {
                     preUploadedBatchSignature = null
-                }
-                val nextStatus = if (uploaded) AttachmentUploadStatus.READY else AttachmentUploadStatus.ERROR
-                val errMsg = if (uploaded) null else getApplication<Application>().getString(R.string.attachment_status_error)
-                _uiState.update { state ->
-                    state.copy(
-                        pendingAttachments = state.pendingAttachments.map { item ->
-                            if (item.id in validIds) {
-                                item.copy(uploadStatus = nextStatus, uploadError = errMsg)
-                                    .also { preparedAttachmentsById[it.id] = it }
-                            } else item
-                        }
-                    )
+                    val errMsg = uploadResult.errorText?.takeIf { it.isNotBlank() }
+                        ?: getApplication<Application>().getString(R.string.attachment_status_error)
+                    _uiState.update { state ->
+                        state.copy(
+                            pendingAttachments = state.pendingAttachments.map { item ->
+                                if (item.id in validIds) {
+                                    item.copy(uploadStatus = AttachmentUploadStatus.ERROR, uploadError = errMsg)
+                                        .also { preparedAttachmentsById[it.id] = it }
+                                } else item
+                            },
+                            attachmentError = uploadResult.errorText?.takeIf { it.isNotBlank() } ?: state.attachmentError
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -711,6 +798,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeAttachmentUploadJob?.cancel()
         activeAttachmentUploadJob = null
         preparedAttachmentsById.clear()
+        rejectedSafetyErrorsById.clear()
         preUploadedBatchSignature = null
         lastUserAttachments = emptyList()
         if (_uiState.value.preferences.usePlaygroundBridge) {
@@ -730,6 +818,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 chatMessages = emptyList(),
                 composerText = "",
                 pendingAttachments = emptyList(),
+                attachmentError = null,
                 isStreaming = false,
                 statusNotice = null,
                 isBuildMode = false,
@@ -1193,6 +1282,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 chatMessages = it.chatMessages + userMessage + modelPlaceholder,
                 composerText = "",
                 pendingAttachments = emptyList(),
+                attachmentError = null,
                 isStreaming = true,
                 statusNotice = initialStatusNotice
             )
@@ -1811,7 +1901,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(statusNotice = app.getString(R.string.attachments_queued_send_notice)) }
             activeAttachmentUploadJob?.join()
         }
-        return resolved
+        return resolved.filterNot { it.id in rejectedSafetyErrorsById }
+    }
+
+    private fun findSafetyRejectionForAttachments(attachments: List<ChatAttachment>): String? {
+        for (att in attachments) {
+            val err = rejectedSafetyErrorsById.remove(att.id)
+            if (!err.isNullOrBlank()) return err
+        }
+        return null
     }
 
     private fun launchPlaygroundBridgeMessage(
@@ -1841,6 +1939,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     initialAttachments = attachments,
                     waitForPlaygroundUpload = true
                 )
+                val preUploadSafetyError = findSafetyRejectionForAttachments(attachments)
+                if (preUploadSafetyError != null) {
+                    stripImageAttachmentsFromUserMessage(userMessageId)
+                    webViewController.clearPlaygroundComposerAttachments(dismissAlerts = true)
+                    failPlaygroundMessage(
+                        modelPlaceholderId = modelPlaceholderId,
+                        errorMessage = preUploadSafetyError,
+                        status = PlaygroundStatus.READY
+                    )
+                    return@launch
+                }
 
                 // 1. Wait briefly for background Playground WebView to finish loading
                 var readiness = webViewController.inspectPlaygroundReadiness()
@@ -1883,10 +1992,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     PlaygroundUploadProbe()
                 }
+                if (!initialProbe.errorText.isNullOrBlank() &&
+                    TaskAgentProtocol.isImageSafetyPolicyError(initialProbe.errorText)
+                ) {
+                    stripImageAttachmentsFromUserMessage(userMessageId)
+                    webViewController.clearPlaygroundComposerAttachments(dismissAlerts = true)
+                    failPlaygroundMessage(
+                        modelPlaceholderId = modelPlaceholderId,
+                        errorMessage = buildSafetyPolicyRemovedMessage(initialProbe.errorText),
+                        status = PlaygroundStatus.READY
+                    )
+                    return@launch
+                }
                 val alreadyUploaded = resolvedAttachments.isNotEmpty() &&
                     batchSig == preUploadedBatchSignature &&
                     initialProbe.chipCount > 0 &&
-                    initialProbe.spinnerCount == 0
+                    initialProbe.spinnerCount == 0 &&
+                    initialProbe.errorText.isNullOrBlank()
 
                 val baseConfig = PlaygroundSendConfig(
                     promptText = userText,
@@ -1946,10 +2068,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine & image-safety fallback)
+                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine fallback)
                 var attempt = 0
-                var activeAttachments = resolvedAttachments
-                var safetyRetryAttempted = false
+                val activeAttachments = resolvedAttachments
                 while (attempt < 2) {
                     val retryProbe = if (attempt == 0) {
                         null
@@ -1978,6 +2099,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     )
                     if (!sendResult.sent) {
+                        if (sendResult.status == "IMAGE_SAFETY_ERROR" ||
+                            TaskAgentProtocol.isImageSafetyPolicyError(sendResult.message)
+                        ) {
+                            stripImageAttachmentsFromUserMessage(userMessageId)
+                            webViewController.clearPlaygroundComposerAttachments(dismissAlerts = true)
+                            failPlaygroundMessage(
+                                modelPlaceholderId = modelPlaceholderId,
+                                errorMessage = buildSafetyPolicyRemovedMessage(sendResult.message),
+                                status = PlaygroundStatus.READY
+                            )
+                            return@launch
+                        }
                         val nextStatus = if (sendResult.status == "LOGIN_REQUIRED") {
                             PlaygroundStatus.LOGIN_REQUIRED
                         } else {
@@ -2003,7 +2136,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     var idleTicks = 0
                     val streamDeadline = System.currentTimeMillis() + 180_000L
                     var shouldRetryInternalError = false
-                    var shouldRetrySafetyImage = false
 
                     while (System.currentTimeMillis() < streamDeadline) {
                         delay(220L)
@@ -2011,6 +2143,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         if (snap.status == "LOGIN_REQUIRED") {
                             val msg = app.getString(R.string.playground_login_needed_msg)
                             failPlaygroundMessage(modelPlaceholderId, msg, PlaygroundStatus.LOGIN_REQUIRED)
+                            return@launch
+                        }
+
+                        if (snap.answerText.isBlank() && TaskAgentProtocol.isImageSafetyPolicyError(snap.errorText)) {
+                            stripImageAttachmentsFromUserMessage(userMessageId)
+                            webViewController.clearPlaygroundComposerAttachments(dismissAlerts = true)
+                            failPlaygroundMessage(
+                                modelPlaceholderId = modelPlaceholderId,
+                                errorMessage = buildSafetyPolicyRemovedMessage(snap.errorText),
+                                status = PlaygroundStatus.READY
+                            )
                             return@launch
                         }
 
@@ -2048,13 +2191,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         if (readyToFinish && idleTicks >= 5) {
-                            val isImageSafetyErr = snap.answerText.isBlank() &&
-                                TaskAgentProtocol.isImageSafetyPolicyError(snap.errorText)
-                            if (isImageSafetyErr && !safetyRetryAttempted) {
-                                safetyRetryAttempted = true
-                                shouldRetrySafetyImage = true
-                                break
-                            }
                             val isTransientInternal = snap.answerText.isBlank() &&
                                 snap.errorText?.contains("internal", ignoreCase = true) == true
                             if (isTransientInternal && attempt == 0) {
@@ -2092,23 +2228,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             persistActiveSession()
                             return@launch
                         }
-                    }
-
-                    if (shouldRetrySafetyImage) {
-                        attempt++
-                        val hadEmptyUserAttachments = activeAttachments.isEmpty()
-                        activeAttachments = emptyList()
-                        webViewController.clearPlaygroundComposerAttachments()
-                        if (hadEmptyUserAttachments) {
-                            // Ghost/previous turn attachment caused safety block on follow-up message
-                            webViewController.openNewPlaygroundChat(temporary = false)
-                            delay(700L)
-                        }
-                        _uiState.update {
-                            it.copy(statusNotice = app.getString(R.string.chat_safety_image_fallback))
-                        }
-                        delay(500L)
-                        continue
                     }
 
                     if (!shouldRetryInternalError) break
@@ -2307,6 +2426,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
                         is GeminiStreamEvent.Error -> {
+                            val isSafetyErr = TaskAgentProtocol.isImageSafetyPolicyError(event.message) &&
+                                resolvedAttachments.any { it.isImage }
+                            if (isSafetyErr) {
+                                stripImageAttachmentsFromUserMessage(userMessageId)
+                            }
+                            val displayError = if (isSafetyErr) {
+                                buildSafetyPolicyRemovedMessage(event.message)
+                            } else {
+                                event.message
+                            }
                             val errLower = event.message.lowercase()
                             val toolRelated = errLower.contains("search") ||
                                 errLower.contains("grounding") ||
@@ -2315,7 +2444,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 errLower.contains("tool") ||
                                 errLower.contains("internal") ||
                                 errLower.contains("unsupported")
-                            val canFallback = attempt == 0 &&
+                            val canFallback = !isSafetyErr &&
+                                attempt == 0 &&
                                 (useApiSearch || useApiUrlContext) &&
                                 !prefs.structuredOutputEnabled &&
                                 toolRelated
@@ -2326,7 +2456,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     val updated = current.chatMessages.map { msg ->
                                         if (msg.id == modelPlaceholderId) {
                                             msg.copy(
-                                                text = if (msg.text.isBlank()) event.message else "${msg.text}\n\n${event.message}",
+                                                text = if (msg.text.isBlank()) displayError else "${msg.text}\n\n$displayError",
                                                 isStreaming = false,
                                                 isError = true
                                             )

@@ -38,8 +38,17 @@ data class PlaygroundUploadProbe(
     val status: String = "EMPTY",
     val chipCount: Int = 0,
     val spinnerCount: Int = 0,
-    val runEnabled: Boolean = false
+    val runEnabled: Boolean = false,
+    val errorText: String? = null
 )
+
+data class PlaygroundUploadResult(
+    val success: Boolean,
+    val errorText: String? = null
+) {
+    val isSafetyPolicyError: Boolean
+        get() = com.example.data.TaskAgentProtocol.isImageSafetyPolicyError(errorText)
+}
 
 data class PlaygroundSendConfig(
     val promptText: String,
@@ -675,12 +684,38 @@ object PlaygroundWebBridge {
                     }
 
                     var runEnabled = isRunButtonEnabled(findRunButton());
-                    var status = spinnerCount > 0 ? 'UPLOADING' : (chipCount > 0 ? 'READY' : 'EMPTY');
+                    var alertNodes = queryAllDeep(
+                        document,
+                        'mat-snack-bar-container, .mdc-snackbar__label, .mat-mdc-snack-bar-label, ' +
+                        '[role="alert"], .error-container, [class*="error-message" i], [class*="error-banner" i]'
+                    );
+                    var errText = '';
+                    for (var a = 0; a < alertNodes.length; a++) {
+                        var an = alertNodes[a];
+                        var ar = an.getBoundingClientRect ? an.getBoundingClientRect() : null;
+                        if (!ar || ar.width <= 4 || ar.height <= 4) continue;
+                        var rawAlert = (an.innerText || an.textContent || '').trim();
+                        rawAlert = rawAlert
+                            .replace(/^(?:error|warning|info|close|clear)\s+/i, '')
+                            .replace(/\s+(?:close|dismiss|x)$/i, '')
+                            .trim();
+                        if (rawAlert.length > 0 && (
+                            /safety|polic|prohibit|violat|harmful|inappropriate|cannot process|different image|unsupported|too large|политик|безопасн|наруш/i.test(rawAlert) ||
+                            (an.closest && an.closest('mat-snack-bar-container')) ||
+                            an.getAttribute('role') === 'alert'
+                        )) {
+                            errText = rawAlert;
+                            break;
+                        }
+                    }
+
+                    var status = errText ? 'ERROR' : (spinnerCount > 0 ? 'UPLOADING' : (chipCount > 0 ? 'READY' : 'EMPTY'));
                     return JSON.stringify({
                         status: status,
                         chipCount: chipCount,
                         spinnerCount: spinnerCount,
-                        runEnabled: runEnabled
+                        runEnabled: runEnabled,
+                        errorText: errText
                     });
                 })();
                 """.trimIndent()
@@ -688,8 +723,9 @@ object PlaygroundWebBridge {
             parseUploadProbeJson(raw)
         }
 
-    suspend fun clearComposerAttachments(webView: WebView) {
+    suspend fun clearComposerAttachments(webView: WebView, dismissAlerts: Boolean = true) {
         withContext(Dispatchers.Main) {
+            val shouldDismiss = if (dismissAlerts) "true" else "false"
             evaluateJsSuspend(
                 webView,
                 """
@@ -700,12 +736,38 @@ object PlaygroundWebBridge {
                     var root = (inp && inp.closest)
                         ? (inp.closest('ms-prompt-input-wrapper, ms-composer, ms-chunk-editor, footer, form') || document)
                         : document;
-                    var btns = queryAllDeep(root, 'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Удалить" i]');
+                    var btns = queryAllDeep(
+                        root,
+                        'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Удалить" i], ' +
+                        'button[aria-label*="Close" i], button[aria-label*="Cancel" i], ' +
+                        '[class*="attachment" i] button, [class*="file-chip" i] button, [class*="media-chip" i] button, ms-media-thumbnail button'
+                    );
                     var clicked = 0;
                     for (var i = 0; i < btns.length; i++) {
                         var b = btns[i];
-                        if (b.closest && b.closest('ms-chat-turn, ms-system-instructions')) continue;
+                        if (b.closest && b.closest('ms-chat-turn, ms-system-instructions, ms-run-button')) continue;
                         try { b.click(); clicked++; } catch (e) {}
+                    }
+                    if (clicked === 0) {
+                        var allBtns = queryAllDeep(root, 'button');
+                        for (var j = 0; j < allBtns.length; j++) {
+                            var ab = allBtns[j];
+                            if (ab.closest && ab.closest('ms-chat-turn, ms-system-instructions, ms-run-button')) continue;
+                            var iconTxt = '';
+                            var icons = queryAllDeep(ab, 'mat-icon');
+                            for (var ic = 0; ic < icons.length; ic++) {
+                                iconTxt += ' ' + ((icons[ic].textContent || '').trim().toLowerCase());
+                            }
+                            if (/\b(close|cancel|delete|clear)\b/.test(iconTxt)) {
+                                try { ab.click(); clicked++; } catch (e) {}
+                            }
+                        }
+                    }
+                    if ($shouldDismiss) {
+                        var alertBtns = queryAllDeep(document, 'mat-snack-bar-container button, [role="alert"] button, [class*="error-banner" i] button');
+                        for (var k = 0; k < alertBtns.length; k++) {
+                            try { alertBtns[k].click(); } catch (e) {}
+                        }
                     }
                     return 'CLEARED:' + clicked;
                 })();
@@ -719,10 +781,22 @@ object PlaygroundWebBridge {
         attachments: List<ChatAttachment>,
         timeoutMs: Long = 120_000L,
         onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
-    ): Boolean {
-        if (attachments.isEmpty()) return true
+    ): Boolean = attachFilesAndWaitWithResult(
+        webView = webView,
+        attachments = attachments,
+        timeoutMs = timeoutMs,
+        onProgress = onProgress
+    ).success
+
+    suspend fun attachFilesAndWaitWithResult(
+        webView: WebView,
+        attachments: List<ChatAttachment>,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): PlaygroundUploadResult {
+        if (attachments.isEmpty()) return PlaygroundUploadResult(success = true)
         val encodedFiles = encodeAttachmentsBase64(attachments)
-        if (encodedFiles.isEmpty()) return false
+        if (encodedFiles.isEmpty()) return PlaygroundUploadResult(success = false)
 
         // Reset JS upload staging buffer cleanly
         withContext(Dispatchers.Main) {
@@ -833,10 +907,10 @@ object PlaygroundWebBridge {
         }
 
         if (attachStatus != "INPUT_ATTACHED" && attachStatus != "PASTED") {
-            return false
+            return PlaygroundUploadResult(success = false, errorText = attachStatus)
         }
 
-        return awaitAttachmentsUploaded(
+        return awaitAttachmentsUploadedWithResult(
             webView = webView,
             expectedCount = encodedFiles.size,
             timeoutMs = timeoutMs,
@@ -849,7 +923,19 @@ object PlaygroundWebBridge {
         expectedCount: Int = 1,
         timeoutMs: Long = 120_000L,
         onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
-    ): Boolean {
+    ): Boolean = awaitAttachmentsUploadedWithResult(
+        webView = webView,
+        expectedCount = expectedCount,
+        timeoutMs = timeoutMs,
+        onProgress = onProgress
+    ).success
+
+    suspend fun awaitAttachmentsUploadedWithResult(
+        webView: WebView,
+        expectedCount: Int = 1,
+        timeoutMs: Long = 120_000L,
+        onProgress: ((PlaygroundUploadProbe) -> Unit)? = null
+    ): PlaygroundUploadResult {
         val deadline = System.currentTimeMillis() + timeoutMs
         var stableReadyTicks = 0
         var emptyTicks = 0
@@ -858,6 +944,10 @@ object PlaygroundWebBridge {
             delay(320L)
             val probe = inspectAttachmentUploadState(webView)
             onProgress?.invoke(probe)
+            if (!probe.errorText.isNullOrBlank()) {
+                clearComposerAttachments(webView, dismissAlerts = true)
+                return PlaygroundUploadResult(success = false, errorText = probe.errorText)
+            }
             when {
                 probe.spinnerCount > 0 -> {
                     stableReadyTicks = 0
@@ -870,7 +960,7 @@ object PlaygroundWebBridge {
                         stableReadyTicks++
                         if (stableReadyTicks >= 2) {
                             delay(160L)
-                            return true
+                            return PlaygroundUploadResult(success = true)
                         }
                     } else {
                         stableReadyTicks++
@@ -880,13 +970,20 @@ object PlaygroundWebBridge {
                     stableReadyTicks = 0
                     emptyTicks++
                     if (emptyTicks >= 16) {
-                        return false
+                        return PlaygroundUploadResult(success = false)
                     }
                 }
             }
         }
         val finalProbe = inspectAttachmentUploadState(webView)
-        return finalProbe.spinnerCount == 0 && finalProbe.chipCount > 0
+        if (!finalProbe.errorText.isNullOrBlank()) {
+            clearComposerAttachments(webView, dismissAlerts = true)
+            return PlaygroundUploadResult(success = false, errorText = finalProbe.errorText)
+        }
+        return PlaygroundUploadResult(
+            success = finalProbe.spinnerCount == 0 && finalProbe.chipCount > 0,
+            errorText = finalProbe.errorText
+        )
     }
 
     suspend fun sendPrompt(
@@ -920,22 +1017,49 @@ object PlaygroundWebBridge {
             } else {
                 PlaygroundUploadProbe()
             }
-            when {
-                config.attachmentsAlreadyUploaded && probe.spinnerCount == 0 && probe.chipCount > 0 -> Unit
+            if (!probe.errorText.isNullOrBlank()) {
+                clearComposerAttachments(webView, dismissAlerts = true)
+                val status = if (com.example.data.TaskAgentProtocol.isImageSafetyPolicyError(probe.errorText)) {
+                    "IMAGE_SAFETY_ERROR"
+                } else {
+                    "UPLOAD_ERROR"
+                }
+                return PlaygroundSendResult(
+                    sent = false,
+                    status = status,
+                    beforeTurnCount = beforeReadiness.turnCount,
+                    message = probe.errorText,
+                    toolsStatus = toolsStatus
+                )
+            }
+            val uploadResult = when {
+                config.attachmentsAlreadyUploaded && probe.spinnerCount == 0 && probe.chipCount > 0 ->
+                    PlaygroundUploadResult(success = true)
                 config.attachmentsAlreadyUploaded && probe.spinnerCount > 0 -> {
                     onStatusNotice?.invoke("Фото и видео ещё загружаются на сайт AI Studio — отправлю автоматически…")
-                    awaitAttachmentsUploaded(webView, config.attachments.size, timeoutMs = 120_000L)
+                    awaitAttachmentsUploadedWithResult(webView, config.attachments.size, timeoutMs = 120_000L)
                 }
                 else -> {
-                    clearComposerAttachments(webView)
+                    clearComposerAttachments(webView, dismissAlerts = true)
                     onStatusNotice?.invoke("Загрузка вложений на сайт AI Studio…")
-                    attachFilesAndWait(webView, config.attachments, timeoutMs = 120_000L)
+                    attachFilesAndWaitWithResult(webView, config.attachments, timeoutMs = 120_000L)
                 }
+            }
+            if (!uploadResult.success && !uploadResult.errorText.isNullOrBlank()) {
+                clearComposerAttachments(webView, dismissAlerts = true)
+                val status = if (uploadResult.isSafetyPolicyError) "IMAGE_SAFETY_ERROR" else "UPLOAD_ERROR"
+                return PlaygroundSendResult(
+                    sent = false,
+                    status = status,
+                    beforeTurnCount = beforeReadiness.turnCount,
+                    message = uploadResult.errorText,
+                    toolsStatus = toolsStatus
+                )
             }
         } else {
             val probe = inspectAttachmentUploadState(webView)
-            if (probe.chipCount > 0 || probe.spinnerCount > 0) {
-                clearComposerAttachments(webView)
+            if (probe.chipCount > 0 || probe.spinnerCount > 0 || !probe.errorText.isNullOrBlank()) {
+                clearComposerAttachments(webView, dismissAlerts = true)
                 delay(150L)
             }
         }
@@ -1004,13 +1128,32 @@ object PlaygroundWebBridge {
                 beforeTurnCount = beforeTurns,
                 toolsStatus = toolsStatus
             )
-            else -> PlaygroundSendResult(
-                sent = false,
-                status = "RUN_BUTTON_DISABLED",
-                beforeTurnCount = beforeTurns,
-                message = "Кнопка Run в AI Studio Playground осталась неактивной — проверьте вкладку AI Studio.",
-                toolsStatus = toolsStatus
-            )
+            else -> {
+                val postProbe = inspectAttachmentUploadState(webView)
+                if (!postProbe.errorText.isNullOrBlank()) {
+                    clearComposerAttachments(webView, dismissAlerts = true)
+                    val errStatus = if (com.example.data.TaskAgentProtocol.isImageSafetyPolicyError(postProbe.errorText)) {
+                        "IMAGE_SAFETY_ERROR"
+                    } else {
+                        "UPLOAD_ERROR"
+                    }
+                    PlaygroundSendResult(
+                        sent = false,
+                        status = errStatus,
+                        beforeTurnCount = beforeTurns,
+                        message = postProbe.errorText,
+                        toolsStatus = toolsStatus
+                    )
+                } else {
+                    PlaygroundSendResult(
+                        sent = false,
+                        status = "RUN_BUTTON_DISABLED",
+                        beforeTurnCount = beforeTurns,
+                        message = "Кнопка Run в AI Studio Playground осталась неактивной — проверьте вкладку AI Studio.",
+                        toolsStatus = toolsStatus
+                    )
+                }
+            }
         }
     }
 
@@ -1062,7 +1205,8 @@ object PlaygroundWebBridge {
                 status = obj.optString("status", "EMPTY"),
                 chipCount = obj.optInt("chipCount", 0),
                 spinnerCount = obj.optInt("spinnerCount", 0),
-                runEnabled = obj.optBoolean("runEnabled", false)
+                runEnabled = obj.optBoolean("runEnabled", false),
+                errorText = obj.optString("errorText").takeIf { it.isNotBlank() }
             )
         }.getOrDefault(PlaygroundUploadProbe())
     }
@@ -1347,25 +1491,75 @@ object PlaygroundWebBridge {
                     txt.indexOf('expand to view model thoughts') !== -1;
             }
 
+            function findThoughtWrapper(el) {
+                if (!el) return null;
+                var closestWrap = el.closest
+                    ? el.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, mat-expansion-panel, details, [class*="thought" i], [class*="thinking" i]')
+                    : null;
+                if (closestWrap) return closestWrap;
+                if (el.nextElementSibling && (!el.nextElementSibling.closest || !el.nextElementSibling.closest('.model-prompt-container'))) {
+                    var p = el.parentElement;
+                    if (p && p.tagName !== 'MS-CHAT-TURN' && !p.classList.contains('model-prompt-container')) {
+                        return p;
+                    }
+                    return el.nextElementSibling;
+                }
+                return null;
+            }
+
             function hasThoughtBodyText(container) {
                 if (!container) return false;
-                var bodies = queryAllDeep(container, '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose');
+                var bodies = queryAllDeep(
+                    container,
+                    '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ' +
+                    '[class*="thought-content" i], [class*="thought-text" i], [class*="thinking-content" i], ' +
+                    'ms-cmark-node, .markdown-body, .prose, p'
+                );
                 for (var i = 0; i < bodies.length; i++) {
+                    if (bodies[i].closest && bodies[i].closest('button, mat-expansion-panel-header, summary')) continue;
+                    var rect = bodies[i].getBoundingClientRect ? bodies[i].getBoundingClientRect() : null;
+                    if (rect && (rect.height <= 1 || rect.width <= 1)) continue;
                     var txt = (bodies[i].innerText || bodies[i].textContent || '').trim();
-                    if (txt.length > 0) return true;
+                    if (txt.length > 0 && !/^(thoughts?|thinking(\s+process)?|expand to view model thoughts|размышления)$/i.test(txt)) {
+                        return true;
+                    }
                 }
                 return false;
             }
 
-            function markAndClickThoughtToggle(el) {
-                var container = el.closest ? el.closest('ms-thought-chunk, ms-thinking-chunk, mat-expansion-panel, .thought-container, .thinking-panel') : null;
-                if (container) {
-                    if (container.getAttribute('data-studio-thought-clicked') === '1') return false;
-                    if (hasThoughtBodyText(container)) return false;
-                    container.setAttribute('data-studio-thought-clicked', '1');
+            function isThoughtToggleExpanded(btn, scope) {
+                if (!btn) return false;
+                var ariaExp = btn.getAttribute('aria-expanded');
+                if (ariaExp === 'true') return true;
+                var matPanel = btn.closest ? btn.closest('mat-expansion-panel') : null;
+                if (matPanel && matPanel.classList && matPanel.classList.contains('mat-expanded')) return true;
+                var detailsEl = btn.closest ? btn.closest('details') : null;
+                if (detailsEl && detailsEl.open) return true;
+                var icons = queryAllDeep(btn, 'mat-icon');
+                var hasCollapsedIcon = false;
+                for (var i = 0; i < icons.length; i++) {
+                    var ic = (icons[i].textContent || '').trim().toLowerCase();
+                    if (ic === 'expand_less' || ic === 'keyboard_arrow_up' || ic === 'arrow_drop_up') return true;
+                    if (ic === 'expand_more' || ic === 'keyboard_arrow_down' || ic === 'chevron_right' || ic === 'arrow_right') {
+                        hasCollapsedIcon = true;
+                    }
                 }
-                if (el.getAttribute('data-studio-thought-clicked') === '1') return false;
-                el.setAttribute('data-studio-thought-clicked', '1');
+                var cls = (btn.className || '').toString().toLowerCase();
+                if (cls.indexOf('expanded') !== -1) return true;
+                if (hasCollapsedIcon) return false;
+                if (ariaExp === 'false') return false;
+                return hasThoughtBodyText(scope || findThoughtWrapper(btn));
+            }
+
+            function markAndClickThoughtToggle(el, scope) {
+                if (!el) return false;
+                if (isThoughtToggleExpanded(el, scope)) return false;
+                var now = Date.now();
+                var lastTs = Number(el.getAttribute('data-studio-thought-ts') || '0');
+                var clicks = Number(el.getAttribute('data-studio-thought-clicks') || '0');
+                if (clicks >= 4 || (lastTs > 0 && (now - lastTs) < 850)) return false;
+                el.setAttribute('data-studio-thought-ts', String(now));
+                el.setAttribute('data-studio-thought-clicks', String(clicks + 1));
                 try { el.click(); return true; } catch (e) { return false; }
             }
 
@@ -1374,7 +1568,7 @@ object PlaygroundWebBridge {
                 var detailsEls = queryAllDeep(turnRoot, 'details');
                 for (var d = 0; d < detailsEls.length; d++) {
                     if (!detailsEls[d].open && (isThoughtHeaderButton(detailsEls[d].querySelector('summary')) ||
-                        !!detailsEls[d].closest('ms-thought-chunk, ms-thinking-chunk, .thought-container'))) {
+                        !!detailsEls[d].closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, [class*="thought" i]'))) {
                         detailsEls[d].open = true;
                     }
                 }
@@ -1384,31 +1578,29 @@ object PlaygroundWebBridge {
                 for (var i = 0; i < matHeaders.length; i++) {
                     var hdr = matHeaders[i];
                     var panel = hdr.closest ? hdr.closest('mat-expansion-panel') : null;
-                    var inThought = !!(hdr.closest && hdr.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel')) || isThoughtHeaderButton(hdr);
+                    var inThought = !!(hdr.closest && hdr.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, [class*="thought" i], [class*="thinking" i]')) ||
+                        isThoughtHeaderButton(hdr);
                     if (!inThought) continue;
-                    var expanded = hdr.getAttribute('aria-expanded') === 'true' ||
-                        (panel && panel.classList && panel.classList.contains('mat-expanded'));
-                    if (!expanded) {
-                        markAndClickThoughtToggle(hdr);
-                    }
+                    markAndClickThoughtToggle(hdr, panel);
                 }
 
-                // 2. Custom Angular buttons/toggles inside ms-thought-chunk or anywhere in turn labeled "Thought"
+                // 2. Custom Angular buttons/toggles labeled "Thought" or accordion triggers inside thought chunks
                 var toggles = queryAllDeep(turnRoot, 'button, [role="button"], summary');
                 for (var j = 0; j < toggles.length; j++) {
                     var tg = toggles[j];
-                    var inChunk = !!(tg.closest && tg.closest('ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel'));
-                    if (!inChunk && !isThoughtHeaderButton(tg)) continue;
-                    var ariaExp = tg.getAttribute('aria-expanded');
-                    if (ariaExp !== 'true') {
-                        markAndClickThoughtToggle(tg);
+                    var scope = findThoughtWrapper(tg);
+                    var inChunk = !!(tg.closest && tg.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, [class*="thought" i], [class*="thinking" i]'));
+                    var hasExpAttr = tg.hasAttribute('aria-expanded');
+                    var hasCollapsedIcon = false;
+                    var tgIcons = queryAllDeep(tg, 'mat-icon');
+                    for (var ti = 0; ti < tgIcons.length; ti++) {
+                        var tic = (tgIcons[ti].textContent || '').trim().toLowerCase();
+                        if (tic === 'expand_more' || tic === 'keyboard_arrow_down' || tic === 'chevron_right' || tic === 'arrow_right') {
+                            hasCollapsedIcon = true;
+                        }
                     }
-                }
-
-                // 3. Fallback clickable headers inside ms-thought-chunk
-                var chunkClickable = queryAllDeep(turnRoot, 'ms-thought-chunk .thought-header, ms-thought-chunk header, ms-thought-chunk [class*="header" i]');
-                for (var k = 0; k < chunkClickable.length; k++) {
-                    markAndClickThoughtToggle(chunkClickable[k]);
+                    if (!isThoughtHeaderButton(tg) && !(inChunk && (hasExpAttr || hasCollapsedIcon))) continue;
+                    markAndClickThoughtToggle(tg, scope);
                 }
             }
 
@@ -1420,7 +1612,7 @@ object PlaygroundWebBridge {
                 var roleAttr = (turn.getAttribute('data-turn-role') || '').toLowerCase();
                 if (roleAttr.indexOf('user') !== -1) continue;
                 var hasModelSignal = roleAttr.indexOf('model') !== -1 ||
-                    queryAllDeep(turn, '.model-prompt-container, ms-thought-chunk, ms-thinking-chunk, .markdown-body, .prose, ms-cmark-node').length > 0;
+                    queryAllDeep(turn, '.model-prompt-container, ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .markdown-body, .prose, ms-cmark-node').length > 0;
                 if (!hasModelSignal) {
                     var headTxt = (turn.innerText || turn.textContent || '').trim();
                     if (/^Model(?:\s*[•·]\s*\d{1,2}:\d{2}|$)/im.test(headTxt) &&
@@ -1452,17 +1644,22 @@ object PlaygroundWebBridge {
                 isGenerating = true;
             }
 
-            // Expand collapsed Thought toggle if needed
+            // Expand collapsed Thought toggle if needed (never collapses already expanded thoughts)
             expandThoughtToggles(targetTurn);
 
             // Extract model thoughts cleanly without UI chrome/header labels
             function isThoughtChrome(node) {
                 if (!node || node.nodeType !== 1) return false;
                 var tag = (node.tagName || '').toUpperCase();
-                if (tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' ||
+                if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' ||
                     tag === 'MAT-EXPANSION-PANEL-HEADER' || tag === 'SUMMARY') return true;
-                var role = (node.getAttribute('role') || '').toLowerCase();
-                if (role === 'button') return true;
+                if (tag === 'BUTTON' || (node.getAttribute('role') || '').toLowerCase() === 'button') {
+                    // Skip "Thought" pill button, keep inner sub-step labels if useful
+                    if (isThoughtHeaderButton(node)) return true;
+                    var btnTxt = cleanControlText(node);
+                    if (/^(expand_more|expand_less|keyboard_arrow_down|keyboard_arrow_up|auto_awesome|check|close)$/.test(btnTxt)) return true;
+                    return true;
+                }
                 var cls = (node.className || '').toString().toLowerCase();
                 if (cls.indexOf('thought-header') !== -1 || cls.indexOf('panel-header') !== -1 ||
                     cls.indexOf('material-icons') !== -1 || cls.indexOf('material-symbols') !== -1) return true;
@@ -1470,33 +1667,66 @@ object PlaygroundWebBridge {
             }
 
             var thoughtParts = [];
-            var thoughtContainers = queryAllDeep(
+            var thoughtContainers = [];
+            var seenThoughtNodes = [];
+            function pushThoughtContainer(el) {
+                if (!el) return;
+                if (seenThoughtNodes.indexOf(el) !== -1) return;
+                seenThoughtNodes.push(el);
+                thoughtContainers.push(el);
+            }
+
+            var explicitThoughts = queryAllDeep(
                 targetTurn,
-                'ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel, [class*="thought-chunk" i], [class*="thought-container" i]'
+                'ms-thought-chunk, ms-thinking-chunk, ms-model-thought, ' +
+                '.thought-container, .thinking-panel, [class*="thought-chunk" i], [class*="thought-container" i], ' +
+                '[class*="thought-wrapper" i], [class*="thought-section" i], [class*="thoughts" i]'
             );
+            for (var e = 0; e < explicitThoughts.length; e++) {
+                pushThoughtContainer(explicitThoughts[e]);
+            }
+
+            var panels = queryAllDeep(targetTurn, 'mat-expansion-panel');
+            for (var p = 0; p < panels.length; p++) {
+                var hdrEl = panels[p].querySelector('mat-expansion-panel-header');
+                if (isThoughtHeaderButton(hdrEl)) {
+                    pushThoughtContainer(panels[p]);
+                }
+            }
+
             if (thoughtContainers.length === 0) {
-                var panels = queryAllDeep(targetTurn, 'mat-expansion-panel');
-                for (var p = 0; p < panels.length; p++) {
-                    var hdrEl = panels[p].querySelector('mat-expansion-panel-header');
-                    if (isThoughtHeaderButton(hdrEl)) {
-                        thoughtContainers.push(panels[p]);
+                var hdrBtns = queryAllDeep(targetTurn, 'button, [role="button"], summary');
+                for (var hb = 0; hb < hdrBtns.length; hb++) {
+                    if (isThoughtHeaderButton(hdrBtns[hb])) {
+                        var wrap = findThoughtWrapper(hdrBtns[hb]);
+                        if (wrap && wrap !== targetTurn) {
+                            pushThoughtContainer(wrap);
+                        }
                     }
                 }
             }
+
             for (var c = 0; c < thoughtContainers.length; c++) {
                 var tc = thoughtContainers[c];
-                // Skip nested containers already inside an outer ms-thought-chunk
-                if (tc.parentElement && tc.parentElement.closest && tc.parentElement.closest('ms-thought-chunk, .thought-container, .thinking-panel')) {
+                var parentWrap = tc.parentElement && tc.parentElement.closest
+                    ? tc.parentElement.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .thought-container, .thinking-panel, [class*="thought-chunk" i], [class*="thought-container" i]')
+                    : null;
+                if (parentWrap && seenThoughtNodes.indexOf(parentWrap) !== -1) {
                     continue;
                 }
-                var bodyNodes = queryAllDeep(tc, '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose');
+                var bodyNodes = queryAllDeep(
+                    tc,
+                    '.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ' +
+                    '[class*="thought-content" i], [class*="thought-text" i], [class*="thinking-content" i], ' +
+                    'ms-cmark-node, .markdown-body, .prose'
+                );
                 var tcText = '';
                 if (bodyNodes.length > 0) {
                     var sub = [];
                     for (var b = 0; b < bodyNodes.length; b++) {
                         var bn = bodyNodes[b];
                         if (bn.parentElement && bn.parentElement.closest &&
-                            bn.parentElement.closest('.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, ms-cmark-node, .markdown-body, .prose')) {
+                            bn.parentElement.closest('.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, [class*="thought-content" i], [class*="thought-text" i], ms-cmark-node, .markdown-body, .prose')) {
                             continue;
                         }
                         var txtB = extractReadableText(bn, isThoughtChrome);
@@ -1508,6 +1738,7 @@ object PlaygroundWebBridge {
                 }
                 tcText = tcText
                     .replace(/^(Thoughts?|Thinking(\s+Process)?|Expand to view model thoughts|Размышления)\s*\n*/i, '')
+                    .replace(/^(?:expand_more|expand_less|keyboard_arrow_down|keyboard_arrow_up|auto_awesome)\s+/gi, '')
                     .trim();
                 if (tcText) thoughtParts.push(tcText);
             }

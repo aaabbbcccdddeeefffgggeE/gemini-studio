@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -283,6 +284,12 @@ fun StudioApp(
                             .zIndex(1f)
                             .background(MaterialTheme.colorScheme.background)
                     ) {
+                        LaunchedEffect(uiState.attachmentError) {
+                            val err = uiState.attachmentError
+                            if (!err.isNullOrBlank()) {
+                                showMessage(err)
+                            }
+                        }
                         GeminiChatScreen(
                             apiKey = uiState.preferences.geminiApiKey,
                             selectedModelId = uiState.preferences.selectedModelId,
@@ -304,9 +311,11 @@ fun StudioApp(
                             hasOpenedWebStudio = uiState.hasOpenedWebStudio,
                             composerText = uiState.composerText,
                             pendingAttachments = uiState.pendingAttachments,
+                            attachmentError = uiState.attachmentError,
                             isStreaming = uiState.isStreaming,
                             statusNotice = uiState.statusNotice,
                             onComposerChange = viewModel::updateComposerText,
+                            onDismissAttachmentError = viewModel::dismissAttachmentError,
                             onSendMessage = viewModel::sendGeminiMessage,
                             onStopStreaming = viewModel::stopStreaming,
                             onNewChat = { viewModel.startNewChat() },

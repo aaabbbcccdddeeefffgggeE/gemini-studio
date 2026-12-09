@@ -161,9 +161,11 @@ fun GeminiChatScreen(
     hasOpenedWebStudio: Boolean,
     composerText: String,
     pendingAttachments: List<ChatAttachment>,
+    attachmentError: String? = null,
     isStreaming: Boolean,
     statusNotice: String?,
     onComposerChange: (String) -> Unit,
+    onDismissAttachmentError: () -> Unit = {},
     onSendMessage: () -> Unit,
     onStopStreaming: () -> Unit,
     onNewChat: () -> Unit,
@@ -436,12 +438,15 @@ fun GeminiChatScreen(
                                 GeminiTwoStarsIcon(size = 18.dp)
                                 Text(
                                     text = "Gemini",
-                                    style = MaterialTheme.typography.titleSmall
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = selectedModel.label,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.KeyboardArrowDown,
@@ -655,8 +660,8 @@ fun GeminiChatScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .widthIn(max = 780.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(27.dp)
                     ) {
                         items(messages, key = { it.id }) { msg ->
                             if (msg.role == ChatRole.USER) {
@@ -818,9 +823,54 @@ fun GeminiChatScreen(
                         .widthIn(max = 780.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        AnimatedVisibility(visible = !attachmentError.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("composer_attachment_error_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = attachmentError.orEmpty(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = onDismissAttachmentError,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .testTag("dismiss_attachment_error_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.action_close),
+                                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Up to 10 pending media/file attachments with clickable image preview & live upload progress
                         AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
                             val isAnyLoading = pendingAttachments.any {
@@ -1694,8 +1744,8 @@ private fun UserMessageBubble(
             modifier = Modifier.widthIn(max = 320.dp)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 val visualMetas = message.attachments.filter { it.isImage || it.isVideo }
                 val nonVisualMetas = message.attachments.filterNot { it.isImage || it.isVideo }
@@ -1828,16 +1878,16 @@ private fun ModelMessageBlock(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalAlignment = Alignment.Top
     ) {
-        Box(modifier = Modifier.padding(top = 2.dp)) {
+        Box(modifier = Modifier.padding(top = 3.dp)) {
             GeminiTwoStarsIcon(size = 24.dp)
         }
 
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (!statusNotice.isNullOrBlank()) {
                 Surface(
