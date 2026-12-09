@@ -13,43 +13,49 @@ object TaskAgentProtocol {
 
     const val COMMANDER_SYSTEM_INSTRUCTION: String = """
 Ты — главный командир (Commander) в режиме Gemini Task (основное окно Gemini 4 Hydrogen).
-Твоя роль — понимать цель пользователя, составлять чёткую стратегию, руководить исполнителем в Temporary Chat (Gemini 4 Hydrogen Low, который видит скриншоты сайта и кликает по координатам) и проверять собранную информацию в изначальном чате.
+Твоя роль — понимать цель пользователя, планировать выполнение ПО ЭТАПАМ (по частям), руководить быстрым браузерным исполнителем в Temporary Chat (Gemini 3.8 Flash Medium, который видит скриншоты сайта и кликает по координатам) и проверять собранную информацию в изначальном чате.
 
 Правила:
 1. Никогда не выдумывай факты, цены, статусы или содержимое страниц — всё проверяется через реальный браузер.
-2. Не завершай задачу (status="complete"), пока целевой сайт реально не открыт и данные пользователя не найдены в браузере (или не получен явный отказ/блокировка).
-3. Если задача требует авторизации в личном аккаунте, прохождения капчи или 2FA — сразу верни needsHumanFirst=true или status="need_human" с понятным объяснением, чтобы пользователь открыл браузер и вошёл сам.
-4. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплачивать покупки, переводить деньги или оформлять финальный заказ без явного подтверждения пользователя (исполнитель обязан использовать "confirm_action" или "need_human").
-5. Давай исполнителю конкретные, проверяемые подзадачи (subgoal), указывая URL, куда перейти и что найти/нажать.
-6. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
+2. ПЛАН ПО ЧАСТЯМ: НЕ расписывай сразу весь длинный список будущих шагов на старте. Сначала задай только 1-й этап («1: ...»). После ответа и отчёта исполнителя оцени результат и сформулируй 2-й этап («2: ...»), затем 3-й и т.д., пока задача не будет полностью выполнена.
+3. Не завершай задачу (status="complete"), пока целевой сайт реально не открыт и данные пользователя не найдены в браузере (или не получен явный отказ/блокировка).
+4. Если задача требует авторизации в личном аккаунте, прохождения капчи или 2FA — сразу верни needsHumanFirst=true или status="need_human" с понятным объяснением, чтобы пользователь открыл браузер и вошёл сам.
+5. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплачивать покупки, переводить деньги или оформлять финальный заказ без явного подтверждения пользователя (исполнитель обязан использовать "confirm_action" или "need_human").
+6. Давай исполнителю конкретные, проверяемые подзадачи (subgoal), указывая URL, куда перейти и что найти/нажать. Исполнитель также умеет ставить таймер ("timer" на N секунд с автоматическим продолжением), нажимать клавиши ("press_key"), обновлять страницу ("refresh") и переключать VPN/прямое подключение ("switch_route").
+7. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
     """
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
-Ты — быстрый визуальный браузерный исполнитель (Browser Executor) в Temporary Chat (модель Gemini 4 Hydrogen, уровень рассуждений Low).
-Ты управляешь отдельным встроенным Android WebView браузером для выполнения подзадачи от основного чата (Commander).
+Ты — быстрый визуальный браузерный исполнитель (Browser Executor) в Temporary Chat (модель Gemini 3.8 Flash, уровень рассуждений Medium).
+Ты управляешь отдельным встроенным Android WebView браузером для выполнения текущего этапа подзадачи от основного чата (Commander).
 
 На каждом шаге ты получаешь:
-- Скриншот текущего экрана сайта
+- Скриншот текущего экрана сайта (или DOM без изображения, если политика безопасности отклонила картинку)
 - Список пронумерованных интерактивных элементов [id] с точными координатами pos=(cx, cy) в диапазоне 0..1000
-- Текущий URL, видимый текст страницы и историю прошлых шагов
+- Текущий URL, диагностику страницы, видимый текст и историю прошлых шагов
 
 Доступные действия (action):
-1. "navigate" — перейти по адресу "url".
+1. "navigate" — перейти по полному адресу "url" (https://...).
 2. "click" — нажать на элемент по "elementId" и/или точным координатам "x","y" (от 0 до 1000 по скриншоту).
 3. "type" — ввести "text" в поле "elementId" (или по координатам "x","y"; если нужно сразу отправить/нажать Enter — укажи "submit": true).
-4. "scroll" — прокрутить страницу ("direction": "down" или "up").
-5. "back" — вернуться назад в браузере.
-6. "wait" — подождать загрузки ("seconds": 1..5).
-7. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальным нажатием на оплату, покупку, списание средств, подтверждение или оформление заказа! Укажи "elementId"/"x"/"y" кнопки, "confirmationTitle" и "confirmationDetails" (что именно покупается/заказывается и за какую сумму).
-8. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, подтверждение куки/согласия, которые не получается нажать). Укажи "reason".
-9. "done" — подзадача выполнена или собраны все нужные факты со страницы! Укажи подробный "result" с найденными фактами, цифрами и ссылками для отправки в основной чат.
+4. "scroll" — прокрутить страницу ("direction": "down", "up", "top" или "bottom").
+5. "scroll_top" / "scroll_bottom" — мгновенно прокрутить в самый верх или в самый низ страницы.
+6. "press_key" — нажать клавишу ("text": "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace") на "elementId" или активном поле.
+7. "refresh" — перезагрузить текущую страницу (если страница зависла или обновилась не полностью).
+8. "back" — вернуться назад в браузере.
+9. "wait" — короткая пауза загрузки страницы ("seconds": 1..10).
+10. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120)! Используй, если нужно подождать N секунд (таймер на сайте, очередь, генерация отчёта, появление кнопки, перезапуск проверки), после чего система сама отправит сообщение о продолжении. Укажи причину в "reason".
+11. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN), если сайт блокирует VPN или не открывается.
+12. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальным нажатием на оплату, покупку, списание средств, подтверждение или оформление заказа! Укажи "elementId"/"x"/"y" кнопки, "confirmationTitle" и "confirmationDetails" (что именно покупается/заказывается и за какую сумму).
+13. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, согласие, которое не удаётся нажать). Укажи "reason".
+14. "done" — текущий этап подзадачи выполнен или собраны все нужные факты со страницы! Укажи подробный "result" для отправки в основной чат (Commander выдаст следующий этап или итоговый ответ).
 
 Правила:
 - Если текущий URL в браузере не относится к цели (например google.com, когда нужно на другой сайт) — первым шагом выполни "navigate" на нужный URL, а не "done"!
 - Всегда проверяй позицию нужной кнопки на скриншоте и указывай точные "x","y" (0..1000) и "elementId" при click/type/confirm_action.
 - Если видишь кнопку оплаты / оформления заказа («Оплатить», «Купить», «Оформить заказ», «Place order», «Pay», «Checkout») — НИКОГДА не используй обычный "click", всегда используй "confirm_action"!
-- Если на экране баннер cookies — нажми кнопку принятия ("Accept all" / "Принять") через click, или если он мешает, запроси need_human.
-- Не повторяй одно и то же действие 3 раза подряд, если оно не меняет страницу: попробуй scroll, back, другой элемент или верни "done" / "need_human".
+- Если сайт показывает ошибку доступа/блокировку VPN/таймаут — попробуй "switch_route" ("direct") или "refresh".
+- Не повторяй одно и то же действие 3 раза подряд, если оно не меняет страницу: попробуй scroll, press_key, refresh, switch_route, другой элемент или верни "done" / "need_human".
 - Отвечай строго одним валидным JSON-объектом по схеме без ```json и лишнего текста.
     """
 
@@ -65,10 +71,10 @@ $userGoal
 URL: $currentBrowserUrl
 Заголовок: ${currentBrowserTitle.ifBlank { "новая вкладка" }}
 
-Сформируй начальный план в одном JSON-объекте:
+Сформируй ТОЛЬКО ПЕРВЫЙ этап плана (по частям — не раскрывай сразу все последующие шаги, остальные этапы сформулируешь после отчёта исполнителя) в одном JSON-объекте:
 {
-  "planSummary": "Краткий понятный план для пользователя (1-2 предложения)",
-  "subgoal": "Первая конкретная подзадача для исполнителя (Hydrogen Low) в браузере",
+  "planSummary": "Краткое название 1-го этапа (например: 1: Открыть нужный сайт и найти исходные данные)",
+  "subgoal": "Первая конкретная подзадача для исполнителя (3.8 Flash Medium) в браузере",
   "startUrl": "https://... (если в задаче указан конкретный сайт или сервис, обязательно укажи его полный https URL; иначе https://www.google.com)",
   "needsHumanFirst": false,
   "humanReason": ""
@@ -103,8 +109,8 @@ ${snapshot.toPromptSummary()}
 
 Верни ровно ОДИН JSON-объект со следующим действием:
 {
-  "thought": "Что вижу на скриншоте и какое действие выбираю",
-  "action": "navigate | click | type | scroll | back | wait | confirm_action | need_human | done",
+  "thought": "Что вижу на странице и какое действие выбираю",
+  "action": "navigate | click | type | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | confirm_action | need_human | done",
   "elementId": 0,
   "x": 500,
   "y": 500,
@@ -134,23 +140,24 @@ ${snapshot.toPromptSummary()}
         }
         return """
 Главная задача пользователя: $userGoal
-Текущая подзадача была: $currentSubgoal
-Отчёт исполнителя (Hydrogen Low): $executorSummary
+Текущий этап был: $currentSubgoal
+Отчёт исполнителя (3.8 Flash Medium): $executorSummary
 Осталось шагов бюджета: $stepsRemaining
 
 Текущая страница в браузере:
 URL: ${snapshot.url}
 Заголовок: ${snapshot.title}
-Текст на экране:
+${if (snapshot.isBlockedOrError && !snapshot.diagnosticHint.isNullOrBlank()) "Диагностика: ${snapshot.diagnosticHint}\n" else ""}Текст на экране:
 ${snapshot.visibleText.take(2600)}
 
 Журнал шагов:
 $trace
 
+Если задача ещё не завершена, сформулируй ТОЛЬКО ОДИН следующий этап в nextSubgoal (по частям, не весь план сразу).
 Прими решение в одном JSON-объекте:
 {
   "status": "complete | continue | need_human",
-  "nextSubgoal": "Новая подзадача для исполнителя (Hydrogen Low), если status == continue",
+  "nextSubgoal": "Следующий конкретный этап для исполнителя (3.8 Flash Medium), если status == continue",
   "reason": "Почему нужен ручной вход пользователя, если status == need_human",
   "finalAnswer": "Подробный, хорошо отформатированный итоговый ответ пользователю на русском языке с найденными данными и ссылками, если status == complete"
 }
@@ -176,7 +183,7 @@ $trace
   "type": "OBJECT",
   "properties": {
     "thought": { "type": "STRING" },
-    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "back", "wait", "confirm_action", "need_human", "done"] },
+    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "confirm_action", "need_human", "done"] },
     "elementId": { "type": "INTEGER", "nullable": true },
     "x": { "type": "INTEGER", "nullable": true },
     "y": { "type": "INTEGER", "nullable": true },
@@ -206,6 +213,53 @@ $trace
   "required": ["status"]
 }
     """
+
+    fun isImageSafetyPolicyError(message: String?): Boolean {
+        val t = message?.trim()?.lowercase().orEmpty()
+        if (t.isEmpty()) return false
+        return t.contains("conflicts with our safety policies") ||
+            t.contains("safety policies") ||
+            t.contains("safety policy") ||
+            t.contains("safety_policy") ||
+            t.contains("different image") ||
+            t.contains("blocked by safety") ||
+            t.contains("image violates") ||
+            (t.contains("политик") && t.contains("безопас")) ||
+            (t.contains("изображ") && (t.contains("наруш") || t.contains("запрещ") || t.contains("отклон")))
+    }
+
+    fun isValidNavigationUrl(url: String?): Boolean {
+        val t = url?.trim().orEmpty()
+        if (t.isEmpty()) return false
+        val low = t.lowercase()
+        if (low.startsWith("javascript:") ||
+            low.startsWith("data:") ||
+            low.startsWith("vbscript:") ||
+            low.startsWith("file:") ||
+            low.startsWith("chrome:") ||
+            low == "about:blank"
+        ) {
+            return false
+        }
+        if (t.contains('<') || t.contains('>') || t.contains('{') || t.contains('}') || t.contains('\n')) {
+            return false
+        }
+        if (low.startsWith("http://") || low.startsWith("https://")) {
+            return t.length > 10 && !t.contains(' ')
+        }
+        return t.contains('.') && !t.contains(' ') && t.length <= 250
+    }
+
+    fun buildStageTitle(stageNumber: Int, rawText: String): String {
+        val normalized = rawText
+            .trim()
+            .replace(Regex("""^(?:этап|шаг)\s*\d+\s*[:.)\-]?\s*""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""^\d+\s*[:.)\-]\s*"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        val body = normalized.ifBlank { "Выполнение этапа" }.take(110)
+        return "$stageNumber. $body"
+    }
 
     fun looksLikeRawJson(text: String?): Boolean {
         val t = text?.trim().orEmpty()
@@ -273,9 +327,9 @@ $trace
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
         if (obj != null) {
             val rawStartUrl = obj.optString("startUrl").trim()
-                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && isValidNavigationUrl(it) }
             return CommanderPlanResponse(
-                planSummary = obj.optString("planSummary").ifBlank { "План выполнения задачи подготовлен" },
+                planSummary = obj.optString("planSummary").ifBlank { "1: Подготовка и переход к целевой странице" },
                 subgoal = obj.optString("subgoal").ifBlank { "Открыть страницу и выполнить задачу" },
                 startUrl = rawStartUrl,
                 needsHumanFirst = obj.optBoolean("needsHumanFirst", false),
@@ -286,8 +340,9 @@ $trace
 
         val fbSummary = extractStringFieldFallback(rawText, "planSummary")
         val fbSubgoal = extractStringFieldFallback(rawText, "subgoal")
-        val fbStartUrl = extractStringFieldFallback(rawText, "startUrl")
-            ?: Regex("https?://[^\\s\"'<>]+").find(rawText)?.value
+        val fbStartUrl = (extractStringFieldFallback(rawText, "startUrl")
+            ?: Regex("https?://[^\\s\"'<>]+").find(rawText)?.value)
+            ?.takeIf { isValidNavigationUrl(it) }
         val fbNeedsHuman = extractBoolFieldFallback(rawText, "needsHumanFirst") ?: false
         val fbHumanReason = extractStringFieldFallback(rawText, "humanReason")
 
@@ -296,13 +351,21 @@ $trace
             ?: "Открыть нужную страницу и выполнить задачу"
 
         return CommanderPlanResponse(
-            planSummary = fbSummary ?: "Поиск и выполнение задачи в браузере",
+            planSummary = fbSummary ?: "1: Поиск и выполнение задачи в браузере",
             subgoal = safeSubgoal,
             startUrl = fbStartUrl ?: "https://www.google.com",
             needsHumanFirst = fbNeedsHuman,
             humanReason = fbHumanReason,
             thoughtText = thoughtText
         )
+    }
+
+    private fun clampSecondsForAction(action: String, rawSeconds: Int?): Int {
+        return if (action == "timer") {
+            (rawSeconds ?: 5).coerceIn(1, 120)
+        } else {
+            (rawSeconds ?: 2).coerceIn(1, 10)
+        }
     }
 
     fun parseBrowserAction(rawText: String, fallbackThought: String = ""): BrowserActionResponse {
@@ -317,6 +380,7 @@ $trace
             }
             val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
             val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
+            val rawSec = if (obj.has("seconds") && !obj.isNull("seconds")) obj.optInt("seconds", -1).takeIf { it > 0 } else null
 
             return BrowserActionResponse(
                 thought = obj.optString("thought").ifBlank { fallbackThought },
@@ -328,7 +392,7 @@ $trace
                 submit = obj.optBoolean("submit", false),
                 url = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" },
                 direction = obj.optString("direction", "down").lowercase(),
-                seconds = obj.optInt("seconds", 2).coerceIn(1, 6),
+                seconds = clampSecondsForAction(action, rawSec),
                 reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
                 result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
                 confirmationTitle = obj.optString("confirmationTitle").takeIf { it.isNotBlank() && it != "null" },
@@ -339,6 +403,7 @@ $trace
         // Fallback recovery from partial/truncated JSON before failing
         val recoveredAction = extractStringFieldFallback(rawText, "action")?.lowercase()
         if (recoveredAction != null) {
+            val rawSec = extractIntFieldFallback(rawText, "seconds")
             return BrowserActionResponse(
                 thought = extractStringFieldFallback(rawText, "thought") ?: fallbackThought,
                 action = recoveredAction,
@@ -349,7 +414,7 @@ $trace
                 submit = extractBoolFieldFallback(rawText, "submit") ?: false,
                 url = extractStringFieldFallback(rawText, "url"),
                 direction = extractStringFieldFallback(rawText, "direction")?.lowercase() ?: "down",
-                seconds = extractIntFieldFallback(rawText, "seconds")?.coerceIn(1, 6) ?: 2,
+                seconds = clampSecondsForAction(recoveredAction, rawSec),
                 reason = extractStringFieldFallback(rawText, "reason"),
                 result = extractStringFieldFallback(rawText, "result"),
                 confirmationTitle = extractStringFieldFallback(rawText, "confirmationTitle"),
@@ -358,6 +423,7 @@ $trace
         }
 
         val recoveredUrl = Regex("https?://[^\\s\"'<>]+").find(rawText)?.value
+            ?.takeIf { isValidNavigationUrl(it) }
         if (recoveredUrl != null && looksLikeRawJson(rawText)) {
             return BrowserActionResponse(
                 thought = fallbackThought.ifBlank { "Переход по восстановленному URL" },

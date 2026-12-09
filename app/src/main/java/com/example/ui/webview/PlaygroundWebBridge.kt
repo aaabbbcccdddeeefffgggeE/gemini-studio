@@ -259,18 +259,26 @@ object PlaygroundWebBridge {
                     var openedDrawer = false;
                     var tempBtns = queryAllDeep(
                         document,
-                        'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i], button[aria-label*="Private" i], button[aria-label*="Временн" i], button[aria-label*="Приват" i]'
+                        'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i], button[aria-label*="Private" i], button[aria-label*="Временн" i], button[aria-label*="Приват" i], [class*="temporary-chat" i] button, ms-temporary-chat-toggle button'
                     );
                     if ($wantTemp && window.location && window.location.href && window.location.href.indexOf('temporary=true') === -1) {
                         for (var t = 0; t < tempBtns.length; t++) {
                             var tb = tempBtns[t];
-                            var checked = tb.getAttribute('aria-pressed') === 'true' || tb.getAttribute('aria-checked') === 'true';
+                            var checked = tb.getAttribute('aria-pressed') === 'true' || tb.getAttribute('aria-checked') === 'true' || tb.getAttribute('aria-selected') === 'true';
                             if (!checked) { try { tb.click(); } catch (e) {} break; }
                         }
                     } else if (!$wantTemp) {
                         for (var t2 = 0; t2 < tempBtns.length; t2++) {
                             var tb2 = tempBtns[t2];
-                            var checked2 = tb2.getAttribute('aria-pressed') === 'true' || tb2.getAttribute('aria-checked') === 'true';
+                            var t2Aria = (tb2.getAttribute('aria-label') || tb2.getAttribute('mattooltip') || '').toLowerCase();
+                            var t2Cls = (tb2.className || '').toString().toLowerCase();
+                            var checked2 = tb2.getAttribute('aria-pressed') === 'true' ||
+                                tb2.getAttribute('aria-checked') === 'true' ||
+                                tb2.getAttribute('aria-selected') === 'true' ||
+                                /\b(active|selected|checked|enabled|toggled|on)\b/.test(t2Cls) ||
+                                t2Aria.indexOf('disable') !== -1 ||
+                                t2Aria.indexOf('turn off') !== -1 ||
+                                t2Aria.indexOf('exit') !== -1;
                             if (checked2) { try { tb2.click(); } catch (e) {} break; }
                         }
                     }
@@ -422,13 +430,25 @@ object PlaygroundWebBridge {
                     }
 
                     // Select model option trigger if dropdown is visible and shows a different model
-                    var wantModel = $modelJson.toLowerCase();
-                    var modelTriggers = queryAllDeep(document, 'ms-model-selector button, button[aria-label*="model" i], [class*="model-selector" i] button');
+                    var wantModel = $modelJson.toLowerCase().trim();
+                    var wantTokens = wantModel.split(/\s+/).filter(function(tok) { return tok.length > 0; });
+                    function matchesWantedModel(textLower) {
+                        if (!textLower || !wantModel) return false;
+                        if (textLower.indexOf(wantModel) !== -1) return true;
+                        if (wantTokens.length === 0) return false;
+                        for (var wt = 0; wt < wantTokens.length; wt++) {
+                            if (textLower.indexOf(wantTokens[wt]) === -1) return false;
+                        }
+                        return true;
+                    }
+                    var modelTriggers = queryAllDeep(document, 'ms-model-selector button, button[aria-label*="model" i], [class*="model-selector" i] button, ms-model-selector');
                     var openedModelPicker = false;
                     for (var m = 0; m < modelTriggers.length; m++) {
                         var mt = modelTriggers[m];
-                        var cur = (mt.innerText || mt.textContent || '').toLowerCase();
-                        if (cur && cur.indexOf('hydrogen') === -1 && wantModel.indexOf('hydrogen') !== -1) {
+                        var mr = mt.getBoundingClientRect();
+                        if (mr.width < 12 || mr.height < 12) continue;
+                        var cur = (mt.innerText || mt.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (cur && !matchesWantedModel(cur)) {
                             try { mt.click(); openedModelPicker = true; } catch (e) {}
                             break;
                         }
@@ -445,21 +465,41 @@ object PlaygroundWebBridge {
             evaluateJsSuspend(webView, applyScript).orEmpty()
         }
 
-        // If model picker opened, click matching Hydrogen option
+        // If model picker opened, click matching option for config.modelLabel
         if (settingsResult.contains("\"openedModelPicker\":true")) {
-            delay(220L)
+            delay(260L)
             withContext(Dispatchers.Main) {
                 evaluateJsSuspend(
                     webView,
                     """
                     (function() {
                         $QUERY_ALL_DEEP_JS
-                        var opts = queryAllDeep(document, 'mat-option, [role="option"], [role="menuitem"], .model-option');
+                        var wantModel = $modelJson.toLowerCase().trim();
+                        var wantTokens = wantModel.split(/\s+/).filter(function(tok) { return tok.length > 0; });
+                        function matchesOption(txt) {
+                            if (!txt || !wantModel) return false;
+                            if (txt.indexOf(wantModel) !== -1) return true;
+                            if (wantTokens.length === 0) return false;
+                            for (var wt = 0; wt < wantTokens.length; wt++) {
+                                if (txt.indexOf(wantTokens[wt]) === -1) return false;
+                            }
+                            return true;
+                        }
+                        var opts = queryAllDeep(document, 'mat-option, [role="option"], [role="menuitem"], .model-option, ms-model-option, button[class*="model" i]');
                         for (var i = 0; i < opts.length; i++) {
-                            var txt = (opts[i].innerText || opts[i].textContent || '').toLowerCase();
-                            if (txt.indexOf('hydrogen') !== -1) {
+                            var txt = (opts[i].innerText || opts[i].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (matchesOption(txt)) {
                                 try { opts[i].click(); } catch (e) {}
                                 return 'MODEL_SELECTED';
+                            }
+                        }
+                        // Fallback: match primary key token (e.g. "flash" or "hydrogen") if minor version label differs
+                        var keyToken = wantTokens.length > 1 ? wantTokens[wantTokens.length - 1] : wantModel;
+                        for (var j = 0; j < opts.length; j++) {
+                            var txt2 = (opts[j].innerText || opts[j].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (keyToken && txt2.indexOf(keyToken) !== -1 && (wantModel.indexOf('3.8') === -1 || txt2.indexOf('lite') === -1)) {
+                                try { opts[j].click(); } catch (e) {}
+                                return 'MODEL_SELECTED_FALLBACK';
                             }
                         }
                         return 'MODEL_NOT_FOUND';
@@ -467,7 +507,7 @@ object PlaygroundWebBridge {
                     """.trimIndent()
                 )
             }
-            delay(180L)
+            delay(200L)
         }
 
         // If Structured Output is enabled and a schema is specified, try opening Playground's schema "Edit" modal
@@ -873,7 +913,7 @@ object PlaygroundWebBridge {
         // 1. Apply system instruction, model, thinking level, Tools & Structured Output safely
         val toolsStatus = applyPlaygroundSettings(webView, config)
 
-        // 2. Ensure attachments are uploaded cleanly on Playground before submitting
+        // 2. Ensure attachments match config cleanly (clear ghost attachments on text-only turns to prevent safety-policy leaks)
         if (config.attachments.isNotEmpty()) {
             val probe = if (config.attachmentsAlreadyUploaded) {
                 inspectAttachmentUploadState(webView)
@@ -887,9 +927,16 @@ object PlaygroundWebBridge {
                     awaitAttachmentsUploaded(webView, config.attachments.size, timeoutMs = 120_000L)
                 }
                 else -> {
+                    clearComposerAttachments(webView)
                     onStatusNotice?.invoke("Загрузка вложений на сайт AI Studio…")
                     attachFilesAndWait(webView, config.attachments, timeoutMs = 120_000L)
                 }
+            }
+        } else {
+            val probe = inspectAttachmentUploadState(webView)
+            if (probe.chipCount > 0 || probe.spinnerCount > 0) {
+                clearComposerAttachments(webView)
+                delay(150L)
             }
         }
 

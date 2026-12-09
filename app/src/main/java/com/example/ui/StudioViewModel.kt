@@ -11,6 +11,7 @@ import com.example.data.GeminiApiClient
 import com.example.data.GeminiStreamEvent
 import com.example.data.SettingsRepository
 import com.example.data.StudioPreferences
+import com.example.data.TaskAgentProtocol
 import com.example.data.TaskAgentRunner
 import com.example.data.WebGroundingEngine
 import com.example.model.AppThemeMode
@@ -135,9 +136,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
-            val initialPrefs = settingsRepository.preferencesFlow.first()
+            val rawPrefs = settingsRepository.preferencesFlow.first()
+            if (rawPrefs.taskModeEnabled) {
+                settingsRepository.setTaskModeEnabled(false)
+            }
+            val initialPrefs = resolveColdLaunchPreferences(rawPrefs)
             val savedSessions = chatHistoryRepository.loadSessions()
-            val startUrl = StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            val startUrl = PlaygroundWebBridge.stripTemporaryChatParam(
+                StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            )
             val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(
                 requested = initialPrefs.thinkingLevel,
                 usePlayground = initialPrefs.usePlaygroundBridge
@@ -154,16 +161,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     taskAgentState = it.taskAgentState.copy(
                         commanderThinking = initCmdThinking,
-                        executorModelId = if (initialPrefs.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                        executorModelId = "gemini-3.8-flash",
                         executorThinking = initExecThinking,
-                        hasActiveBrowserSession = initialPrefs.taskModeEnabled,
+                        hasActiveBrowserSession = false,
                         poolState = taskPoolController.poolState.value
                     ),
                     isInitialized = true
                 )
-            }
-            if (initialPrefs.showTaskModeExperimental && initialPrefs.taskModeEnabled && initialPrefs.usePlaygroundBridge) {
-                warmUpTaskPool()
             }
             settingsRepository.preferencesFlow.collect { prefs ->
                 val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
@@ -175,7 +179,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         preferences = prefs,
                         taskAgentState = it.taskAgentState.copy(
                             commanderThinking = cmdThinking,
-                            executorModelId = if (prefs.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                            executorModelId = "gemini-3.8-flash",
                             executorThinking = execThinking,
                             hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || prefs.taskModeEnabled
                         )
@@ -279,19 +283,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (mode == StudioWorkspaceMode.GEMINI_APP && _uiState.value.preferences.usePlaygroundBridge) {
             refreshPlaygroundReadiness()
         }
-        if (mode == StudioWorkspaceMode.WEB_STUDIO) {
+        if (mode == StudioWorkspaceMode.GEMINI_APP || mode == StudioWorkspaceMode.WEB_STUDIO) {
             viewModelScope.launch {
                 webViewController.disableTemporaryChat()
                 delay(400L)
-                if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
+                val curMode = _uiState.value.activeWorkspaceMode
+                if (curMode == StudioWorkspaceMode.GEMINI_APP || curMode == StudioWorkspaceMode.WEB_STUDIO) {
                     webViewController.disableTemporaryChat()
                 }
             }
-            if (urlToLoad == null &&
-                ChatHistoryImporter.isSyncableAiStudioChatUrl(resolvedCurrentUrl)
-            ) {
-                scheduleWebChatAutoSync(resolvedCurrentUrl)
-            }
+        }
+        if (mode == StudioWorkspaceMode.WEB_STUDIO &&
+            urlToLoad == null &&
+            ChatHistoryImporter.isSyncableAiStudioChatUrl(resolvedCurrentUrl)
+        ) {
+            scheduleWebChatAutoSync(resolvedCurrentUrl)
         }
     }
 
@@ -729,7 +735,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isBuildMode = false,
                 taskAgentState = TaskAgentState(
                     commanderThinking = cmdThinking,
-                    executorModelId = if (it.preferences.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                    executorModelId = "gemini-3.8-flash",
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
@@ -770,7 +776,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 isTopBarExpanded = false,
                 taskAgentState = TaskAgentState(
                     commanderThinking = cmdThinking,
-                    executorModelId = if (it.preferences.usePlaygroundBridge) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                    executorModelId = "gemini-3.8-flash",
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
@@ -1267,7 +1273,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = current.copy(
                     phase = TaskAgentPhase.IDLE,
                     isCardMinimized = false,
-                    pendingConfirmation = null
+                    pendingConfirmation = null,
+                    timerRemainingSeconds = null,
+                    timerTotalSeconds = null,
+                    timerLabel = null
                 )
             )
         }
@@ -1341,6 +1350,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     phase = TaskAgentPhase.PAUSED_BY_USER,
                     isBrowserVisible = true,
                     pauseReason = "Пауза: войдите на сайт или примите куки, затем нажмите «Продолжить».",
+                    timerRemainingSeconds = null,
+                    timerTotalSeconds = null,
+                    timerLabel = null,
                     stepLogs = nextLogs
                 )
             )
@@ -1476,7 +1488,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
                     isBrowserVisible = false,
                     pauseReason = null,
-                    pendingConfirmation = null
+                    pendingConfirmation = null,
+                    timerRemainingSeconds = null,
+                    timerTotalSeconds = null,
+                    timerLabel = null
                 )
             )
         }
@@ -1501,7 +1516,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             goal = goal,
             commanderModelId = "gemini-4-hydrogen",
             commanderThinking = cmdThinking,
-            executorModelId = if (usePlayground) "gemini-4-hydrogen" else "gemini-3.8-flash",
+            executorModelId = "gemini-3.8-flash",
             executorThinking = execThinking,
             currentUrl = currentBrowser.currentUrl,
             pageTitle = currentBrowser.pageTitle,
@@ -1521,16 +1536,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    internal fun resolveColdLaunchPreferences(rawPrefs: StudioPreferences): StudioPreferences =
+        rawPrefs.copy(taskModeEnabled = false)
+
     internal fun resolveTaskThinkingLevels(
         requested: ThinkingLevel,
         usePlayground: Boolean = false
     ): Pair<ThinkingLevel, ThinkingLevel> {
         val commander = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
-        val executor = if (usePlayground) {
-            ThinkingLevel.LOW
-        } else {
-            GeminiApiClient.resolveEffectiveThinkingLevel("gemini-3.8-flash", requested)
-        }
+        val executor = ThinkingLevel.MEDIUM
         return commander to executor
     }
 
@@ -1592,7 +1606,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     taskAgentState = finalState.copy(
                         isBrowserVisible = false,
                         isCardMinimized = true,
-                        pendingConfirmation = null
+                        pendingConfirmation = null,
+                        timerRemainingSeconds = null,
+                        timerTotalSeconds = null,
+                        timerLabel = null
                     )
                 )
             }
@@ -1616,7 +1633,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     chatMessages = updated,
                     isStreaming = false,
                     statusNotice = null,
-                    taskAgentState = finalState
+                    taskAgentState = finalState.copy(
+                        timerRemainingSeconds = null,
+                        timerTotalSeconds = null,
+                        timerLabel = null
+                    )
                 )
             }
             persistActiveSession()
@@ -1925,20 +1946,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine fallback if Playground returns internal error with native grounding)
+                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine & image-safety fallback)
                 var attempt = 0
+                var activeAttachments = resolvedAttachments
+                var safetyRetryAttempted = false
                 while (attempt < 2) {
                     val retryProbe = if (attempt == 0) {
                         null
-                    } else if (resolvedAttachments.isNotEmpty()) {
+                    } else if (activeAttachments.isNotEmpty()) {
                         webViewController.inspectPlaygroundAttachmentUploadState()
                     } else null
                     val attemptConfig = baseConfig.copy(
                         promptText = effectivePrompt,
+                        attachments = activeAttachments,
                         attachmentsAlreadyUploaded = if (attempt == 0) {
                             alreadyUploaded
                         } else {
-                            resolvedAttachments.isNotEmpty() &&
+                            activeAttachments.isNotEmpty() &&
                                 retryProbe != null &&
                                 retryProbe.chipCount > 0 &&
                                 retryProbe.spinnerCount == 0
@@ -1979,6 +2003,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     var idleTicks = 0
                     val streamDeadline = System.currentTimeMillis() + 180_000L
                     var shouldRetryInternalError = false
+                    var shouldRetrySafetyImage = false
 
                     while (System.currentTimeMillis() < streamDeadline) {
                         delay(220L)
@@ -2023,6 +2048,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         if (readyToFinish && idleTicks >= 5) {
+                            val isImageSafetyErr = snap.answerText.isBlank() &&
+                                TaskAgentProtocol.isImageSafetyPolicyError(snap.errorText)
+                            if (isImageSafetyErr && !safetyRetryAttempted) {
+                                safetyRetryAttempted = true
+                                shouldRetrySafetyImage = true
+                                break
+                            }
                             val isTransientInternal = snap.answerText.isBlank() &&
                                 snap.errorText?.contains("internal", ignoreCase = true) == true
                             if (isTransientInternal && attempt == 0) {
@@ -2060,6 +2092,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             persistActiveSession()
                             return@launch
                         }
+                    }
+
+                    if (shouldRetrySafetyImage) {
+                        attempt++
+                        val hadEmptyUserAttachments = activeAttachments.isEmpty()
+                        activeAttachments = emptyList()
+                        webViewController.clearPlaygroundComposerAttachments()
+                        if (hadEmptyUserAttachments) {
+                            // Ghost/previous turn attachment caused safety block on follow-up message
+                            webViewController.openNewPlaygroundChat(temporary = false)
+                            delay(700L)
+                        }
+                        _uiState.update {
+                            it.copy(statusNotice = app.getString(R.string.chat_safety_image_fallback))
+                        }
+                        delay(500L)
+                        continue
                     }
 
                     if (!shouldRetryInternalError) break
@@ -2463,7 +2512,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 preferences = state.preferences.copy(usePlaygroundBridge = enabled),
                 taskAgentState = state.taskAgentState.copy(
                     commanderThinking = cmdThinking,
-                    executorModelId = if (enabled) "gemini-4-hydrogen" else "gemini-3.8-flash",
+                    executorModelId = "gemini-3.8-flash",
                     executorThinking = execThinking
                 )
             )
@@ -2722,15 +2771,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         refreshPlaygroundReadiness()
-        if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
-            if (safeUrl.contains("aistudio.google.com", ignoreCase = true)) {
-                viewModelScope.launch {
-                    webViewController.disableTemporaryChat()
-                }
+        if (_uiState.value.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB &&
+            safeUrl.contains("aistudio.google.com", ignoreCase = true)
+        ) {
+            viewModelScope.launch {
+                webViewController.disableTemporaryChat()
             }
-            if (ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)) {
-                scheduleWebChatAutoSync(safeUrl)
-            }
+        }
+        if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&
+            ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)
+        ) {
+            scheduleWebChatAutoSync(safeUrl)
         }
     }
 

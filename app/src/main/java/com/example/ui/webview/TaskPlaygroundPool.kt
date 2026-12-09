@@ -118,12 +118,14 @@ class TaskPlaygroundPoolController {
 
         var readiness = controller.inspectPlaygroundReadiness()
         val targetWrongTemp = temporary && !readiness.url.contains("temporary=true", ignoreCase = true)
-        if (readiness.status == PlaygroundStatus.WRONG_PAGE || targetWrongTemp) {
+        val dirtyNonTemp = !temporary && readiness.url.contains("temporary=true", ignoreCase = true)
+        val hasStaleTurns = readiness.turnCount > 0
+        if (readiness.status == PlaygroundStatus.WRONG_PAGE || targetWrongTemp || dirtyNonTemp || hasStaleTurns) {
             _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
             controller.openNewPlaygroundChat(temporary = temporary)
             delay(400L)
         }
-        if (readiness.status != PlaygroundStatus.READY || targetWrongTemp) {
+        if (readiness.status != PlaygroundStatus.READY || targetWrongTemp || dirtyNonTemp || hasStaleTurns) {
             _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
             readiness = controller.awaitPlaygroundReady(timeoutMs)
         }
@@ -226,7 +228,7 @@ class TaskPlaygroundPoolController {
             val status = mapReadinessToSlotStatus(readiness.status)
             _poolState.update { it.withSlotStatus(slot, status) }
             if (readiness.status == PlaygroundStatus.READY) {
-                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true)
+                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) || readiness.turnCount > 0
                 if (wrongMode) {
                     _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
                     controller.openNewPlaygroundChat(temporary = true)

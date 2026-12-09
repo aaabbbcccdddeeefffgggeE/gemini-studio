@@ -261,7 +261,12 @@
     <string name="task_preview_tap_to_open">Открыть живой браузер</string>
     <string name="task_live_preview_cd">Мини-превью экрана целевого сайта</string>
     <string name="task_timeline_header">Ход выполнения</string>
-    <string name="task_plan_header">План</string>
+    <string name="task_plan_header">Этапы плана</string>
+    <string name="task_stage_label">Этап %1$d</string>
+    <string name="task_timer_running">Таймер: %1$d сек…</string>
+    <string name="task_timer_done">Таймер завершён — продолжаю</string>
+    <string name="task_safety_image_fallback">Скриншот отклонён политикой безопасности — продолжаю по тексту страницы…</string>
+    <string name="chat_safety_image_fallback">Изображение отклонено политикой безопасности — повторяю текстовый запрос…</string>
     <string name="task_cookies_title">Cookies и сессия браузера</string>
     <string name="task_cookies_short">Куки</string>
     <string name="task_cookies_desc">Все входы и куки сохраняются между запусками. Вы можете войти на сайт вручную в браузере или вставить cookies ниже.</string>

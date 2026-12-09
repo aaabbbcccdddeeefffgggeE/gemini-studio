@@ -7,6 +7,7 @@ import com.example.data.ChatHistoryRepository
 import com.example.data.GeminiApiClient
 import com.example.data.GeminiHttpResult
 import com.example.data.GeminiStreamEvent
+import com.example.data.StudioPreferences
 import com.example.data.TaskAgentProtocol
 import com.example.data.WebGroundingEngine
 import com.example.model.AttachmentUploadStatus
@@ -885,26 +886,28 @@ class ExampleRobolectricTest {
         val defaults = vm.uiState.value.taskAgentState
         assertEquals("gemini-4-hydrogen", defaults.commanderModelId)
         assertEquals(ThinkingLevel.HIGH, defaults.commanderThinking)
-        assertEquals("gemini-4-hydrogen", defaults.executorModelId)
-        assertEquals(ThinkingLevel.LOW, defaults.executorThinking)
+        assertEquals("gemini-3.8-flash", defaults.executorModelId)
+        assertEquals(ThinkingLevel.MEDIUM, defaults.executorThinking)
+        assertEquals("Flash-1", TaskPoolSlot.LOW_1.label)
+        assertEquals("Flash-2", TaskPoolSlot.LOW_2.label)
         assertEquals(TaskAgentPhase.IDLE, defaults.phase)
         assertFalse(defaults.isBrowserVisible)
 
         vm.setThinkingLevel(ThinkingLevel.LOW)
         assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
 
         vm.setThinkingLevel(ThinkingLevel.MEDIUM)
         assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
 
         vm.setThinkingLevel(ThinkingLevel.XHIGH)
         assertEquals(ThinkingLevel.XHIGH, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
 
-        // Direct API fallback resolves Commander XHigh and Executor High (3.8 Flash)
+        // Direct API fallback also uses Commander XHigh and Executor Medium (3.8 Flash)
         assertEquals(
-            ThinkingLevel.XHIGH to ThinkingLevel.HIGH,
+            ThinkingLevel.XHIGH to ThinkingLevel.MEDIUM,
             vm.resolveTaskThinkingLevels(ThinkingLevel.XHIGH, usePlayground = false)
         )
 
@@ -1488,6 +1491,91 @@ class ExampleRobolectricTest {
         )
 
         vm.stopStreaming()
+    }
+
+    @Test
+    fun `taskAgentProtocol parses timer and additional browser actions with safe clamping`() {
+        val timerAction = TaskAgentProtocol.parseBrowserAction(
+            """{"thought":"Жду таймер генерации","action":"timer","seconds":45,"reason":"Ожидание отчёта"}"""
+        )
+        assertEquals("timer", timerAction.action)
+        assertEquals(45, timerAction.seconds)
+        assertEquals("Ожидание отчёта", timerAction.reason)
+
+        val clampedTimer = TaskAgentProtocol.parseBrowserAction(
+            """{"action":"timer","seconds":999,"reason":"Очень долгий таймер"}"""
+        )
+        assertEquals("timer", clampedTimer.action)
+        assertEquals(120, clampedTimer.seconds)
+
+        val clampedWait = TaskAgentProtocol.parseBrowserAction(
+            """{"action":"wait","seconds":50}"""
+        )
+        assertEquals("wait", clampedWait.action)
+        assertEquals(10, clampedWait.seconds)
+
+        val pressKeyAction = TaskAgentProtocol.parseBrowserAction(
+            """{"action":"press_key","elementId":2,"text":"Enter"}"""
+        )
+        assertEquals("press_key", pressKeyAction.action)
+        assertEquals(2, pressKeyAction.elementId)
+        assertEquals("Enter", pressKeyAction.text)
+
+        val refreshAction = TaskAgentProtocol.parseBrowserAction("""{"action":"refresh"}""")
+        assertEquals("refresh", refreshAction.action)
+
+        val scrollTopAction = TaskAgentProtocol.parseBrowserAction("""{"action":"scroll_top"}""")
+        assertEquals("scroll_top", scrollTopAction.action)
+
+        val scrollBottomAction = TaskAgentProtocol.parseBrowserAction("""{"action":"scroll_bottom"}""")
+        assertEquals("scroll_bottom", scrollBottomAction.action)
+
+        val switchRouteAction = TaskAgentProtocol.parseBrowserAction(
+            """{"action":"switch_route","direction":"direct"}"""
+        )
+        assertEquals("switch_route", switchRouteAction.action)
+        assertEquals("direct", switchRouteAction.direction)
+    }
+
+    @Test
+    fun `taskAgentProtocol detects safety image policy errors, validates URLs, and normalizes stage titles`() {
+        assertTrue(
+            TaskAgentProtocol.isImageSafetyPolicyError(
+                "The input image conflicts with our safety policies. Please try again with a different image."
+            )
+        )
+        assertFalse(TaskAgentProtocol.isImageSafetyPolicyError("Network timeout after 10s"))
+
+        assertTrue(TaskAgentProtocol.isValidNavigationUrl("https://school.mos.ru/diary"))
+        assertFalse(TaskAgentProtocol.isValidNavigationUrl("javascript:alert(1)"))
+        assertFalse(TaskAgentProtocol.isValidNavigationUrl("data:text/html,evil"))
+        assertFalse(TaskAgentProtocol.isValidNavigationUrl("about:blank"))
+
+        assertEquals(
+            "1. Открыть сайт и найти оценки",
+            TaskAgentProtocol.buildStageTitle(1, "Этап 1: Открыть сайт и найти оценки")
+        )
+        assertEquals(
+            "2. Проверить расписание",
+            TaskAgentProtocol.buildStageTitle(2, "2: Проверить расписание")
+        )
+    }
+
+    @Test
+    fun `studioViewModel cold launch resets persisted taskModeEnabled and opens normal chat`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        assertFalse(vm.uiState.value.preferences.taskModeEnabled)
+        assertEquals(StudioWorkspaceMode.GEMINI_APP, vm.uiState.value.activeWorkspaceMode)
+        assertFalse(vm.uiState.value.hasOpenedWebStudio)
+        assertFalse(vm.uiState.value.currentUrl.contains("temporary=true"))
+        assertFalse(vm.uiState.value.initialUrl.contains("temporary=true"))
+
+        val persistedWithTask = StudioPreferences(taskModeEnabled = true, showTaskModeExperimental = true)
+        val coldNormalized = vm.resolveColdLaunchPreferences(persistedWithTask)
+        assertFalse(coldNormalized.taskModeEnabled)
+        assertTrue(coldNormalized.showTaskModeExperimental)
     }
 }
 

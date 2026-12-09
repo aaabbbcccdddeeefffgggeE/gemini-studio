@@ -14,8 +14,8 @@ enum class TaskAgentPhase {
 
 enum class TaskPoolSlot(val label: String) {
     MAIN("Main"),
-    LOW_1("Low-1"),
-    LOW_2("Low-2");
+    LOW_1("Flash-1"),
+    LOW_2("Flash-2");
 
     fun otherLow(): TaskPoolSlot = if (this == LOW_1) LOW_2 else LOW_1
 }
@@ -27,6 +27,20 @@ enum class PoolSlotStatus {
     LOGIN_REQUIRED,
     BUSY
 }
+
+enum class TaskPlanStageStatus {
+    PENDING,
+    ACTIVE,
+    COMPLETED,
+    PAUSED
+}
+
+data class TaskPlanStage(
+    val stageNumber: Int,
+    val title: String,
+    val status: TaskPlanStageStatus = TaskPlanStageStatus.ACTIVE,
+    val detail: String? = null
+)
 
 data class TaskPoolState(
     val isWarmingUp: Boolean = false,
@@ -87,16 +101,17 @@ data class TaskAgentState(
     val goal: String = "",
     val commanderModelId: String = "gemini-4-hydrogen",
     val commanderThinking: ThinkingLevel = ThinkingLevel.HIGH,
-    val executorModelId: String = "gemini-4-hydrogen",
-    val executorThinking: ThinkingLevel = ThinkingLevel.LOW,
+    val executorModelId: String = "gemini-3.8-flash",
+    val executorThinking: ThinkingLevel = ThinkingLevel.MEDIUM,
     val planSummary: String = "",
+    val planStages: List<TaskPlanStage> = emptyList(),
     val currentSubgoal: String = "",
     val currentUrl: String = "about:blank",
     val pageTitle: String = "",
     val isBrowserVisible: Boolean = false,
     val hasActiveBrowserSession: Boolean = false,
     val stepCount: Int = 0,
-    val maxSteps: Int = 16,
+    val maxSteps: Int = 18,
     val pauseReason: String? = null,
     val stepLogs: List<TaskStepLog> = emptyList(),
     val targetMessageId: String? = null,
@@ -105,7 +120,10 @@ data class TaskAgentState(
     val latestScreenshotBase64: String? = null,
     val lastActionSummary: String? = null,
     val isCardMinimized: Boolean = false,
-    val pendingConfirmation: PendingCriticalAction? = null
+    val pendingConfirmation: PendingCriticalAction? = null,
+    val timerRemainingSeconds: Int? = null,
+    val timerTotalSeconds: Int? = null,
+    val timerLabel: String? = null
 ) {
     val isRunning: Boolean
         get() = phase == TaskAgentPhase.PLANNING ||
@@ -143,11 +161,16 @@ data class DomSnapshot(
     val viewportWidth: Int = 0,
     val viewportHeight: Int = 0,
     val visibleText: String = "",
-    val elements: List<DomElementInfo> = emptyList()
+    val elements: List<DomElementInfo> = emptyList(),
+    val isBlockedOrError: Boolean = false,
+    val diagnosticHint: String? = null
 ) {
     fun toPromptSummary(): String = buildString {
         appendLine("URL: $url")
         if (title.isNotBlank()) appendLine("Заголовок: $title")
+        if (isBlockedOrError && !diagnosticHint.isNullOrBlank()) {
+            appendLine("Диагностика страницы: $diagnosticHint")
+        }
         appendLine("Прокрутка: $scrollY / $scrollHeight (экран ${viewportWidth}x${viewportHeight})")
         if (elements.isNotEmpty()) {
             appendLine("Интерактивные элементы:")

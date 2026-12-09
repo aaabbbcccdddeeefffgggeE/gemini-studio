@@ -939,10 +939,15 @@ fun StudioWebViewPane(
                         }
 
                         controller.attach(this, desktopMode = desktopMode, textZoomPercent = textZoomPercent)
-                        val targetUrl = if (webViewSessionKey > 0 && currentUrl.isNotBlank()) {
+                        val rawTargetUrl = if (webViewSessionKey > 0 && currentUrl.isNotBlank()) {
                             currentUrl
                         } else {
                             initialUrl
+                        }
+                        val targetUrl = if (rawTargetUrl.contains("aistudio.google.com", ignoreCase = true)) {
+                            PlaygroundWebBridge.stripTemporaryChatParam(rawTargetUrl)
+                        } else {
+                            rawTargetUrl
                         }
                         loadUrl(targetUrl)
                         webViewInstance = this

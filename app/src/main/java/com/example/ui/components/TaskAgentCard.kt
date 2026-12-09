@@ -7,12 +7,15 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,8 +31,10 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -38,6 +43,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -67,6 +73,8 @@ import com.example.R
 import com.example.model.PoolSlotStatus
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskPlanStage
+import com.example.model.TaskPlanStageStatus
 import com.example.model.TaskPoolSlot
 import com.example.model.TaskPoolState
 import kotlinx.coroutines.Dispatchers
@@ -100,7 +108,7 @@ fun TaskPoolStatusBanner(
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -124,26 +132,42 @@ fun TaskPoolStatusBanner(
                     modifier = Modifier.weight(1f)
                 )
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
-                    PoolSlotDotChip(
-                        label = "Main · $commanderThinkingLabel",
-                        status = poolState.mainStatus,
-                        isActiveSlot = false
-                    )
-                    PoolSlotDotChip(
-                        label = TaskPoolSlot.LOW_1.label,
-                        status = poolState.low1Status,
-                        isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
-                    )
-                    PoolSlotDotChip(
-                        label = TaskPoolSlot.LOW_2.label,
-                        status = poolState.low2Status,
-                        isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
+                    Text(
+                        text = "3.8 Flash · Med",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PoolSlotDotChip(
+                    label = "Main · $commanderThinkingLabel",
+                    status = poolState.mainStatus,
+                    isActiveSlot = false
+                )
+                PoolSlotDotChip(
+                    label = TaskPoolSlot.LOW_1.label,
+                    status = poolState.low1Status,
+                    isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
+                )
+                PoolSlotDotChip(
+                    label = TaskPoolSlot.LOW_2.label,
+                    status = poolState.low2Status,
+                    isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
+                )
             }
 
             if (poolState.needsLogin) {
@@ -374,8 +398,75 @@ fun TaskAgentLiveCard(
 
             AnimatedVisibility(visible = !taskState.isCardMinimized) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Plan & active subgoal block
-                    if (taskState.planSummary.isNotBlank() || (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED)) {
+                    // Live countdown timer banner (when timer action is active)
+                    val remainingSec = taskState.timerRemainingSeconds
+                    if (remainingSec != null) {
+                        val totalSec = (taskState.timerTotalSeconds ?: remainingSec).coerceAtLeast(1)
+                        val progress = (remainingSec.toFloat() / totalSec.toFloat()).coerceIn(0f, 1f)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_timer_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Timer,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (remainingSec > 0) {
+                                                stringResource(R.string.task_timer_running, remainingSec)
+                                            } else {
+                                                stringResource(R.string.task_timer_done)
+                                            },
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        taskState.timerLabel?.takeIf { it.isNotBlank() }?.let { reason ->
+                                            Text(
+                                                text = reason,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    trackColor = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.16f)
+                                )
+                            }
+                        }
+                    }
+
+                    // Incremental Gemini-style Plan Stages Vertical Timeline
+                    if (taskState.planStages.isNotEmpty()) {
+                        TaskPlanStagesTimeline(
+                            stages = taskState.planStages,
+                            currentSubgoal = taskState.currentSubgoal,
+                            isCompleted = taskState.phase == TaskAgentPhase.COMPLETED
+                        )
+                    } else if (taskState.planSummary.isNotBlank() || (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED)) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -724,6 +815,154 @@ fun TaskAgentLiveCard(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskPlanStagesTimeline(
+    stages: List<TaskPlanStage>,
+    currentSubgoal: String,
+    isCompleted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("task_plan_stages_timeline")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.task_plan_header),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "3.8 Flash · Med",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            stages.forEachIndexed { index, stage ->
+                val isLast = index == stages.lastIndex
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Left vertical timeline rail + status node
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.width(20.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.size(20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when (stage.status) {
+                                TaskPlanStageStatus.COMPLETED -> Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                TaskPlanStageStatus.ACTIVE -> CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                TaskPlanStageStatus.PAUSED -> Icon(
+                                    imageVector = Icons.Rounded.PauseCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                TaskPlanStageStatus.PENDING -> Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                                )
+                            }
+                        }
+
+                        if (!isLast) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.dp)
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .padding(vertical = 2.dp)
+                                    .background(
+                                        if (stage.status == TaskPlanStageStatus.COMPLETED) {
+                                            MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant
+                                        }
+                                    )
+                            )
+                        }
+                    }
+
+                    // Right stage content
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(bottom = if (isLast) 2.dp else 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stage.title,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = if (stage.status == TaskPlanStageStatus.ACTIVE) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                }
+                            ),
+                            color = when (stage.status) {
+                                TaskPlanStageStatus.ACTIVE -> MaterialTheme.colorScheme.onSurface
+                                TaskPlanStageStatus.COMPLETED -> MaterialTheme.colorScheme.onSurfaceVariant
+                                TaskPlanStageStatus.PAUSED -> MaterialTheme.colorScheme.error
+                                TaskPlanStageStatus.PENDING -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        val detailText = stage.detail?.takeIf { it.isNotBlank() }
+                            ?: if (stage.status == TaskPlanStageStatus.ACTIVE && !isCompleted && currentSubgoal.isNotBlank()) {
+                                currentSubgoal
+                            } else {
+                                null
+                            }
+                        if (!detailText.isNullOrBlank() && detailText != stage.title) {
+                            Text(
+                                text = detailText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (stage.status == TaskPlanStageStatus.PAUSED) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

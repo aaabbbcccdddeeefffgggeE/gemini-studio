@@ -22,7 +22,12 @@ class StudioWebViewController {
     }
 
     fun loadUrl(url: String) {
-        webViewRef?.get()?.loadUrl(url)
+        val safeUrl = if (url.contains("aistudio.google.com", ignoreCase = true)) {
+            PlaygroundWebBridge.stripTemporaryChatParam(url)
+        } else {
+            url
+        }
+        webViewRef?.get()?.loadUrl(safeUrl)
     }
 
     fun goBack() {

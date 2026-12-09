@@ -212,6 +212,10 @@ class TaskBrowserController {
         } else {
             TaskRouteMode.VPN
         }
+        switchRouteTo(nextMode, preferredUrl)
+    }
+
+    fun switchRouteTo(nextMode: TaskRouteMode, preferredUrl: String? = null) {
         manualPinnedMode = nextMode
         val candidateFromUi = preferredUrl?.trim()
             ?.takeIf { it.isNotBlank() && !isErrorUrl(it) && it != "about:blank" }
@@ -579,14 +583,23 @@ class TaskBrowserController {
             })();
         """.trimIndent()
 
-        val fallbackUrl = wv.url?.takeIf { !isErrorUrl(it) }
+        val rawWebViewUrl = wv.url.orEmpty()
+        val isChromeError = isErrorUrl(rawWebViewUrl)
+        val fallbackUrl = rawWebViewUrl.takeIf { !isChromeError }
             ?: currentAttemptUrl.takeIf { it.startsWith("http") }
             ?: ""
         val raw = evaluateJsSuspend(wv, script) ?: return@withContext DomSnapshot(
             url = fallbackUrl,
-            title = wv.title.orEmpty()
+            title = wv.title.orEmpty(),
+            isBlockedOrError = isChromeError,
+            diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null
         )
-        parseDomSnapshotJson(raw, fallbackUrl = fallbackUrl, fallbackTitle = wv.title.orEmpty())
+        parseDomSnapshotJson(
+            raw = raw,
+            fallbackUrl = fallbackUrl,
+            fallbackTitle = wv.title.orEmpty(),
+            isChromeError = isChromeError
+        )
     }
 
     suspend fun executeAction(action: BrowserActionResponse, snapshot: DomSnapshot): String {
@@ -594,6 +607,9 @@ class TaskBrowserController {
         return when (action.action) {
             "navigate" -> {
                 val rawUrl = action.url ?: return "Не указан URL для перехода"
+                if (!TaskAgentProtocol.isValidNavigationUrl(rawUrl)) {
+                    return "Небезопасный или некорректный URL: ${rawUrl.take(60)}"
+                }
                 val normalized = normalizeUrl(rawUrl)
                 prepareNavigationAttempt(normalized, forceFreshMode = true) { resolvedAttemptId ->
                     val wv = webViewRef?.get() ?: return@prepareNavigationAttempt
@@ -732,17 +748,141 @@ class TaskBrowserController {
             }
 
             "scroll" -> {
-                val isUp = action.direction.equals("up", ignoreCase = true)
+                val dir = action.direction.lowercase()
+                when (dir) {
+                    "top" -> {
+                        withContext(Dispatchers.Main) {
+                            webViewRef?.get()?.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
+                        }
+                        delay(650L)
+                        "Прокрутил в начало страницы"
+                    }
+                    "bottom" -> {
+                        withContext(Dispatchers.Main) {
+                            webViewRef?.get()?.evaluateJavascript(
+                                "window.scrollTo({top: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), behavior: 'smooth'});",
+                                null
+                            )
+                        }
+                        delay(650L)
+                        "Прокрутил в конец страницы"
+                    }
+                    else -> {
+                        val isUp = dir == "up"
+                        withContext(Dispatchers.Main) {
+                            val wv = webViewRef?.get() ?: return@withContext
+                            val factor = if (isUp) -0.72 else 0.72
+                            wv.evaluateJavascript(
+                                "window.scrollBy({top: Math.round((window.innerHeight || 640) * $factor), behavior: 'smooth'});",
+                                null
+                            )
+                        }
+                        delay(750L)
+                        if (isUp) "Прокрутил вверх" else "Прокрутил вниз"
+                    }
+                }
+            }
+
+            "scroll_top" -> {
                 withContext(Dispatchers.Main) {
-                    val wv = webViewRef?.get() ?: return@withContext
-                    val factor = if (isUp) -0.72 else 0.72
-                    wv.evaluateJavascript(
-                        "window.scrollBy({top: Math.round((window.innerHeight || 640) * $factor), behavior: 'smooth'});",
+                    webViewRef?.get()?.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
+                }
+                delay(650L)
+                "Прокрутил в начало страницы"
+            }
+
+            "scroll_bottom" -> {
+                withContext(Dispatchers.Main) {
+                    webViewRef?.get()?.evaluateJavascript(
+                        "window.scrollTo({top: Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0), behavior: 'smooth'});",
                         null
                     )
                 }
-                delay(750L)
-                if (isUp) "Прокрутил вверх" else "Прокрутил вниз"
+                delay(650L)
+                "Прокрутил в конец страницы"
+            }
+
+            "press_key" -> {
+                val rawKey = action.text?.trim()?.ifBlank { "Enter" } ?: "Enter"
+                val normalizedKey = when (rawKey.lowercase()) {
+                    "enter", "return", "submit" -> "Enter"
+                    "esc", "escape" -> "Escape"
+                    "tab" -> "Tab"
+                    "arrowdown", "down" -> "ArrowDown"
+                    "arrowup", "up" -> "ArrowUp"
+                    "backspace" -> "Backspace"
+                    else -> rawKey.take(24)
+                }
+                val keyCode = when (normalizedKey) {
+                    "Enter" -> 13
+                    "Escape" -> 27
+                    "Tab" -> 9
+                    "ArrowDown" -> 40
+                    "ArrowUp" -> 38
+                    "Backspace" -> 8
+                    else -> 0
+                }
+                val targetId = action.elementId
+                val keyQuoted = JSONObject.quote(normalizedKey)
+                val status = withContext(Dispatchers.Main) {
+                    val wv = webViewRef?.get() ?: return@withContext "NO_WEBVIEW"
+                    val targetLookup = if (targetId != null) {
+                        "document.querySelector('[data-task-el-id=\"$targetId\"]') || document.activeElement || document.body"
+                    } else {
+                        "document.activeElement || document.body"
+                    }
+                    val script = """
+                        (function() {
+                            var el = $targetLookup;
+                            if (!el) return 'NOT_FOUND';
+                            try { el.focus(); } catch(e) {}
+                            var opts = { key: $keyQuoted, code: $keyQuoted, keyCode: $keyCode, which: $keyCode, bubbles: true, cancelable: true };
+                            el.dispatchEvent(new KeyboardEvent('keydown', opts));
+                            el.dispatchEvent(new KeyboardEvent('keypress', opts));
+                            el.dispatchEvent(new KeyboardEvent('keyup', opts));
+                            if ($keyQuoted === 'Enter') {
+                                var form = el.closest && el.closest('form');
+                                if (form) {
+                                    var btn = form.querySelector('button[type="submit"], input[type="submit"]');
+                                    if (btn) btn.click();
+                                    else if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                                    else form.submit();
+                                }
+                            }
+                            return 'PRESSED';
+                        })();
+                    """.trimIndent()
+                    evaluateJsSuspend(wv, script)?.trim('"') ?: "ERROR"
+                }
+                if (normalizedKey == "Enter") {
+                    waitForPageSettle(3500L)
+                } else {
+                    delay(450L)
+                }
+                if (status == "PRESSED") "Нажал клавишу $normalizedKey" else "Не удалось нажать $normalizedKey"
+            }
+
+            "refresh" -> {
+                reload()
+                waitForPageSettle(5500L)
+                "Обновил текущую страницу"
+            }
+
+            "switch_route" -> {
+                val requested = action.direction.ifBlank { action.text.orEmpty() }.lowercase()
+                val targetMode = when {
+                    requested.contains("vpn") && !requested.contains("direct") && !requested.contains("без") -> TaskRouteMode.VPN
+                    requested.contains("direct") || requested.contains("без") -> TaskRouteMode.DIRECT
+                    routeState.value.mode == TaskRouteMode.VPN -> TaskRouteMode.DIRECT
+                    else -> TaskRouteMode.VPN
+                }
+                switchRouteTo(targetMode, snapshot.url)
+                waitForPageSettle(6500L)
+                if (targetMode == TaskRouteMode.DIRECT) {
+                    "Переключил браузер на прямое подключение (без VPN) и обновил"
+                } else {
+                    "Переключил браузер на маршрут через VPN и обновил"
+                }
             }
 
             "back" -> {
@@ -764,9 +904,11 @@ class TaskBrowserController {
                 }
             }
 
-            "wait" -> {
-                delay(action.seconds * 1000L)
-                "Подождал ${action.seconds} сек."
+            "wait", "timer" -> {
+                val limit = if (action.action == "timer") 120 else 10
+                val secs = action.seconds.coerceIn(1, limit)
+                delay(secs * 1000L)
+                "Подождал $secs сек."
             }
 
             else -> "Пропустил неизвестное действие (${action.action})"
@@ -838,7 +980,12 @@ class TaskBrowserController {
             }
         }
 
-    private fun parseDomSnapshotJson(raw: String, fallbackUrl: String, fallbackTitle: String): DomSnapshot {
+    private fun parseDomSnapshotJson(
+        raw: String,
+        fallbackUrl: String,
+        fallbackTitle: String,
+        isChromeError: Boolean = false
+    ): DomSnapshot {
         return runCatching {
             val unquoted = JSONTokener(raw).nextValue() as? String ?: raw
             val obj = JSONObject(unquoted)
@@ -862,17 +1009,72 @@ class TaskBrowserController {
             }
             val rawUrl = obj.optString("url")
             val resolvedUrl = if (rawUrl.isNotBlank() && !isErrorUrl(rawUrl)) rawUrl else fallbackUrl
+            val resolvedTitle = obj.optString("title").ifBlank { fallbackTitle }
+            val visibleText = obj.optString("visibleText")
+            val scrollHeight = obj.optInt("scrollHeight", 0)
+            val diagnostic = detectBlockOrErrorHint(
+                url = resolvedUrl,
+                title = resolvedTitle,
+                visibleText = visibleText,
+                scrollHeight = scrollHeight,
+                elementsCount = els.size,
+                isChromeError = isChromeError || isErrorUrl(rawUrl)
+            )
             DomSnapshot(
                 url = resolvedUrl,
-                title = obj.optString("title").ifBlank { fallbackTitle },
+                title = resolvedTitle,
                 scrollY = obj.optInt("scrollY", 0),
-                scrollHeight = obj.optInt("scrollHeight", 0),
+                scrollHeight = scrollHeight,
                 viewportWidth = obj.optInt("viewportWidth", 0),
                 viewportHeight = obj.optInt("viewportHeight", 0),
-                visibleText = obj.optString("visibleText"),
-                elements = els
+                visibleText = visibleText,
+                elements = els,
+                isBlockedOrError = diagnostic != null,
+                diagnosticHint = diagnostic
             )
-        }.getOrDefault(DomSnapshot(url = fallbackUrl, title = fallbackTitle))
+        }.getOrDefault(
+            DomSnapshot(
+                url = fallbackUrl,
+                title = fallbackTitle,
+                isBlockedOrError = isChromeError,
+                diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null
+            )
+        )
+    }
+
+    private fun detectBlockOrErrorHint(
+        url: String,
+        title: String,
+        visibleText: String,
+        scrollHeight: Int,
+        elementsCount: Int,
+        isChromeError: Boolean
+    ): String? {
+        if (isChromeError) return "Ошибка загрузки страницы в WebView (возможно, нужен режим Без VPN)"
+        val combined = "${title.lowercase()}\n${visibleText.take(800).lowercase()}"
+        return when {
+            combined.contains("err_timed_out") ||
+                combined.contains("err_connection") ||
+                combined.contains("err_name_not_resolved") ||
+                combined.contains("веб-страница недоступна") ||
+                combined.contains("не удается получить доступ") ||
+                combined.contains("не удаётся получить доступ") ->
+                "Сетевая ошибка или таймаут подключения — попробуй switch_route (direct) или refresh"
+            combined.contains("checking your browser") ||
+                combined.contains("just a moment") ||
+                combined.contains("verify you are human") ||
+                combined.contains("attention required") ||
+                combined.contains("cloudflare") && elementsCount <= 4 ->
+                "Проверка защиты от ботов / капча — может потребоваться need_human или короткий таймер"
+            combined.contains("403 forbidden") ||
+                combined.contains("access denied") ||
+                combined.contains("доступ запрещен") ||
+                combined.contains("доступ запрещён") ->
+                "Доступ к сайту ограничен (403/Access Denied) — попробуй switch_route или need_human"
+            url.startsWith("http") && visibleText.isBlank() && elementsCount == 0 && scrollHeight <= 10 ->
+                "Пустая страница без DOM-контента — можно обновить (refresh) или подождать (timer)"
+            else -> null
+        }
     }
 
     companion object {

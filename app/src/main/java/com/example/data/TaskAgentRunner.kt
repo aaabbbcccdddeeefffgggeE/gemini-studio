@@ -6,12 +6,16 @@ import com.example.model.DomSnapshot
 import com.example.model.PendingCriticalAction
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskPlanStage
+import com.example.model.TaskPlanStageStatus
+import com.example.model.TaskPoolSlot
 import com.example.model.TaskStepLog
 import com.example.model.ThinkingLevel
 import com.example.ui.webview.PlaygroundSendConfig
 import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.StudioWebViewController
 import com.example.ui.webview.TaskBrowserController
+import com.example.ui.webview.TaskRouteMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -34,7 +38,11 @@ object TaskAgentRunner {
         var state = initialState.copy(
             hasActiveBrowserSession = true,
             pauseReason = null,
-            pendingConfirmation = null
+            pendingConfirmation = null,
+            timerRemainingSeconds = null,
+            timerTotalSeconds = null,
+            timerLabel = null,
+            planStages = if (isResuming) resumePausedStages(initialState.planStages) else emptyList()
         )
         onStateChange(state)
 
@@ -90,12 +98,13 @@ object TaskAgentRunner {
                         val plan = TaskAgentProtocol.parseCommanderPlan(planRes.text, planRes.thoughtText)
                         val logs = state.stepLogs + TaskStepLog(
                             stepNumber = state.stepCount,
-                            actor = "План",
+                            actor = "Этап 1",
                             summary = plan.planSummary,
                             url = initSnapshot.url
                         )
                         state = state.copy(
                             planSummary = plan.planSummary,
+                            planStages = initFirstPlanStage(plan.planSummary, plan.subgoal),
                             currentSubgoal = plan.subgoal,
                             stepLogs = logs
                         )
@@ -121,11 +130,13 @@ object TaskAgentRunner {
                         }
 
                         if (plan.needsHumanFirst) {
+                            val reason = plan.humanReason
+                                ?: "Войдите на сайт или подтвердите cookies в браузере, затем нажмите «Продолжить»."
                             val paused = state.copy(
                                 phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                 isBrowserVisible = true,
-                                pauseReason = plan.humanReason
-                                    ?: "Войдите на сайт или подтвердите cookies в браузере, затем нажмите «Продолжить».",
+                                pauseReason = reason,
+                                planStages = pausePlanStages(state.planStages, reason),
                                 stepLogs = state.stepLogs + TaskStepLog(
                                     stepNumber = state.stepCount,
                                     actor = "Пауза",
@@ -164,17 +175,39 @@ object TaskAgentRunner {
             }
 
             var currentStep = state.stepCount
+            var safetyTextOnlyMode = false
+            var lastActionSig: String? = null
+            var lastDomSig: String? = null
+            var consecutiveRepeats = 0
+            val autoDirectFallbackUrls = mutableSetOf<String>()
+
             while (currentCoroutineContext().isActive && currentStep < state.maxSteps) {
                 currentStep++
                 state = state.copy(
                     phase = TaskAgentPhase.EXECUTING_STEP,
-                    stepCount = currentStep
+                    stepCount = currentStep,
+                    timerRemainingSeconds = null,
+                    timerTotalSeconds = null,
+                    timerLabel = null
                 )
                 onStateChange(state)
 
                 delay(350L)
-                val snapshot = browserController.extractDomSnapshot()
-                val screenshot = browserController.captureScreenshotBase64()
+                var snapshot = browserController.extractDomSnapshot()
+                if (snapshot.isBlockedOrError &&
+                    browserController.routeState.value.mode == TaskRouteMode.VPN &&
+                    snapshot.url.startsWith("http") &&
+                    snapshot.url !in autoDirectFallbackUrls
+                ) {
+                    autoDirectFallbackUrls += snapshot.url
+                    onStatusNotice("Сбой через VPN — автоматически пробую без VPN…")
+                    browserController.switchRouteTo(TaskRouteMode.DIRECT, snapshot.url)
+                    browserController.waitForPageSettle(6500L)
+                    snapshot = browserController.extractDomSnapshot()
+                    onStatusNotice(null)
+                }
+
+                val screenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
                 state = state.copy(
                     currentUrl = snapshot.url.ifBlank { state.currentUrl },
                     pageTitle = snapshot.title.ifBlank { state.pageTitle },
@@ -192,11 +225,12 @@ object TaskAgentRunner {
                 )
 
                 var action: BrowserActionResponse? = null
+                var omitImageThisStep = safetyTextOnlyMode
                 for (attempt in 0..1) {
-                    val promptForAttempt = if (attempt == 0) {
-                        execPrompt
-                    } else {
-                        "$execPrompt\n\nПРЕДЫДУЩИЙ ОТВЕТ БЫЛ ОБРЕЗАН. Верни строго ОДИН полный JSON-объект!"
+                    val promptForAttempt = when {
+                        attempt == 0 -> execPrompt
+                        omitImageThisStep -> "$execPrompt\n\nПРИМЕЧАНИЕ: скриншот отключён политикой безопасности, ориентируйся строго по URL, элементам DOM и тексту страницы."
+                        else -> "$execPrompt\n\nПРЕДЫДУЩИЙ ОТВЕТ БЫЛ ОБРЕЗАН. Верни строго ОДИН полный JSON-объект!"
                     }
                     val execRes = GeminiApiClient.generateStructuredStep(
                         apiKey = apiKey,
@@ -204,7 +238,7 @@ object TaskAgentRunner {
                         promptText = promptForAttempt,
                         systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
                         thinkingLevel = state.executorThinking,
-                        screenshotJpegBase64 = screenshot,
+                        screenshotJpegBase64 = if (omitImageThisStep) null else screenshot,
                         includeThoughts = true,
                         expectJson = true,
                         responseSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
@@ -212,8 +246,18 @@ object TaskAgentRunner {
                     )
                     when (execRes) {
                         is StructuredStepResult.Failure -> {
+                            if (TaskAgentProtocol.isImageSafetyPolicyError(execRes.message) && !omitImageThisStep) {
+                                omitImageThisStep = true
+                                safetyTextOnlyMode = true
+                                onStatusNotice("Скриншот отклонён политикой безопасности — продолжаю по тексту страницы")
+                                delay(350L)
+                                continue
+                            }
                             if (attempt == 1) {
-                                val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                                val failed = state.copy(
+                                    phase = TaskAgentPhase.ERROR,
+                                    planStages = pausePlanStages(state.planStages, execRes.message)
+                                )
                                 onError(execRes.message, failed)
                                 return
                             }
@@ -234,11 +278,51 @@ object TaskAgentRunner {
                         }
                     }
                 }
-                val resolvedAction = action ?: BrowserActionResponse(
+                var resolvedAction = action ?: BrowserActionResponse(
                     thought = "Подожду стабилизации страницы",
                     action = "wait",
                     seconds = 2
                 )
+
+                val actionSig = "${resolvedAction.action}|${resolvedAction.elementId}|${snapshot.url}"
+                val domSig = "${snapshot.visibleText.length}|${snapshot.elements.size}"
+                if (resolvedAction.action !in setOf("done", "need_human", "confirm_action", "timer", "wait") &&
+                    actionSig == lastActionSig && domSig == lastDomSig
+                ) {
+                    consecutiveRepeats++
+                } else {
+                    consecutiveRepeats = 0
+                }
+                lastActionSig = actionSig
+                lastDomSig = domSig
+
+                if (consecutiveRepeats >= 3) {
+                    consecutiveRepeats = 0
+                    val rescueAction = if (snapshot.scrollY < (snapshot.scrollHeight - snapshot.viewportHeight - 60)) {
+                        BrowserActionResponse(
+                            thought = "Зацикливание одинакового действия — прокручиваю страницу",
+                            action = "scroll",
+                            direction = "down"
+                        )
+                    } else {
+                        BrowserActionResponse(
+                            thought = "Действие не меняет страницу — передаю отчёт командиру",
+                            action = "done",
+                            result = "Повторное действие (${resolvedAction.action}) не изменило страницу ${snapshot.url}. Текущий текст собран."
+                        )
+                    }
+                    state = state.copy(
+                        stepLogs = state.stepLogs + TaskStepLog(
+                            stepNumber = currentStep,
+                            actor = "Защита",
+                            summary = "Предотвращён повтор шага (${resolvedAction.action})",
+                            url = snapshot.url,
+                            isPauseOrError = true
+                        )
+                    )
+                    onStateChange(state)
+                    resolvedAction = rescueAction
+                }
 
                 val sensitivePending = TaskAgentProtocol.detectSensitivePurchaseAction(resolvedAction, snapshot)
                 if (sensitivePending != null) {
@@ -250,6 +334,7 @@ object TaskAgentRunner {
                         pauseReason = sensitivePending.description,
                         pendingConfirmation = sensitivePending,
                         lastActionSummary = sensitivePending.title,
+                        planStages = pausePlanStages(state.planStages, sensitivePending.title),
                         stepLogs = state.stepLogs + TaskStepLog(
                             stepNumber = currentStep,
                             actor = "Подтверждение",
@@ -283,6 +368,20 @@ object TaskAgentRunner {
                         onStateChange(state)
                     }
 
+                    "timer" -> {
+                        val (afterTimerState, _) = executeLiveTimer(
+                            seconds = resolvedAction.seconds,
+                            reason = resolvedAction.reason ?: resolvedAction.thought,
+                            initialState = state,
+                            currentStep = currentStep,
+                            slotTag = null,
+                            browserController = browserController,
+                            onStateChange = onStateChange,
+                            onStatusNotice = onStatusNotice
+                        )
+                        state = afterTimerState
+                    }
+
                     "need_human" -> {
                         val reason = resolvedAction.reason
                             ?: "Сайт требует ручного входа, капчи или подтверждения cookies."
@@ -290,6 +389,7 @@ object TaskAgentRunner {
                             phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                             isBrowserVisible = true,
                             pauseReason = reason,
+                            planStages = pausePlanStages(state.planStages, reason),
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
                                 actor = "Пауза",
@@ -320,7 +420,7 @@ object TaskAgentRunner {
                             state = state,
                             executorSummary = report,
                             snapshot = snapshot,
-                            screenshotBase64 = screenshot,
+                            screenshotBase64 = if (safetyTextOnlyMode) null else screenshot,
                             stepsRemaining = (state.maxSteps - currentStep).coerceAtLeast(0),
                             onThoughtDelta = onThoughtDelta,
                             onStatusNotice = onStatusNotice
@@ -328,7 +428,10 @@ object TaskAgentRunner {
 
                         when (reviewOutcome) {
                             is ReviewDecision.Error -> {
-                                val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                                val failed = state.copy(
+                                    phase = TaskAgentPhase.ERROR,
+                                    planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                )
                                 onError(reviewOutcome.message, failed)
                                 return
                             }
@@ -337,6 +440,7 @@ object TaskAgentRunner {
                                     phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                     isBrowserVisible = true,
                                     pauseReason = reviewOutcome.reason,
+                                    planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
                                         actor = "Пауза",
@@ -350,12 +454,15 @@ object TaskAgentRunner {
                             }
                             is ReviewDecision.Continue -> {
                                 val nextSubgoal = reviewOutcome.nextSubgoal
+                                val nextStages = advancePlanStages(state.planStages, report, nextSubgoal)
                                 state = state.copy(
+                                    planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                    planStages = nextStages,
                                     currentSubgoal = nextSubgoal,
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
-                                        actor = "План",
-                                        summary = "Следующая цель: $nextSubgoal",
+                                        actor = "Этап ${nextStages.size}",
+                                        summary = "Следующий этап: $nextSubgoal",
                                         url = snapshot.url
                                     )
                                 )
@@ -365,6 +472,7 @@ object TaskAgentRunner {
                             is ReviewDecision.Complete -> {
                                 val finished = state.copy(
                                     phase = TaskAgentPhase.COMPLETED,
+                                    planStages = completePlanStages(state.planStages),
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
                                         actor = "Готово",
@@ -383,7 +491,7 @@ object TaskAgentRunner {
                         val execOutcome = browserController.executeAction(resolvedAction, snapshot)
                         delay(420L)
                         val afterSnapshot = browserController.extractDomSnapshot()
-                        val afterScreenshot = browserController.captureScreenshotBase64()
+                        val afterScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
                         state = state.copy(
                             currentUrl = afterSnapshot.url.ifBlank { state.currentUrl },
                             pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
@@ -398,11 +506,11 @@ object TaskAgentRunner {
                         )
                         onStateChange(state)
 
-                        // Periodic supervisor checkpoint every 5 steps or when step budget runs out
-                        if (currentStep % 5 == 0 || currentStep >= state.maxSteps) {
+                        // Periodic supervisor checkpoint every 4 steps or when step budget runs out
+                        if (currentStep % 4 == 0 || currentStep >= state.maxSteps) {
                             state = state.copy(phase = TaskAgentPhase.REVIEWING)
                             onStateChange(state)
-                            val checkpointShot = browserController.captureScreenshotBase64()
+                            val checkpointShot = if (safetyTextOnlyMode) null else (afterScreenshot ?: browserController.captureScreenshotBase64())
                             val reviewOutcome = runCommanderReview(
                                 apiKey = apiKey,
                                 state = state,
@@ -415,7 +523,10 @@ object TaskAgentRunner {
                             )
                             when (reviewOutcome) {
                                 is ReviewDecision.Error -> {
-                                    val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                                    val failed = state.copy(
+                                        phase = TaskAgentPhase.ERROR,
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                    )
                                     onError(reviewOutcome.message, failed)
                                     return
                                 }
@@ -424,6 +535,7 @@ object TaskAgentRunner {
                                         phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                         isBrowserVisible = true,
                                         pauseReason = reviewOutcome.reason,
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
                                             actor = "Пауза",
@@ -436,19 +548,25 @@ object TaskAgentRunner {
                                 }
                                 is ReviewDecision.Continue -> {
                                     if (currentStep < state.maxSteps) {
+                                        val nextStages = advancePlanStages(state.planStages, execOutcome, reviewOutcome.nextSubgoal)
                                         state = state.copy(
+                                            planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                            planStages = nextStages,
                                             currentSubgoal = reviewOutcome.nextSubgoal,
                                             stepLogs = state.stepLogs + TaskStepLog(
                                                 stepNumber = currentStep,
-                                                actor = "План",
-                                                summary = "Корректировка: ${reviewOutcome.nextSubgoal}",
+                                                actor = "Этап ${nextStages.size}",
+                                                summary = "Следующий этап: ${reviewOutcome.nextSubgoal}",
                                                 url = afterSnapshot.url
                                             )
                                         )
                                         onStateChange(state)
                                     } else {
                                         val finalSummary = buildFallbackSummary(state, afterSnapshot)
-                                        val finished = state.copy(phase = TaskAgentPhase.COMPLETED)
+                                        val finished = state.copy(
+                                            phase = TaskAgentPhase.COMPLETED,
+                                            planStages = completePlanStages(state.planStages)
+                                        )
                                         onStateChange(finished)
                                         onCompleted(finalSummary, finished)
                                         return
@@ -457,6 +575,7 @@ object TaskAgentRunner {
                                 is ReviewDecision.Complete -> {
                                     val finished = state.copy(
                                         phase = TaskAgentPhase.COMPLETED,
+                                        planStages = completePlanStages(state.planStages),
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
                                             actor = "Готово",
@@ -476,7 +595,12 @@ object TaskAgentRunner {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val failed = state.copy(phase = TaskAgentPhase.ERROR)
+            val failed = state.copy(
+                phase = TaskAgentPhase.ERROR,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null
+            )
             onError(
                 t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Ошибка выполнения задачи в браузере",
                 failed
@@ -509,7 +633,7 @@ object TaskAgentRunner {
             recentLogs = state.stepLogs,
             stepsRemaining = stepsRemaining
         )
-        val res = GeminiApiClient.generateStructuredStep(
+        var res = GeminiApiClient.generateStructuredStep(
             apiKey = apiKey,
             modelId = state.commanderModelId,
             promptText = reviewPrompt,
@@ -521,6 +645,24 @@ object TaskAgentRunner {
             responseSchemaJson = TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON,
             onRetryNotice = onStatusNotice
         )
+        if (res is StructuredStepResult.Failure &&
+            screenshotBase64 != null &&
+            TaskAgentProtocol.isImageSafetyPolicyError(res.message)
+        ) {
+            onStatusNotice("Скриншот отклонён политикой безопасности — проверяю отчёт без картинки…")
+            res = GeminiApiClient.generateStructuredStep(
+                apiKey = apiKey,
+                modelId = state.commanderModelId,
+                promptText = reviewPrompt,
+                systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
+                thinkingLevel = state.commanderThinking,
+                screenshotJpegBase64 = null,
+                includeThoughts = true,
+                expectJson = true,
+                responseSchemaJson = TaskAgentProtocol.COMMANDER_REVIEW_SCHEMA_JSON,
+                onRetryNotice = onStatusNotice
+            )
+        }
         return when (res) {
             is StructuredStepResult.Failure -> ReviewDecision.Error(res.message)
             is StructuredStepResult.Success -> {
@@ -574,7 +716,7 @@ ${snapshot.visibleText.take(2400)}
 
 Напиши чёткий, полезный итоговый ответ пользователю на русском языке в обычном тексте / Markdown (БЕЗ JSON и технических ключей).
         """.trimIndent()
-        val res = GeminiApiClient.generateStructuredStep(
+        var res = GeminiApiClient.generateStructuredStep(
             apiKey = apiKey,
             modelId = state.commanderModelId,
             promptText = prompt,
@@ -585,6 +727,22 @@ ${snapshot.visibleText.take(2400)}
             expectJson = false,
             onRetryNotice = onStatusNotice
         )
+        if (res is StructuredStepResult.Failure &&
+            screenshotBase64 != null &&
+            TaskAgentProtocol.isImageSafetyPolicyError(res.message)
+        ) {
+            res = GeminiApiClient.generateStructuredStep(
+                apiKey = apiKey,
+                modelId = state.commanderModelId,
+                promptText = prompt,
+                systemInstruction = "Отвечай пользователю понятно и по делу на русском языке, без JSON.",
+                thinkingLevel = state.commanderThinking,
+                screenshotJpegBase64 = null,
+                includeThoughts = false,
+                expectJson = false,
+                onRetryNotice = onStatusNotice
+            )
+        }
         return (res as? StructuredStepResult.Success)
             ?.text
             ?.trim()
@@ -638,7 +796,11 @@ ${snapshot.visibleText.take(2400)}
         var state = initialState.copy(
             hasActiveBrowserSession = true,
             pauseReason = null,
-            pendingConfirmation = null
+            pendingConfirmation = null,
+            timerRemainingSeconds = null,
+            timerTotalSeconds = null,
+            timerLabel = null,
+            planStages = if (isResuming) resumePausedStages(initialState.planStages) else emptyList()
         )
         onStateChange(state)
 
@@ -658,7 +820,7 @@ ${snapshot.visibleText.take(2400)}
         }
 
         // Ensure 3-window pool WebViews are attached & warmed up
-        onStatusNotice("Проверяю пул окон AI Studio (Main + Low-1 + Low-2)…")
+        onStatusNotice("Проверяю пул окон AI Studio (Main + Flash-1 + Flash-2)…")
         var attachWait = 0
         while (!poolController.mainController.hasAttachedWebView() && attachWait < 16) {
             delay(250L)
@@ -674,7 +836,7 @@ ${snapshot.visibleText.take(2400)}
             if (!isResuming) {
                 state = state.copy(phase = TaskAgentPhase.PLANNING)
                 onStateChange(state)
-                onStatusNotice("Main (${state.commanderThinking.label}) составляет план в Playground…")
+                onStatusNotice("Main (${state.commanderThinking.label}) формирует 1-й этап плана…")
 
                 browserController.suspendDirectForPlayground()
                 val plannerReady = poolController.ensureMainReadyForPlanning(20_000L)
@@ -709,16 +871,17 @@ ${snapshot.visibleText.take(2400)}
 
                 var planSnap = com.example.ui.webview.PlaygroundPollSnapshot()
                 var planSendSuccess = false
+                var planAttachments = attachments
                 for (planAttempt in 0..1) {
                     val promptForAttempt = if (planAttempt == 0) {
                         planPrompt
                     } else {
-                        "$planPrompt\n\nОтветь строго одним JSON-объектом."
+                        "$planPrompt\n\nОтветь строго одним JSON-объектом (1-й этап)."
                     }
                     val planSend = poolController.mainController.sendPromptToPlayground(
                         PlaygroundSendConfig(
                             promptText = promptForAttempt,
-                            attachments = attachments,
+                            attachments = planAttachments,
                             modelLabel = "4 Hydrogen",
                             thinkingLevel = state.commanderThinking,
                             systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
@@ -747,6 +910,14 @@ ${snapshot.visibleText.take(2400)}
                     )
                     planSendSuccess = true
                     if (planSnap.status == "LOGIN_REQUIRED") break
+                    if (TaskAgentProtocol.isImageSafetyPolicyError(planSnap.errorText) && planAttempt == 0) {
+                        onStatusNotice("Изображение отклонено политикой безопасности — планирую по тексту…")
+                        poolController.mainController.clearPlaygroundComposerAttachments()
+                        planAttachments = emptyList()
+                        poolController.mainController.openNewPlaygroundChat(temporary = false)
+                        delay(800L)
+                        continue
+                    }
                     val transientErr = planSnap.errorText?.contains("internal", ignoreCase = true) == true ||
                         (planSnap.answerText.isBlank() && planSnap.errorText != null)
                     if (!transientErr || planAttempt == 1) break
@@ -774,11 +945,12 @@ ${snapshot.visibleText.take(2400)}
 
                 state = state.copy(
                     planSummary = plan.planSummary,
+                    planStages = initFirstPlanStage(plan.planSummary, plan.subgoal),
                     currentSubgoal = plan.subgoal,
                     plannerChatUrl = savedUrl,
                     stepLogs = state.stepLogs + TaskStepLog(
                         stepNumber = state.stepCount,
-                        actor = "План",
+                        actor = "Этап 1",
                         summary = plan.planSummary,
                         url = initSnapshot.url,
                         slotTag = "Main · ${state.commanderThinking.label}"
@@ -820,11 +992,13 @@ ${snapshot.visibleText.take(2400)}
 
                 if (plan.needsHumanFirst) {
                     browserController.resumeDirectRouteIfNeeded()
+                    val reason = plan.humanReason
+                        ?: "Войдите на сайт или подтвердите cookies в браузере, затем нажмите «Продолжить»."
                     val paused = state.copy(
                         phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                         isBrowserVisible = true,
-                        pauseReason = plan.humanReason
-                            ?: "Войдите на сайт или подтвердите cookies в браузере, затем нажмите «Продолжить».",
+                        pauseReason = reason,
+                        planStages = pausePlanStages(state.planStages, reason),
                         stepLogs = state.stepLogs + TaskStepLog(
                             stepNumber = state.stepCount,
                             actor = "Пауза",
@@ -867,17 +1041,39 @@ ${snapshot.visibleText.take(2400)}
             }
 
             var currentStep = state.stepCount
+            var safetyTextOnlyMode = false
+            var lastActionSig: String? = null
+            var lastDomSig: String? = null
+            var consecutiveRepeats = 0
+            val autoDirectFallbackUrls = mutableSetOf<String>()
+
             while (currentCoroutineContext().isActive && currentStep < state.maxSteps) {
                 currentStep++
                 state = state.copy(
                     phase = TaskAgentPhase.EXECUTING_STEP,
-                    stepCount = currentStep
+                    stepCount = currentStep,
+                    timerRemainingSeconds = null,
+                    timerTotalSeconds = null,
+                    timerLabel = null
                 )
                 onStateChange(state)
 
                 delay(350L)
-                val snapshot = browserController.extractDomSnapshot()
-                val screenshot = browserController.captureScreenshotBase64()
+                var snapshot = browserController.extractDomSnapshot()
+                if (snapshot.isBlockedOrError &&
+                    browserController.routeState.value.mode == TaskRouteMode.VPN &&
+                    snapshot.url.startsWith("http") &&
+                    snapshot.url !in autoDirectFallbackUrls
+                ) {
+                    autoDirectFallbackUrls += snapshot.url
+                    onStatusNotice("Сбой через VPN — автоматически пробую без VPN…")
+                    browserController.switchRouteTo(TaskRouteMode.DIRECT, snapshot.url)
+                    browserController.waitForPageSettle(6500L)
+                    snapshot = browserController.extractDomSnapshot()
+                    onStatusNotice(null)
+                }
+
+                val screenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
                 state = state.copy(
                     currentUrl = snapshot.url.ifBlank { state.currentUrl },
                     pageTitle = snapshot.title.ifBlank { state.pageTitle },
@@ -893,7 +1089,7 @@ ${snapshot.visibleText.take(2400)}
                     stepNumber = currentStep,
                     maxSteps = state.maxSteps
                 )
-                val stepAttachments = if (!screenshot.isNullOrBlank()) {
+                val fullStepAttachments = if (!screenshot.isNullOrBlank()) {
                     listOf(
                         ChatAttachment(
                             fileName = "site_step_$currentStep.jpg",
@@ -911,11 +1107,12 @@ ${snapshot.visibleText.take(2400)}
                     action = "wait",
                     seconds = 2
                 )
-                var usedSlotLabel = com.example.model.TaskPoolSlot.LOW_1.label
+                var usedSlotLabel = TaskPoolSlot.LOW_1.label
                 var fatalStepError: String? = null
+                var omitImageThisStep = safetyTextOnlyMode || fullStepAttachments.isEmpty()
 
                 for (attempt in 0..1) {
-                    onStatusNotice("Подключаю свободный Temporary Chat (Low) · шаг $currentStep…")
+                    onStatusNotice("Подключаю 3.8 Flash (Medium) · шаг $currentStep…")
                     browserController.suspendDirectForPlayground()
                     val activeSlot = poolController.acquireNextReadyLowSlot(20_000L)
                     if (activeSlot == null) {
@@ -923,26 +1120,27 @@ ${snapshot.visibleText.take(2400)}
                         fatalStepError = if (poolSnap.needsLogin) {
                             "Требуется вход в аккаунт Google в AI Studio (Web)."
                         } else {
-                            "Окна Temporary Chat (Low-1 / Low-2) не успели загрузиться."
+                            "Окна Temporary Chat (Flash-1 / Flash-2) не успели загрузиться."
                         }
                         break
                     }
                     usedSlotLabel = activeSlot.label
                     val execController = poolController.controllerFor(activeSlot)
-                    onStatusNotice("${activeSlot.label} (Temp Low) анализирует экран сайта…")
+                    onStatusNotice("${activeSlot.label} (3.8 Flash Medium) анализирует экран сайта…")
 
-                    val promptForAttempt = if (attempt == 0) {
-                        stepPrompt
-                    } else {
-                        "$stepPrompt\n\nВАЖНО: предыдущий ответ был неполным или со сбоем. Верни строго ОДИН валидный JSON!"
+                    val promptForAttempt = when {
+                        attempt == 0 -> stepPrompt
+                        omitImageThisStep -> "$stepPrompt\n\nВАЖНО: скриншот отключён политикой безопасности, ориентируйся по DOM-элементам и тексту страницы. Верни строго ОДИН JSON!"
+                        else -> "$stepPrompt\n\nВАЖНО: предыдущий ответ был неполным или со сбоем. Верни строго ОДИН валидный JSON!"
                     }
+                    val attemptAttachments = if (omitImageThisStep) emptyList() else fullStepAttachments
 
                     val execSend = execController.sendPromptToPlayground(
                         PlaygroundSendConfig(
                             promptText = promptForAttempt,
-                            attachments = stepAttachments,
-                            modelLabel = "4 Hydrogen",
-                            thinkingLevel = ThinkingLevel.LOW,
+                            attachments = attemptAttachments,
+                            modelLabel = "3.8 Flash",
+                            thinkingLevel = ThinkingLevel.MEDIUM,
                             systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
                             structuredOutputEnabled = true,
                             structuredOutputSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
@@ -953,7 +1151,7 @@ ${snapshot.visibleText.take(2400)}
                     if (!execSend.sent) {
                         poolController.releaseAndResetLowSlot(activeSlot, poolResetScope)
                         if (attempt == 1) {
-                            fatalStepError = execSend.message ?: "Не удалось отправить скриншот в ${activeSlot.label}."
+                            fatalStepError = execSend.message ?: "Не удалось отправить шаг в ${activeSlot.label}."
                         }
                         delay(700L)
                         continue
@@ -965,13 +1163,30 @@ ${snapshot.visibleText.take(2400)}
                         thoughtPrefix = "Шаг $currentStep (${activeSlot.label}): ",
                         onThoughtDelta = onThoughtDelta
                     )
-                    // Immediately rotate to the alternate Low slot and reset used slot asynchronously
+                    // Immediately rotate to the alternate Flash slot and reset used slot asynchronously
                     poolController.releaseAndResetLowSlot(activeSlot, poolResetScope)
                     onStatusNotice(null)
 
                     if (execSnap.status == "LOGIN_REQUIRED") {
                         fatalStepError = "Требуется вход в аккаунт Google в AI Studio (Web)."
                         break
+                    }
+                    if (TaskAgentProtocol.isImageSafetyPolicyError(execSnap.errorText) && !omitImageThisStep) {
+                        omitImageThisStep = true
+                        safetyTextOnlyMode = true
+                        onStatusNotice("Скриншот отклонён политикой безопасности — повторяю шаг по DOM…")
+                        state = state.copy(
+                            stepLogs = state.stepLogs + TaskStepLog(
+                                stepNumber = currentStep,
+                                actor = "Защита",
+                                summary = "Скриншот отклонён политикой безопасности — переключился на DOM-анализ",
+                                url = snapshot.url,
+                                slotTag = activeSlot.label
+                            )
+                        )
+                        onStateChange(state)
+                        delay(500L)
+                        continue
                     }
                     if (execSnap.errorText != null && execSnap.answerText.isBlank()) {
                         if (attempt == 0) {
@@ -995,9 +1210,53 @@ ${snapshot.visibleText.take(2400)}
                 }
 
                 if (fatalStepError != null) {
-                    val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                    val failed = state.copy(
+                        phase = TaskAgentPhase.ERROR,
+                        planStages = pausePlanStages(state.planStages, fatalStepError)
+                    )
                     onError(fatalStepError, failed)
                     return
+                }
+
+                val actionSig = "${action.action}|${action.elementId}|${snapshot.url}"
+                val domSig = "${snapshot.visibleText.length}|${snapshot.elements.size}"
+                if (action.action !in setOf("done", "need_human", "confirm_action", "timer", "wait") &&
+                    actionSig == lastActionSig && domSig == lastDomSig
+                ) {
+                    consecutiveRepeats++
+                } else {
+                    consecutiveRepeats = 0
+                }
+                lastActionSig = actionSig
+                lastDomSig = domSig
+
+                if (consecutiveRepeats >= 3) {
+                    consecutiveRepeats = 0
+                    val rescueAction = if (snapshot.scrollY < (snapshot.scrollHeight - snapshot.viewportHeight - 60)) {
+                        BrowserActionResponse(
+                            thought = "Зацикливание одинакового действия — прокручиваю страницу",
+                            action = "scroll",
+                            direction = "down"
+                        )
+                    } else {
+                        BrowserActionResponse(
+                            thought = "Действие не меняет страницу — передаю отчёт в Main",
+                            action = "done",
+                            result = "Повторное действие (${action.action}) не изменило страницу ${snapshot.url}. Отправляю собранные данные командиру."
+                        )
+                    }
+                    state = state.copy(
+                        stepLogs = state.stepLogs + TaskStepLog(
+                            stepNumber = currentStep,
+                            actor = "Защита",
+                            summary = "Предотвращён повтор шага (${action.action})",
+                            url = snapshot.url,
+                            isPauseOrError = true,
+                            slotTag = usedSlotLabel
+                        )
+                    )
+                    onStateChange(state)
+                    action = rescueAction
                 }
 
                 val coordsBadge = formatActionCoordinatesBadge(action, snapshot)
@@ -1011,6 +1270,7 @@ ${snapshot.visibleText.take(2400)}
                         pauseReason = sensitivePending.description,
                         pendingConfirmation = sensitivePending,
                         lastActionSummary = sensitivePending.title,
+                        planStages = pausePlanStages(state.planStages, sensitivePending.title),
                         stepLogs = state.stepLogs + TaskStepLog(
                             stepNumber = currentStep,
                             actor = "Подтверждение",
@@ -1047,6 +1307,21 @@ ${snapshot.visibleText.take(2400)}
                         onStateChange(state)
                     }
 
+                    "timer" -> {
+                        browserController.resumeDirectRouteIfNeeded()
+                        val (afterTimerState, _) = executeLiveTimer(
+                            seconds = action.seconds,
+                            reason = action.reason ?: action.thought,
+                            initialState = state,
+                            currentStep = currentStep,
+                            slotTag = usedSlotLabel,
+                            browserController = browserController,
+                            onStateChange = onStateChange,
+                            onStatusNotice = onStatusNotice
+                        )
+                        state = afterTimerState
+                    }
+
                     "need_human" -> {
                         browserController.resumeDirectRouteIfNeeded()
                         val reason = action.reason
@@ -1056,6 +1331,7 @@ ${snapshot.visibleText.take(2400)}
                             isBrowserVisible = true,
                             pauseReason = reason,
                             lastActionSummary = reason,
+                            planStages = pausePlanStages(state.planStages, reason),
                             stepLogs = state.stepLogs + TaskStepLog(
                                 stepNumber = currentStep,
                                 actor = "Пауза",
@@ -1090,7 +1366,7 @@ ${snapshot.visibleText.take(2400)}
                             state = state,
                             executorSummary = report,
                             snapshot = snapshot,
-                            screenshotBase64 = screenshot,
+                            screenshotBase64 = if (safetyTextOnlyMode) null else screenshot,
                             stepsRemaining = (state.maxSteps - currentStep).coerceAtLeast(0),
                             onThoughtDelta = onThoughtDelta,
                             onStatusNotice = onStatusNotice
@@ -1098,7 +1374,10 @@ ${snapshot.visibleText.take(2400)}
 
                         when (reviewOutcome) {
                             is ReviewDecision.Error -> {
-                                val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                                val failed = state.copy(
+                                    phase = TaskAgentPhase.ERROR,
+                                    planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                )
                                 onError(reviewOutcome.message, failed)
                                 return
                             }
@@ -1108,6 +1387,7 @@ ${snapshot.visibleText.take(2400)}
                                     phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                     isBrowserVisible = true,
                                     pauseReason = reviewOutcome.reason,
+                                    planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
                                         actor = "Пауза",
@@ -1122,12 +1402,15 @@ ${snapshot.visibleText.take(2400)}
                             }
                             is ReviewDecision.Continue -> {
                                 val nextSubgoal = reviewOutcome.nextSubgoal
+                                val nextStages = advancePlanStages(state.planStages, report, nextSubgoal)
                                 state = state.copy(
+                                    planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                    planStages = nextStages,
                                     currentSubgoal = nextSubgoal,
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
-                                        actor = "План",
-                                        summary = "Следующая цель: $nextSubgoal",
+                                        actor = "Этап ${nextStages.size}",
+                                        summary = "Следующий этап: $nextSubgoal",
                                         url = snapshot.url,
                                         slotTag = "Main"
                                     )
@@ -1138,6 +1421,7 @@ ${snapshot.visibleText.take(2400)}
                             is ReviewDecision.Complete -> {
                                 val finished = state.copy(
                                     phase = TaskAgentPhase.COMPLETED,
+                                    planStages = completePlanStages(state.planStages),
                                     stepLogs = state.stepLogs + TaskStepLog(
                                         stepNumber = currentStep,
                                         actor = "Готово",
@@ -1155,13 +1439,13 @@ ${snapshot.visibleText.take(2400)}
 
                     else -> {
                         browserController.resumeDirectRouteIfNeeded()
-                        if (browserController.routeState.value.mode == com.example.ui.webview.TaskRouteMode.DIRECT) {
+                        if (browserController.routeState.value.mode == TaskRouteMode.DIRECT) {
                             delay(150L)
                         }
                         val execOutcome = browserController.executeAction(action, snapshot)
                         delay(260L)
                         val afterSnapshot = browserController.extractDomSnapshot()
-                        val afterScreenshot = browserController.captureScreenshotBase64()
+                        val afterScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
                         state = state.copy(
                             currentUrl = afterSnapshot.url.ifBlank { state.currentUrl },
                             pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
@@ -1178,10 +1462,10 @@ ${snapshot.visibleText.take(2400)}
                         )
                         onStateChange(state)
 
-                        if (currentStep % 5 == 0 || currentStep >= state.maxSteps) {
+                        if (currentStep % 4 == 0 || currentStep >= state.maxSteps) {
                             state = state.copy(phase = TaskAgentPhase.REVIEWING)
                             onStateChange(state)
-                            val checkpointShot = afterScreenshot ?: browserController.captureScreenshotBase64()
+                            val checkpointShot = if (safetyTextOnlyMode) null else (afterScreenshot ?: browserController.captureScreenshotBase64())
                             browserController.suspendDirectForPlayground()
                             val reviewOutcome = runPlaygroundCommanderReview(
                                 poolController = poolController,
@@ -1195,7 +1479,10 @@ ${snapshot.visibleText.take(2400)}
                             )
                             when (reviewOutcome) {
                                 is ReviewDecision.Error -> {
-                                    val failed = state.copy(phase = TaskAgentPhase.ERROR)
+                                    val failed = state.copy(
+                                        phase = TaskAgentPhase.ERROR,
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                    )
                                     onError(reviewOutcome.message, failed)
                                     return
                                 }
@@ -1205,6 +1492,7 @@ ${snapshot.visibleText.take(2400)}
                                         phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
                                         isBrowserVisible = true,
                                         pauseReason = reviewOutcome.reason,
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
                                             actor = "Пауза",
@@ -1218,12 +1506,15 @@ ${snapshot.visibleText.take(2400)}
                                 }
                                 is ReviewDecision.Continue -> {
                                     if (currentStep < state.maxSteps) {
+                                        val nextStages = advancePlanStages(state.planStages, execOutcome, reviewOutcome.nextSubgoal)
                                         state = state.copy(
+                                            planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                            planStages = nextStages,
                                             currentSubgoal = reviewOutcome.nextSubgoal,
                                             stepLogs = state.stepLogs + TaskStepLog(
                                                 stepNumber = currentStep,
-                                                actor = "План",
-                                                summary = "Корректировка: ${reviewOutcome.nextSubgoal}",
+                                                actor = "Этап ${nextStages.size}",
+                                                summary = "Следующий этап: ${reviewOutcome.nextSubgoal}",
                                                 url = afterSnapshot.url,
                                                 slotTag = "Main"
                                             )
@@ -1231,7 +1522,10 @@ ${snapshot.visibleText.take(2400)}
                                         onStateChange(state)
                                     } else {
                                         val finalSummary = buildFallbackSummary(state, afterSnapshot)
-                                        val finished = state.copy(phase = TaskAgentPhase.COMPLETED)
+                                        val finished = state.copy(
+                                            phase = TaskAgentPhase.COMPLETED,
+                                            planStages = completePlanStages(state.planStages)
+                                        )
                                         onStateChange(finished)
                                         onCompleted(finalSummary, finished)
                                         return
@@ -1240,6 +1534,7 @@ ${snapshot.visibleText.take(2400)}
                                 is ReviewDecision.Complete -> {
                                     val finished = state.copy(
                                         phase = TaskAgentPhase.COMPLETED,
+                                        planStages = completePlanStages(state.planStages),
                                         stepLogs = state.stepLogs + TaskStepLog(
                                             stepNumber = currentStep,
                                             actor = "Готово",
@@ -1261,7 +1556,12 @@ ${snapshot.visibleText.take(2400)}
             throw ce
         } catch (t: Throwable) {
             poolController.releaseMainSlot(ready = true)
-            val failed = state.copy(phase = TaskAgentPhase.ERROR)
+            val failed = state.copy(
+                phase = TaskAgentPhase.ERROR,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null
+            )
             onError(
                 t.localizedMessage?.takeIf { it.isNotBlank() } ?: "Ошибка выполнения задачи в Playground",
                 failed
@@ -1314,7 +1614,7 @@ ${snapshot.visibleText.take(2400)}
             recentLogs = state.stepLogs,
             stepsRemaining = stepsRemaining
         )
-        val finalAttachments = if (!screenshotBase64.isNullOrBlank()) {
+        val fullFinalAttachments = if (!screenshotBase64.isNullOrBlank()) {
             listOf(
                 ChatAttachment(
                     fileName = "site_review_result.jpg",
@@ -1329,6 +1629,7 @@ ${snapshot.visibleText.take(2400)}
 
         var reviewSnap = com.example.ui.webview.PlaygroundPollSnapshot()
         var reviewSent = false
+        var omitReviewImage = fullFinalAttachments.isEmpty()
         for (attempt in 0..1) {
             val promptForAttempt = if (attempt == 0) {
                 reviewPrompt
@@ -1338,7 +1639,7 @@ ${snapshot.visibleText.take(2400)}
             val reviewSend = poolController.mainController.sendPromptToPlayground(
                 PlaygroundSendConfig(
                     promptText = promptForAttempt,
-                    attachments = finalAttachments,
+                    attachments = if (omitReviewImage) emptyList() else fullFinalAttachments,
                     modelLabel = "4 Hydrogen",
                     thinkingLevel = state.commanderThinking,
                     systemInstruction = TaskAgentProtocol.COMMANDER_SYSTEM_INSTRUCTION,
@@ -1365,6 +1666,13 @@ ${snapshot.visibleText.take(2400)}
             )
             reviewSent = true
             if (reviewSnap.status == "LOGIN_REQUIRED") break
+            if (TaskAgentProtocol.isImageSafetyPolicyError(reviewSnap.errorText) && !omitReviewImage) {
+                omitReviewImage = true
+                onStatusNotice("Скриншот отклонён политикой безопасности — проверяю результат по тексту…")
+                poolController.mainController.clearPlaygroundComposerAttachments()
+                delay(650L)
+                continue
+            }
             val transientErr = reviewSnap.errorText?.contains("internal", ignoreCase = true) == true ||
                 (reviewSnap.answerText.isBlank() && reviewSnap.errorText != null)
             if (!transientErr || attempt == 1) break
@@ -1402,7 +1710,7 @@ ${snapshot.visibleText.take(2400)}
                         state = state,
                         snapshot = snapshot,
                         executorSummary = executorSummary,
-                        screenshotBase64 = screenshotBase64,
+                        screenshotBase64 = if (omitReviewImage) null else screenshotBase64,
                         onThoughtDelta = onThoughtDelta
                     )
                     ?: buildFallbackSummary(state, snapshot, executorSummary)
@@ -1443,7 +1751,7 @@ ${snapshot.visibleText.take(2400)}
         } else {
             emptyList()
         }
-        val sendRes = poolController.mainController.sendPromptToPlayground(
+        var sendRes = poolController.mainController.sendPromptToPlayground(
             PlaygroundSendConfig(
                 promptText = summaryPrompt,
                 attachments = atts,
@@ -1456,15 +1764,156 @@ ${snapshot.visibleText.take(2400)}
             )
         )
         if (!sendRes.sent) return null
-        val snap = awaitPlaygroundDone(
+        var snap = awaitPlaygroundDone(
             controller = poolController.mainController,
             beforeTurnCount = sendRes.beforeTurnCount,
             thoughtPrefix = "",
             onThoughtDelta = onThoughtDelta
         )
+        if (TaskAgentProtocol.isImageSafetyPolicyError(snap.errorText) && atts.isNotEmpty()) {
+            poolController.mainController.clearPlaygroundComposerAttachments()
+            sendRes = poolController.mainController.sendPromptToPlayground(
+                PlaygroundSendConfig(
+                    promptText = summaryPrompt,
+                    attachments = emptyList(),
+                    modelLabel = "4 Hydrogen",
+                    thinkingLevel = state.commanderThinking,
+                    systemInstruction = "Отвечай пользователю понятно и подробно на русском языке, без JSON.",
+                    structuredOutputEnabled = false,
+                    useNativeStructuredOutputUi = false,
+                    temporaryChat = false
+                )
+            )
+            if (sendRes.sent) {
+                snap = awaitPlaygroundDone(
+                    controller = poolController.mainController,
+                    beforeTurnCount = sendRes.beforeTurnCount,
+                    thoughtPrefix = "",
+                    onThoughtDelta = onThoughtDelta
+                )
+            }
+        }
         return snap.answerText
             .trim()
             .takeIf { it.isNotBlank() && !TaskAgentProtocol.looksLikeRawJson(it) }
+    }
+
+    private suspend fun executeLiveTimer(
+        seconds: Int,
+        reason: String?,
+        initialState: TaskAgentState,
+        currentStep: Int,
+        slotTag: String?,
+        browserController: TaskBrowserController,
+        onStateChange: (TaskAgentState) -> Unit,
+        onStatusNotice: (String?) -> Unit
+    ): Pair<TaskAgentState, String> {
+        val total = seconds.coerceIn(1, 120)
+        val cleanLabel = reason?.trim()?.takeIf { it.isNotBlank() }?.take(120)
+            ?: "Ожидание перед продолжением"
+        var cur = initialState
+        for (rem in total downTo 1) {
+            cur = cur.copy(
+                timerRemainingSeconds = rem,
+                timerTotalSeconds = total,
+                timerLabel = cleanLabel,
+                lastActionSummary = "Таймер: $rem сек."
+            )
+            onStateChange(cur)
+            onStatusNotice("Таймер: $rem сек. — $cleanLabel")
+            delay(1000L)
+        }
+        browserController.triggerLivePreviewCapture(force = true)
+        delay(200L)
+        val afterSnap = browserController.extractDomSnapshot()
+        val afterShot = browserController.captureScreenshotBase64()
+        val finishedMsg = "Таймер (${total} сек) завершён — продолжаю: $cleanLabel"
+        val updated = cur.copy(
+            timerRemainingSeconds = null,
+            timerTotalSeconds = null,
+            timerLabel = null,
+            currentUrl = afterSnap.url.ifBlank { cur.currentUrl },
+            pageTitle = afterSnap.title.ifBlank { cur.pageTitle },
+            latestScreenshotBase64 = afterShot ?: cur.latestScreenshotBase64,
+            lastActionSummary = finishedMsg,
+            stepLogs = cur.stepLogs + TaskStepLog(
+                stepNumber = currentStep,
+                actor = "Таймер",
+                summary = finishedMsg,
+                url = afterSnap.url,
+                slotTag = slotTag
+            )
+        )
+        onStatusNotice(null)
+        onStateChange(updated)
+        return updated to finishedMsg
+    }
+
+    private fun initFirstPlanStage(planSummary: String, subgoal: String): List<TaskPlanStage> {
+        val raw = planSummary.ifBlank { subgoal }
+        return listOf(
+            TaskPlanStage(
+                stageNumber = 1,
+                title = TaskAgentProtocol.buildStageTitle(1, raw),
+                status = TaskPlanStageStatus.ACTIVE,
+                detail = subgoal.takeIf { it.isNotBlank() && it != planSummary }
+            )
+        )
+    }
+
+    private fun advancePlanStages(
+        stages: List<TaskPlanStage>,
+        completedDetail: String?,
+        nextSubgoal: String
+    ): List<TaskPlanStage> {
+        val cleanedDetail = completedDetail?.trim()
+            ?.takeIf { it.isNotBlank() && !TaskAgentProtocol.looksLikeRawJson(it) }
+            ?.take(90)
+        val completed = stages.map { stage ->
+            if (stage.status == TaskPlanStageStatus.ACTIVE || stage.status == TaskPlanStageStatus.PAUSED) {
+                stage.copy(
+                    status = TaskPlanStageStatus.COMPLETED,
+                    detail = cleanedDetail ?: stage.detail
+                )
+            } else {
+                stage
+            }
+        }
+        val nextNumber = (completed.maxOfOrNull { it.stageNumber } ?: 0) + 1
+        return completed + TaskPlanStage(
+            stageNumber = nextNumber,
+            title = TaskAgentProtocol.buildStageTitle(nextNumber, nextSubgoal),
+            status = TaskPlanStageStatus.ACTIVE,
+            detail = null
+        )
+    }
+
+    private fun completePlanStages(stages: List<TaskPlanStage>): List<TaskPlanStage> {
+        return stages.map { it.copy(status = TaskPlanStageStatus.COMPLETED) }
+    }
+
+    private fun pausePlanStages(stages: List<TaskPlanStage>, reason: String?): List<TaskPlanStage> {
+        val cleanReason = reason?.trim()?.take(90)
+        return stages.map { stage ->
+            if (stage.status == TaskPlanStageStatus.ACTIVE) {
+                stage.copy(
+                    status = TaskPlanStageStatus.PAUSED,
+                    detail = cleanReason ?: stage.detail
+                )
+            } else {
+                stage
+            }
+        }
+    }
+
+    private fun resumePausedStages(stages: List<TaskPlanStage>): List<TaskPlanStage> {
+        return stages.map { stage ->
+            if (stage.status == TaskPlanStageStatus.PAUSED) {
+                stage.copy(status = TaskPlanStageStatus.ACTIVE)
+            } else {
+                stage
+            }
+        }
     }
 
     private suspend fun awaitPlaygroundDone(
