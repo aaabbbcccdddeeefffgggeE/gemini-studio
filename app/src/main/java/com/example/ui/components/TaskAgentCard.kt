@@ -73,6 +73,7 @@ import com.example.R
 import com.example.model.PoolSlotStatus
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskEngineProfile
 import com.example.model.TaskPlanStage
 import com.example.model.TaskPlanStageStatus
 import com.example.model.TaskPoolSlot
@@ -84,19 +85,24 @@ import kotlinx.coroutines.withContext
 fun TaskPoolStatusBanner(
     poolState: TaskPoolState,
     commanderThinkingLabel: String,
+    engineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
     onOpenWebLogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val readyCount = poolState.readyCountFor(engineProfile)
+    val totalCount = poolState.totalCountFor(engineProfile)
+    val needsLogin = poolState.needsLoginFor(engineProfile)
+
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = if (poolState.needsLogin) {
+        color = if (needsLogin) {
             MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f)
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         },
         border = BorderStroke(
             width = 1.dp,
-            color = if (poolState.needsLogin) {
+            color = if (needsLogin) {
                 MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant
@@ -117,12 +123,14 @@ fun TaskPoolStatusBanner(
             ) {
                 Text(
                     text = when {
-                        poolState.needsLogin -> stringResource(R.string.task_pool_login_needed)
-                        poolState.readyCount < 3 -> stringResource(R.string.task_pool_warming, poolState.readyCount)
-                        else -> stringResource(R.string.task_pool_ready, poolState.readyCount)
+                        needsLogin && engineProfile == TaskEngineProfile.ARENA_CLAUDE_HYDROGEN ->
+                            stringResource(R.string.task_pool_arena_login_needed)
+                        needsLogin -> stringResource(R.string.task_pool_login_needed)
+                        readyCount < totalCount -> stringResource(R.string.task_pool_warming, readyCount, totalCount)
+                        else -> stringResource(R.string.task_pool_ready, readyCount, totalCount)
                     },
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = if (poolState.needsLogin) {
+                    color = if (needsLogin) {
                         MaterialTheme.colorScheme.onErrorContainer
                     } else {
                         MaterialTheme.colorScheme.onSurface
@@ -139,7 +147,7 @@ fun TaskPoolStatusBanner(
                     color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
                     Text(
-                        text = "3.8 Flash · Med",
+                        text = engineProfile.badge,
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         maxLines = 1,
@@ -153,24 +161,47 @@ fun TaskPoolStatusBanner(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                PoolSlotDotChip(
-                    label = "Main · $commanderThinkingLabel",
-                    status = poolState.mainStatus,
-                    isActiveSlot = false
-                )
-                PoolSlotDotChip(
-                    label = TaskPoolSlot.LOW_1.label,
-                    status = poolState.low1Status,
-                    isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
-                )
-                PoolSlotDotChip(
-                    label = TaskPoolSlot.LOW_2.label,
-                    status = poolState.low2Status,
-                    isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
-                )
+                when (engineProfile) {
+                    TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+                        PoolSlotDotChip(
+                            label = "Main · $commanderThinkingLabel",
+                            status = poolState.mainStatus,
+                            isActiveSlot = false
+                        )
+                        PoolSlotDotChip(
+                            label = TaskPoolSlot.LOW_1.label,
+                            status = poolState.low1Status,
+                            isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
+                        )
+                        PoolSlotDotChip(
+                            label = TaskPoolSlot.LOW_2.label,
+                            status = poolState.low2Status,
+                            isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
+                        )
+                    }
+                    TaskEngineProfile.LIVE_THINKING_SINGLE -> {
+                        PoolSlotDotChip(
+                            label = "Live · $commanderThinkingLabel",
+                            status = poolState.mainStatus,
+                            isActiveSlot = true
+                        )
+                    }
+                    TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
+                        PoolSlotDotChip(
+                            label = "Arena · 5.5 High",
+                            status = poolState.arenaStatus,
+                            isActiveSlot = true
+                        )
+                        PoolSlotDotChip(
+                            label = "Hydrogen-1",
+                            status = poolState.low1Status,
+                            isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
+                        )
+                    }
+                }
             }
 
-            if (poolState.needsLogin) {
+            if (needsLogin) {
                 Button(
                     onClick = onOpenWebLogin,
                     modifier = Modifier
@@ -261,8 +292,7 @@ fun TaskAgentLiveCard(
         TaskAgentPhase.PLANNING -> stringResource(R.string.task_phase_planning)
         TaskAgentPhase.EXECUTING_STEP -> stringResource(
             R.string.task_phase_executing,
-            taskState.stepCount,
-            taskState.maxSteps
+            taskState.stepCount.coerceAtLeast(1)
         )
         TaskAgentPhase.REVIEWING -> stringResource(R.string.task_phase_reviewing)
         TaskAgentPhase.PAUSED_FOR_HUMAN -> stringResource(R.string.task_phase_paused_human)
@@ -359,7 +389,7 @@ fun TaskAgentLiveCard(
                             color = MaterialTheme.colorScheme.surfaceContainer
                         ) {
                             Text(
-                                text = "Main · ${taskState.commanderThinking.label}",
+                                text = taskState.engineProfile.badge,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -398,6 +428,103 @@ fun TaskAgentLiveCard(
 
             AnimatedVisibility(visible = !taskState.isCardMinimized) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Live model activity indicator (what the model is doing right now)
+                    val activityText = taskState.liveActivityText.trim()
+                    if (activityText.isNotBlank() && (taskState.isRunning || taskState.rateLimitCooldownSeconds != null)) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_live_activity_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = activityText,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    // Rate-limit (429) cooldown banner when waiting to retry
+                    val rateCooldown = taskState.rateLimitCooldownSeconds
+                    if (rateCooldown != null && rateCooldown > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_rate_limit_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Timer,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.task_rate_limit_cooldown, rateCooldown),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact internal self-plan card (1-3 bullets)
+                    if (taskState.selfPlanLines.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_self_plan_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.task_self_plan_header),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                taskState.selfPlanLines.take(3).forEachIndexed { idx, line ->
+                                    Text(
+                                        text = "${idx + 1}. $line",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Live countdown timer banner (when timer action is active)
                     val remainingSec = taskState.timerRemainingSeconds
                     if (remainingSec != null) {
@@ -464,7 +591,8 @@ fun TaskAgentLiveCard(
                         TaskPlanStagesTimeline(
                             stages = taskState.planStages,
                             currentSubgoal = taskState.currentSubgoal,
-                            isCompleted = taskState.phase == TaskAgentPhase.COMPLETED
+                            isCompleted = taskState.phase == TaskAgentPhase.COMPLETED,
+                            profileBadge = taskState.engineProfile.badge
                         )
                     } else if (taskState.planSummary.isNotBlank() || (taskState.currentSubgoal.isNotBlank() && taskState.phase != TaskAgentPhase.COMPLETED)) {
                         Surface(
@@ -828,6 +956,7 @@ private fun TaskPlanStagesTimeline(
     stages: List<TaskPlanStage>,
     currentSubgoal: String,
     isCompleted: Boolean,
+    profileBadge: String = TaskEngineProfile.STANDARD_HYDROGEN_FLASH.badge,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -854,7 +983,7 @@ private fun TaskPlanStagesTimeline(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "3.8 Flash · Med",
+                    text = profileBadge,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )

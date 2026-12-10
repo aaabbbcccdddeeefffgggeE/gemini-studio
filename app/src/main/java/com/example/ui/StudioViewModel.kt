@@ -27,11 +27,13 @@ import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskEngineProfile
 import com.example.model.TaskStepLog
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.model.VisitedPage
 import com.example.R
+import com.example.service.TaskBackgroundKeepAliveService
 import com.example.ui.components.MediaAttachmentHelper
 import com.example.ui.webview.PlaygroundPollSnapshot
 import com.example.ui.webview.PlaygroundSendConfig
@@ -108,10 +110,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var readinessPollJob: Job? = null
     private var activeAttachmentPrepareJob: Job? = null
     private var activeAttachmentUploadJob: Job? = null
-    private val preparedAttachmentsById = mutableMapOf<String, ChatAttachment>()
+    private var preparedAttachmentsById = mutableMapOf<String, ChatAttachment>()
     private val rejectedSafetyErrorsById = mutableMapOf<String, String>()
     private var preUploadedBatchSignature: String? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
+    private var lastKeepAliveKey: String? = null
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -138,6 +141,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            TaskBackgroundKeepAliveService.stopRequests.collect {
+                if (_uiState.value.preferences.keepTabsAliveScreenOff) {
+                    settingsRepository.setKeepTabsAliveScreenOff(false)
+                    _uiState.update { it.copy(preferences = it.preferences.copy(keepTabsAliveScreenOff = false)) }
+                }
+                if (_uiState.value.taskAgentState.isRunning || _uiState.value.taskAgentState.needsUserAttention) {
+                    stopTaskAgent()
+                } else {
+                    syncBackgroundKeepAliveService()
+                }
+            }
+        }
+        viewModelScope.launch {
             val rawPrefs = settingsRepository.preferencesFlow.first()
             if (rawPrefs.taskModeEnabled) {
                 settingsRepository.setTaskModeEnabled(false)
@@ -147,9 +163,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val startUrl = PlaygroundWebBridge.stripTemporaryChatParam(
                 StudioCatalog.sectionById(initialPrefs.startSectionId).url
             )
+            val profile = initialPrefs.taskEngineProfile
             val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(
                 requested = initialPrefs.thinkingLevel,
-                usePlayground = initialPrefs.usePlaygroundBridge
+                usePlayground = initialPrefs.usePlaygroundBridge,
+                profile = profile
             )
 
             _uiState.update {
@@ -162,8 +180,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     taskAgentState = it.taskAgentState.copy(
+                        engineProfile = profile,
+                        commanderModelId = resolveCommanderModelId(profile),
                         commanderThinking = initCmdThinking,
-                        executorModelId = "gemini-3.8-flash",
+                        executorModelId = resolveExecutorModelId(profile),
                         executorThinking = initExecThinking,
                         hasActiveBrowserSession = false,
                         poolState = taskPoolController.poolState.value
@@ -171,22 +191,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     isInitialized = true
                 )
             }
+            syncBackgroundKeepAliveService()
             settingsRepository.preferencesFlow.collect { prefs ->
+                val curProfile = prefs.taskEngineProfile
                 val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                     requested = prefs.thinkingLevel,
-                    usePlayground = prefs.usePlaygroundBridge
+                    usePlayground = prefs.usePlaygroundBridge,
+                    profile = curProfile
                 )
                 _uiState.update {
                     it.copy(
                         preferences = prefs,
                         taskAgentState = it.taskAgentState.copy(
+                            engineProfile = curProfile,
+                            commanderModelId = resolveCommanderModelId(curProfile),
                             commanderThinking = cmdThinking,
-                            executorModelId = "gemini-3.8-flash",
+                            executorModelId = resolveExecutorModelId(curProfile),
                             executorThinking = execThinking,
                             hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || prefs.taskModeEnabled
                         )
                     )
                 }
+                syncBackgroundKeepAliveService()
             }
         }
     }
@@ -229,10 +255,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (previousMode == StudioWorkspaceMode.WEB_STUDIO && mode == StudioWorkspaceMode.GEMINI_APP) {
             syncVisitedWebChatNow()
             if (_uiState.value.preferences.usePlaygroundBridge &&
-                (_uiState.value.preferences.taskModeEnabled || taskPoolController.poolState.value.needsLogin)
+                (_uiState.value.preferences.taskModeEnabled ||
+                    taskPoolController.poolState.value.needsLoginFor(_uiState.value.preferences.taskEngineProfile))
             ) {
                 viewModelScope.launch {
-                    taskPoolController.reloadPoolAfterLogin()
+                    taskPoolController.reloadPoolAfterLogin(_uiState.value.preferences.taskEngineProfile)
                 }
             }
         }
@@ -257,10 +284,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 mode == StudioWorkspaceMode.ARENA_WEB &&
                     !isArenaHostUrl(state.currentUrl) -> StudioCatalog.ARENA_URL
                 mode == StudioWorkspaceMode.WEB_STUDIO &&
-                    isArenaHostUrl(state.currentUrl) -> StudioCatalog.sectionById(state.preferences.startSectionId).url
+                    isArenaHostUrl(state.currentUrl) -> PlaygroundWebBridge.stripTemporaryChatParam(
+                        StudioCatalog.sectionById(state.preferences.startSectionId).url
+                    )
                 mode == StudioWorkspaceMode.WEB_STUDIO ->
                     PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl)
-                else -> state.currentUrl
+                else -> PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl)
             }
             resolvedCurrentUrl = resolvedUrl
             if (mode.isWebWorkspace && (normalizedTarget != null || resolvedUrl != state.currentUrl)) {
@@ -286,14 +315,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             refreshPlaygroundReadiness()
         }
         if (mode == StudioWorkspaceMode.GEMINI_APP || mode == StudioWorkspaceMode.WEB_STUDIO) {
-            viewModelScope.launch {
-                webViewController.disableTemporaryChat()
-                delay(400L)
-                val curMode = _uiState.value.activeWorkspaceMode
-                if (curMode == StudioWorkspaceMode.GEMINI_APP || curMode == StudioWorkspaceMode.WEB_STUDIO) {
-                    webViewController.disableTemporaryChat()
-                }
-            }
+            scheduleTemporaryChatDisableSweep()
         }
         if (mode == StudioWorkspaceMode.WEB_STUDIO &&
             urlToLoad == null &&
@@ -341,13 +363,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (targetMode == StudioWorkspaceMode.WEB_STUDIO &&
             normalized.contains("aistudio.google.com", ignoreCase = true)
         ) {
-            viewModelScope.launch {
-                webViewController.disableTemporaryChat()
-                delay(400L)
-                if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO) {
-                    webViewController.disableTemporaryChat()
-                }
-            }
+            scheduleTemporaryChatDisableSweep()
         }
     }
 
@@ -809,9 +825,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         _uiState.update {
+            val profile = it.preferences.taskEngineProfile
             val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                 requested = it.preferences.thinkingLevel,
-                usePlayground = it.preferences.usePlaygroundBridge
+                usePlayground = it.preferences.usePlaygroundBridge,
+                profile = profile
             )
             it.copy(
                 activeChatId = UUID.randomUUID().toString(),
@@ -823,8 +841,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 statusNotice = null,
                 isBuildMode = false,
                 taskAgentState = TaskAgentState(
+                    engineProfile = profile,
+                    commanderModelId = resolveCommanderModelId(profile),
                     commanderThinking = cmdThinking,
-                    executorModelId = "gemini-3.8-flash",
+                    executorModelId = resolveExecutorModelId(profile),
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
@@ -833,6 +853,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        syncBackgroundKeepAliveService()
     }
 
     fun selectChatSession(sessionId: String) {
@@ -1327,12 +1348,50 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (enabled && _uiState.value.preferences.usePlaygroundBridge) {
             warmUpTaskPool()
         }
+        syncBackgroundKeepAliveService()
+    }
+
+    fun setTaskEngineProfile(profile: TaskEngineProfile) {
+        _uiState.update { state ->
+            val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+                requested = state.preferences.thinkingLevel,
+                usePlayground = state.preferences.usePlaygroundBridge,
+                profile = profile
+            )
+            state.copy(
+                preferences = state.preferences.copy(taskEngineProfile = profile),
+                taskAgentState = state.taskAgentState.copy(
+                    engineProfile = profile,
+                    commanderModelId = resolveCommanderModelId(profile),
+                    commanderThinking = cmdThinking,
+                    executorModelId = resolveExecutorModelId(profile),
+                    executorThinking = execThinking
+                )
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.setTaskEngineProfile(profile)
+        }
+        if (_uiState.value.preferences.taskModeEnabled && _uiState.value.preferences.usePlaygroundBridge) {
+            warmUpTaskPool()
+        }
+    }
+
+    fun setKeepTabsAliveScreenOff(enabled: Boolean) {
+        _uiState.update {
+            it.copy(preferences = it.preferences.copy(keepTabsAliveScreenOff = enabled))
+        }
+        viewModelScope.launch {
+            settingsRepository.setKeepTabsAliveScreenOff(enabled)
+        }
+        syncBackgroundKeepAliveService()
     }
 
     fun warmUpTaskPool() {
         warmUpPoolJob?.cancel()
+        val profile = _uiState.value.preferences.taskEngineProfile
         warmUpPoolJob = viewModelScope.launch {
-            taskPoolController.warmUpPool()
+            taskPoolController.warmUpPool(profile = profile)
         }
     }
 
@@ -1457,16 +1516,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         taskBrowserController.flushCookies()
         taskBrowserController.resumeDirectRouteIfNeeded()
+        val profile = stateSnapshot.preferences.taskEngineProfile
         val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
             requested = stateSnapshot.preferences.thinkingLevel,
-            usePlayground = stateSnapshot.preferences.usePlaygroundBridge
+            usePlayground = stateSnapshot.preferences.usePlaygroundBridge,
+            profile = profile
         )
+        val expandedBudget = if (currentTask.stepCount >= currentTask.softStepBudget) {
+            currentTask.stepCount + 25
+        } else {
+            currentTask.softStepBudget
+        }
         val resumedState = currentTask.copy(
             phase = TaskAgentPhase.EXECUTING_STEP,
+            engineProfile = profile,
+            commanderModelId = resolveCommanderModelId(profile),
             commanderThinking = cmdThinking,
+            executorModelId = resolveExecutorModelId(profile),
             executorThinking = execThinking,
+            softStepBudget = expandedBudget,
             isBrowserVisible = false,
             pauseReason = null,
+            liveActivityText = "Продолжаю выполнение задачи…",
             stepLogs = currentTask.stepLogs + TaskStepLog(
                 stepNumber = currentTask.stepCount,
                 actor = "Вы",
@@ -1481,6 +1552,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = resumedState
             )
         }
+        syncBackgroundKeepAliveService()
         launchTaskRunner(initialState = resumedState, isResuming = true, targetMessageId = targetMsgId)
     }
 
@@ -1492,16 +1564,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         taskBrowserController.flushCookies()
         taskBrowserController.resumeDirectRouteIfNeeded()
+        val profile = stateSnapshot.preferences.taskEngineProfile
         val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
             requested = stateSnapshot.preferences.thinkingLevel,
-            usePlayground = stateSnapshot.preferences.usePlaygroundBridge
+            usePlayground = stateSnapshot.preferences.usePlaygroundBridge,
+            profile = profile
         )
         val confirmedState = currentTask.copy(
             phase = TaskAgentPhase.EXECUTING_STEP,
+            engineProfile = profile,
+            commanderModelId = resolveCommanderModelId(profile),
             commanderThinking = cmdThinking,
+            executorModelId = resolveExecutorModelId(profile),
             executorThinking = execThinking,
             isBrowserVisible = false,
             pauseReason = null,
+            liveActivityText = "Выполняю подтверждённое действие…",
             pendingConfirmation = null,
             stepLogs = currentTask.stepLogs + TaskStepLog(
                 stepNumber = currentTask.stepCount,
@@ -1517,6 +1595,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = confirmedState
             )
         }
+        syncBackgroundKeepAliveService()
         launchTaskRunner(
             initialState = confirmedState,
             isResuming = true,
@@ -1531,6 +1610,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val cancelledState = currentTask.copy(
             phase = TaskAgentPhase.PAUSED_BY_USER,
             pauseReason = "Действие отменено пользователем. Откройте браузер или нажмите «Продолжить» / Стоп.",
+            liveActivityText = "Ожидает решения пользователя",
             pendingConfirmation = null,
             stepLogs = currentTask.stepLogs + TaskStepLog(
                 stepNumber = currentTask.stepCount,
@@ -1547,6 +1627,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = cancelledState
             )
         }
+        syncBackgroundKeepAliveService()
     }
 
     fun stopTaskAgent() {
@@ -1578,6 +1659,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
                     isBrowserVisible = false,
                     pauseReason = null,
+                    liveActivityText = "",
+                    rateLimitCooldownSeconds = null,
                     pendingConfirmation = null,
                     timerRemainingSeconds = null,
                     timerTotalSeconds = null,
@@ -1585,6 +1668,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        syncBackgroundKeepAliveService()
         persistActiveSession()
     }
 
@@ -1597,17 +1681,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val snapshot = _uiState.value
         val currentBrowser = snapshot.taskAgentState
         val usePlayground = snapshot.preferences.usePlaygroundBridge
+        val profile = snapshot.preferences.taskEngineProfile
         val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
             requested = snapshot.preferences.thinkingLevel,
-            usePlayground = usePlayground
+            usePlayground = usePlayground,
+            profile = profile
         )
         val initialTask = TaskAgentState(
             phase = TaskAgentPhase.PLANNING,
             goal = goal,
-            commanderModelId = "gemini-4-hydrogen",
+            engineProfile = profile,
+            commanderModelId = resolveCommanderModelId(profile),
             commanderThinking = cmdThinking,
-            executorModelId = "gemini-3.8-flash",
+            executorModelId = resolveExecutorModelId(profile),
             executorThinking = execThinking,
+            liveActivityText = "Готовлю план (${profile.badge})…",
             currentUrl = currentBrowser.currentUrl,
             pageTitle = currentBrowser.pageTitle,
             hasActiveBrowserSession = true,
@@ -1618,6 +1706,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             latestScreenshotBase64 = currentBrowser.latestScreenshotBase64
         )
         _uiState.update { it.copy(taskAgentState = initialTask) }
+        syncBackgroundKeepAliveService()
         launchTaskRunner(
             initialState = initialTask,
             isResuming = false,
@@ -1629,12 +1718,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     internal fun resolveColdLaunchPreferences(rawPrefs: StudioPreferences): StudioPreferences =
         rawPrefs.copy(taskModeEnabled = false)
 
+    internal fun resolveCommanderModelId(profile: TaskEngineProfile): String = when (profile) {
+        TaskEngineProfile.LIVE_THINKING_SINGLE -> "gemini-3.8-live-extended-thinking"
+        else -> "gemini-4-hydrogen"
+    }
+
+    internal fun resolveExecutorModelId(profile: TaskEngineProfile): String = when (profile) {
+        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "gemini-3.8-flash"
+        TaskEngineProfile.LIVE_THINKING_SINGLE -> "gemini-3.8-live-extended-thinking"
+        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "gemini-4-hydrogen"
+    }
+
     internal fun resolveTaskThinkingLevels(
         requested: ThinkingLevel,
-        usePlayground: Boolean = false
+        usePlayground: Boolean = false,
+        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH
     ): Pair<ThinkingLevel, ThinkingLevel> {
-        val commander = GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
-        val executor = ThinkingLevel.MEDIUM
+        val commander = when (profile) {
+            TaskEngineProfile.LIVE_THINKING_SINGLE ->
+                if (requested == ThinkingLevel.XHIGH) ThinkingLevel.HIGH else requested
+            else -> GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
+        }
+        val executor = if (profile == TaskEngineProfile.LIVE_THINKING_SINGLE) {
+            ThinkingLevel.HIGH
+        } else {
+            ThinkingLevel.MEDIUM
+        }
         return commander to executor
     }
 
@@ -1663,6 +1772,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
+            syncBackgroundKeepAliveService()
         }
         val onTaskThoughtDelta: (String) -> Unit = { delta ->
             _uiState.update { state ->
@@ -1697,12 +1807,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isBrowserVisible = false,
                         isCardMinimized = true,
                         pendingConfirmation = null,
+                        rateLimitCooldownSeconds = null,
                         timerRemainingSeconds = null,
                         timerTotalSeconds = null,
                         timerLabel = null
                     )
                 )
             }
+            syncBackgroundKeepAliveService()
             persistActiveSession()
         }
         val onTaskError: (String, TaskAgentState) -> Unit = { errMsg, finalState ->
@@ -1724,12 +1836,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     isStreaming = false,
                     statusNotice = null,
                     taskAgentState = finalState.copy(
+                        rateLimitCooldownSeconds = null,
                         timerRemainingSeconds = null,
                         timerTotalSeconds = null,
                         timerLabel = null
                     )
                 )
             }
+            syncBackgroundKeepAliveService()
             persistActiveSession()
         }
 
@@ -2010,6 +2124,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     initialProbe.spinnerCount == 0 &&
                     initialProbe.errorText.isNullOrBlank()
 
+                val allowToolsForTurn = !WebGroundingEngine.isTrivialDirectQuery(userText)
                 val baseConfig = PlaygroundSendConfig(
                     promptText = userText,
                     attachments = resolvedAttachments,
@@ -2017,9 +2132,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     modelLabel = StudioCatalog.modelById(prefs.selectedModelId).label,
                     thinkingLevel = prefs.thinkingLevel,
                     systemInstruction = combinedSystemInstruction,
-                    googleSearchEnabled = prefs.googleSearchEnabled,
-                    urlContextEnabled = prefs.urlContextEnabled,
-                    codeExecutionEnabled = prefs.codeExecutionEnabled,
+                    googleSearchEnabled = prefs.googleSearchEnabled && allowToolsForTurn,
+                    urlContextEnabled = prefs.urlContextEnabled && allowToolsForTurn,
+                    codeExecutionEnabled = prefs.codeExecutionEnabled && allowToolsForTurn,
                     structuredOutputEnabled = prefs.structuredOutputEnabled,
                     structuredOutputSchemaJson = prefs.structuredOutputSchemaJson
                 )
@@ -2027,16 +2142,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 // 3. Apply tools & enrich with WebGroundingEngine (search + direct page fetch) when native Search/URL Context is unavailable on model (e.g. 4 Hydrogen)
                 var effectivePrompt = userText
                 var clientGroundingUsed = false
-                var nativeSearchEnabled = prefs.googleSearchEnabled
-                var nativeUrlContextEnabled = prefs.urlContextEnabled
+                var nativeSearchEnabled = prefs.googleSearchEnabled && allowToolsForTurn
+                var nativeUrlContextEnabled = prefs.urlContextEnabled && allowToolsForTurn
 
-                if ((prefs.googleSearchEnabled || prefs.urlContextEnabled) && !prefs.structuredOutputEnabled) {
+                if ((nativeSearchEnabled || nativeUrlContextEnabled) && !prefs.structuredOutputEnabled) {
                     val toolsStatus = webViewController.inspectPlaygroundToolsAvailability(baseConfig)
                     val urlsInPrompt = WebGroundingEngine.extractUrls(userText)
-                    val needClientSearch = prefs.googleSearchEnabled &&
+                    val needClientSearch = nativeSearchEnabled &&
                         !toolsStatus.googleSearchApplied &&
                         WebGroundingEngine.shouldRunWebSearch(userText, urlsInPrompt.isNotEmpty())
-                    val needClientUrlCtx = prefs.urlContextEnabled &&
+                    val needClientUrlCtx = nativeUrlContextEnabled &&
                         !toolsStatus.urlContextApplied &&
                         urlsInPrompt.isNotEmpty()
 
@@ -2068,8 +2183,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine fallback)
+                // 4. Submit prompt & attachments directly to Playground DOM (with automatic WebGroundingEngine + rate-limit cooldown fallback)
                 var attempt = 0
+                var rateLimitRetries = 0
                 val activeAttachments = resolvedAttachments
                 while (attempt < 2) {
                     val retryProbe = if (attempt == 0) {
@@ -2111,6 +2227,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             )
                             return@launch
                         }
+                        if (TaskAgentProtocol.isRateLimitError(sendResult.message) && rateLimitRetries < 2) {
+                            rateLimitRetries++
+                            val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(sendResult.message)
+                            for (rem in waitSec downTo 1) {
+                                _uiState.update { it.copy(statusNotice = "Лимит запросов AI Studio · повтор через $rem сек.") }
+                                delay(1000L)
+                            }
+                            continue
+                        }
                         val nextStatus = if (sendResult.status == "LOGIN_REQUIRED") {
                             PlaygroundStatus.LOGIN_REQUIRED
                         } else {
@@ -2136,6 +2261,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     var idleTicks = 0
                     val streamDeadline = System.currentTimeMillis() + 180_000L
                     var shouldRetryInternalError = false
+                    var shouldRetryRateLimit = false
+                    var rateLimitMessage: String? = null
 
                     while (System.currentTimeMillis() < streamDeadline) {
                         delay(220L)
@@ -2155,6 +2282,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 status = PlaygroundStatus.READY
                             )
                             return@launch
+                        }
+
+                        val rateCandidate = listOfNotNull(
+                            snap.errorText,
+                            snap.answerText.takeIf { it.length < 280 && TaskAgentProtocol.isRateLimitError(it) }
+                        ).firstOrNull { TaskAgentProtocol.isRateLimitError(it) }
+                        if (rateCandidate != null && rateLimitRetries < 2) {
+                            shouldRetryRateLimit = true
+                            rateLimitMessage = rateCandidate
+                            break
                         }
 
                         val thoughtChanged = snap.thoughtText != lastThought
@@ -2230,6 +2367,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
 
+                    if (shouldRetryRateLimit && rateLimitRetries < 2) {
+                        rateLimitRetries++
+                        val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(rateLimitMessage)
+                        _uiState.update { current ->
+                            val updated = current.chatMessages.map { msg ->
+                                if (msg.id == modelPlaceholderId) msg.copy(text = "") else msg
+                            }
+                            current.copy(chatMessages = updated)
+                        }
+                        for (rem in waitSec downTo 1) {
+                            _uiState.update { it.copy(statusNotice = "Лимит запросов AI Studio · повтор через $rem сек.") }
+                            delay(1000L)
+                        }
+                        continue
+                    }
+
                     if (!shouldRetryInternalError) break
                     attempt++
 
@@ -2241,9 +2394,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             _uiState.update { it.copy(statusNotice = app.getString(R.string.web_grounding_fetching_notice)) }
                             val grounding = WebGroundingEngine.gatherGrounding(
                                 prompt = userText,
-                                enableSearch = prefs.googleSearchEnabled,
-                                enableUrlContext = prefs.urlContextEnabled,
-                                forceSearch = prefs.googleSearchEnabled
+                                enableSearch = prefs.googleSearchEnabled && allowToolsForTurn,
+                                enableUrlContext = prefs.urlContextEnabled && allowToolsForTurn,
+                                forceSearch = prefs.googleSearchEnabled && allowToolsForTurn
                             )
                             if (grounding.hasGrounding) {
                                 clientGroundingUsed = true
@@ -2357,10 +2510,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 waitForPlaygroundUpload = false
             )
 
+            val allowToolsForTurn = !WebGroundingEngine.isTrivialDirectQuery(userText)
             var attempt = 0
             var effectivePrompt = userText
-            var useApiSearch = prefs.googleSearchEnabled
-            var useApiUrlContext = prefs.urlContextEnabled
+            var useApiSearch = prefs.googleSearchEnabled && allowToolsForTurn
+            var useApiUrlContext = prefs.urlContextEnabled && allowToolsForTurn
+            val useApiCodeExecution = prefs.codeExecutionEnabled && allowToolsForTurn
 
             while (attempt < 2) {
                 var pendingToolFallbackError: String? = null
@@ -2375,7 +2530,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     videoProcessingMode = prefs.videoProcessingMode,
                     enableGoogleSearch = useApiSearch,
                     enableUrlContext = useApiUrlContext,
-                    enableCodeExecution = prefs.codeExecutionEnabled,
+                    enableCodeExecution = useApiCodeExecution,
                     includeThoughts = prefs.showThinkingInChat,
                     structuredOutputEnabled = prefs.structuredOutputEnabled,
                     structuredOutputSchemaJson = prefs.structuredOutputSchemaJson
@@ -2587,9 +2742,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setThinkingLevel(level: ThinkingLevel) {
         _uiState.update { state ->
+            val profile = state.preferences.taskEngineProfile
             val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                 requested = level,
-                usePlayground = state.preferences.usePlaygroundBridge
+                usePlayground = state.preferences.usePlaygroundBridge,
+                profile = profile
             )
             state.copy(
                 preferences = state.preferences.copy(thinkingLevel = level),
@@ -2634,15 +2791,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setUsePlaygroundBridge(enabled: Boolean) {
         _uiState.update { state ->
+            val profile = state.preferences.taskEngineProfile
             val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                 requested = state.preferences.thinkingLevel,
-                usePlayground = enabled
+                usePlayground = enabled,
+                profile = profile
             )
             state.copy(
                 preferences = state.preferences.copy(usePlaygroundBridge = enabled),
                 taskAgentState = state.taskAgentState.copy(
+                    engineProfile = profile,
+                    commanderModelId = resolveCommanderModelId(profile),
                     commanderThinking = cmdThinking,
-                    executorModelId = "gemini-3.8-flash",
+                    executorModelId = resolveExecutorModelId(profile),
                     executorThinking = execThinking
                 )
             )
@@ -2868,6 +3029,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         ) {
             refreshPlaygroundReadiness()
         }
+        if (_uiState.value.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB &&
+            nextUrl.contains("temporary=true", ignoreCase = true)
+        ) {
+            scheduleTemporaryChatDisableSweep()
+        }
         if (nextUrl != prevUrl &&
             _uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&
             ChatHistoryImporter.isSyncableAiStudioChatUrl(nextUrl)
@@ -2904,9 +3070,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB &&
             safeUrl.contains("aistudio.google.com", ignoreCase = true)
         ) {
-            viewModelScope.launch {
-                webViewController.disableTemporaryChat()
-            }
+            scheduleTemporaryChatDisableSweep()
         }
         if (_uiState.value.activeWorkspaceMode == StudioWorkspaceMode.WEB_STUDIO &&
             ChatHistoryImporter.isSyncableAiStudioChatUrl(safeUrl)
@@ -2922,6 +3086,45 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 hasError = true,
                 errorDescription = description
             )
+        }
+    }
+
+    private fun scheduleTemporaryChatDisableSweep() {
+        viewModelScope.launch {
+            webViewController.disableTemporaryChat()
+            delay(350L)
+            if (_uiState.value.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB) {
+                webViewController.disableTemporaryChat()
+            }
+            delay(900L)
+            if (_uiState.value.activeWorkspaceMode != StudioWorkspaceMode.ARENA_WEB) {
+                webViewController.disableTemporaryChat()
+            }
+        }
+    }
+
+    private fun syncBackgroundKeepAliveService() {
+        val state = _uiState.value
+        val task = state.taskAgentState
+        val keepAlive = state.preferences.keepTabsAliveScreenOff || task.isRunning || task.needsUserAttention
+        val title = if (task.isRunning) {
+            "Задача · ${task.engineProfile.badge}"
+        } else {
+            "AI Studio · Вкладки активны"
+        }
+        val subtitle = when {
+            task.isRunning && task.liveActivityText.isNotBlank() -> task.liveActivityText
+            task.needsUserAttention -> task.pauseReason ?: "Требуется подтверждение в браузере"
+            else -> "Вкладки и YouTube продолжают загружаться при выключенном экране"
+        }
+        val key = "$keepAlive|$title|$subtitle"
+        if (key == lastKeepAliveKey) return
+        lastKeepAliveKey = key
+        val app = getApplication<Application>()
+        if (keepAlive) {
+            TaskBackgroundKeepAliveService.startOrUpdate(app, title = title, subtitle = subtitle)
+        } else {
+            TaskBackgroundKeepAliveService.stop(app)
         }
     }
 

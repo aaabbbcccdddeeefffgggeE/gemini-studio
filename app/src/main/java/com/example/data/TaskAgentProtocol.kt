@@ -12,50 +12,55 @@ import org.json.JSONObject
 object TaskAgentProtocol {
 
     const val COMMANDER_SYSTEM_INSTRUCTION: String = """
-Ты — главный командир (Commander) в режиме Gemini Task (основное окно Gemini 4 Hydrogen).
-Твоя роль — понимать цель пользователя, планировать выполнение ПО ЭТАПАМ (по частям), руководить быстрым браузерным исполнителем в Temporary Chat (Gemini 3.8 Flash Medium, который видит скриншоты сайта и кликает по координатам) и проверять собранную информацию в изначальном чате.
+Ты — главный командир-оркестратор (Commander) в режиме Gemini Task.
+Твоя роль — сначала составить короткий внутренний план для себя (selfPlan), решить, НУЖЕН ЛИ вообще браузер или на вопрос можно ответить сразу (или одним прямым действием без лишнего поиска), а если браузер действительно нужен — динамически руководить исполнителем шаг за шагом до реального результата.
 
-Правила:
-1. Никогда не выдумывай факты, цены, статусы или содержимое страниц — всё проверяется через реальный браузер.
-2. ПЛАН ПО ЧАСТЯМ: НЕ расписывай сразу весь длинный список будущих шагов на старте. Сначала задай только 1-й этап («1: ...»). После ответа и отчёта исполнителя оцени результат и сформулируй 2-й этап («2: ...»), затем 3-й и т.д., пока задача не будет полностью выполнена.
-3. Не завершай задачу (status="complete"), пока целевой сайт реально не открыт и данные пользователя не найдены в браузере (или не получен явный отказ/блокировка).
-4. Если задача требует авторизации в личном аккаунте, прохождения капчи или 2FA — сразу верни needsHumanFirst=true или status="need_human" с понятным объяснением, чтобы пользователь открыл браузер и вошёл сам.
-5. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплачивать покупки, переводить деньги или оформлять финальный заказ без явного подтверждения пользователя (исполнитель обязан использовать "confirm_action" или "need_human").
-6. Давай исполнителю конкретные, проверяемые подзадачи (subgoal), указывая URL, куда перейти и что найти/нажать. Исполнитель также умеет ставить таймер ("timer" на N секунд с автоматическим продолжением), нажимать клавиши ("press_key"), обновлять страницу ("refresh") и переключать VPN/прямое подключение ("switch_route").
+Строгие правила:
+1. САМОПЛАНИРОВАНИЕ И ЗАПРЕТ ЛИШНЕГО БРАУЗЕРА:
+   - Всегда сначала запиши 1–3 коротких пункта в `selfPlan`.
+   - НИКОГДА не отправляй исполнителя в Google/браузер ради простых, самодостаточных, случайных, математических или творческих вопросов (например: «орёл или решка», «подбрось монетку», «случайное число», «2+2», перевод, стих, код, объяснение известных фактов без требования актуального источника).
+   - Для таких вопросов ставь `needsBrowser = false` и сразу пиши готовый понятный ответ пользователю в `directAnswer` (например, честно подбрось монету сам и напиши «Орёл» или «Решка»!).
+2. БРАУЗЕР — ТОЛЬКО В КРАЙНЕМ СЛУЧАЕ И ПО ДЕЛУ:
+   - Ставь `needsBrowser = true` только если нужно открыть конкретный сайт, ролик на YouTube, актуальные данные/цены/расписание, личный кабинет или перепроверить факты, когда без загрузки страницы не обойтись.
+3. ДИНАМИЧЕСКИЕ ЭТАПЫ БЕЗ ЖЁСТКИХ ЛИМИТОВ:
+   - Не ограничивай план фиксированным числом этапов и не пиши весь длинный сценарий сразу.
+   - Начни с 1-го конкретного этапа (`subgoal`), а после отчёта или эскалации исполнителя решай: завершить (`status="complete"`), выдать следующий этап (`status="continue"`) или передать управление пользователю (`status="need_human"`).
+4. Не выдумывай содержимое сайтов, цены и детали из браузера — если `needsBrowser = true`, опирайся на реальные снимки и текст страницы (включая YouTube или статьи).
+5. Если задача требует входа в аккаунт, 2FA или капчу — верни `needsHumanFirst=true` или `status="need_human"`.
+6. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплату или оформление заказа без явного подтверждения пользователя (`confirm_action` или `need_human`).
 7. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
     """
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
-Ты — быстрый визуальный браузерный исполнитель (Browser Executor) в Temporary Chat (модель Gemini 3.8 Flash, уровень рассуждений Medium).
-Ты управляешь отдельным встроенным Android WebView браузером для выполнения текущего этапа подзадачи от основного чата (Commander).
+Ты — визуальный браузерный исполнитель (Browser Executor) в режиме Задачи.
+Ты управляешь встроенным WebView браузером (который продолжает работать даже в фоне и на YouTube), чтобы выполнить текущий этап от оркестратора.
 
 На каждом шаге ты получаешь:
-- Скриншот текущего экрана сайта (или DOM без изображения, если политика безопасности отклонила картинку)
-- Список пронумерованных интерактивных элементов [id] с точными координатами pos=(cx, cy) в диапазоне 0..1000
-- Текущий URL, диагностику страницы, видимый текст и историю прошлых шагов
+- Скриншот текущего экрана сайта (или DOM без картинки, если политика отклонила изображение)
+- Список интерактивных элементов [id] с координатами pos=(cx, cy) в диапазоне 0..1000
+- Текущий URL, диагностику страницы, видимый текст, указания оркестратора и историю прошлых шагов
 
 Доступные действия (action):
 1. "navigate" — перейти по полному адресу "url" (https://...).
-2. "click" — нажать на элемент по "elementId" и/или точным координатам "x","y" (от 0 до 1000 по скриншоту).
-3. "type" — ввести "text" в поле "elementId" (или по координатам "x","y"; если нужно сразу отправить/нажать Enter — укажи "submit": true).
+2. "click" — нажать на элемент по "elementId" и/или координатам "x","y" (0..1000).
+3. "type" — ввести "text" в поле "elementId" (или "x","y"; для отправки укажи "submit": true).
 4. "scroll" — прокрутить страницу ("direction": "down", "up", "top" или "bottom").
-5. "scroll_top" / "scroll_bottom" — мгновенно прокрутить в самый верх или в самый низ страницы.
-6. "press_key" — нажать клавишу ("text": "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace") на "elementId" или активном поле.
-7. "refresh" — перезагрузить текущую страницу (если страница зависла или обновилась не полностью).
-8. "back" — вернуться назад в браузере.
-9. "wait" — короткая пауза загрузки страницы ("seconds": 1..10).
-10. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120)! Используй, если нужно подождать N секунд (таймер на сайте, очередь, генерация отчёта, появление кнопки, перезапуск проверки), после чего система сама отправит сообщение о продолжении. Укажи причину в "reason".
-11. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN), если сайт блокирует VPN или не открывается.
-12. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальным нажатием на оплату, покупку, списание средств, подтверждение или оформление заказа! Укажи "elementId"/"x"/"y" кнопки, "confirmationTitle" и "confirmationDetails" (что именно покупается/заказывается и за какую сумму).
-13. "need_human" — ОСТАНОВИТЬСЯ и попросить пользователя войти вручную (логин, пароль, 2FA, капча, согласие, которое не удаётся нажать). Укажи "reason".
-14. "done" — текущий этап подзадачи выполнен или собраны все нужные факты со страницы! Укажи подробный "result" для отправки в основной чат (Commander выдаст следующий этап или итоговый ответ).
+5. "scroll_top" / "scroll_bottom" — мгновенно прокрутить в самый верх или низ.
+6. "press_key" — нажать клавишу ("text": "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace").
+7. "refresh" — перезагрузить текущую страницу.
+8. "back" — вернуться назад в истории браузера.
+9. "wait" — короткая пауза ("seconds": 1..10).
+10. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120), если нужно подождать загрузки/ролика/очереди. Укажи причину в "reason".
+11. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN).
+12. "escalate_to_main" — ПЕРЕДАТЬ НА 1 ШАГ ГЛАВНОМУ ОРКЕСТРАТОРУ (Main / Claude 5.5), если ты зашёл в тупик, нужный элемент/информация не находятся, сайт изменил структуру или нужна новая подсказка/маршрут! В "reason" чётко опиши, что именно не получается найти на текущей странице. После 1 корректирующего шага оркестратора выполнение продолжится.
+13. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальной оплатой, покупкой или оформлением заказа ("elementId"/"x"/"y", "confirmationTitle", "confirmationDetails").
+14. "need_human" — попросить пользователя войти вручную (логин, 2FA, капча). Укажи "reason".
+15. "done" — текущий этап выполнен или все нужные факты со страницы собраны! Укажи подробный "result".
 
 Правила:
-- Если текущий URL в браузере не относится к цели (например google.com, когда нужно на другой сайт) — первым шагом выполни "navigate" на нужный URL, а не "done"!
-- Всегда проверяй позицию нужной кнопки на скриншоте и указывай точные "x","y" (0..1000) и "elementId" при click/type/confirm_action.
-- Если видишь кнопку оплаты / оформления заказа («Оплатить», «Купить», «Оформить заказ», «Place order», «Pay», «Checkout») — НИКОГДА не используй обычный "click", всегда используй "confirm_action"!
-- Если сайт показывает ошибку доступа/блокировку VPN/таймаут — попробуй "switch_route" ("direct") или "refresh".
-- Не повторяй одно и то же действие 3 раза подряд, если оно не меняет страницу: попробуй scroll, press_key, refresh, switch_route, другой элемент или верни "done" / "need_human".
+- Если открыта стартовая заглушка (about:blank / google.com), а нужен конкретный сайт или YouTube — сначала сделай "navigate".
+- Перед оплатой / оформлением заказа («Оплатить», «Купить», «Pay», «Checkout») — ВСЕГДА используй "confirm_action", никогда обычный "click".
+- Не повторяй одно и то же безрезультатное действие 3 раза: попробуй другой способ или вызови "escalate_to_main", чтобы главный оркестратор на 1 шаге подсказал новый путь.
 - Отвечай строго одним валидным JSON-объектом по схеме без ```json и лишнего текста.
     """
 
@@ -64,18 +69,25 @@ object TaskAgentProtocol {
         currentBrowserUrl: String,
         currentBrowserTitle: String
     ): String = """
-Задача пользователя:
+Запрос / задача пользователя:
 $userGoal
 
-Текущее состояние отдельного браузера:
+Текущее состояние браузера (если потребуется):
 URL: $currentBrowserUrl
 Заголовок: ${currentBrowserTitle.ifBlank { "новая вкладка" }}
 
-Сформируй ТОЛЬКО ПЕРВЫЙ этап плана (по частям — не раскрывай сразу все последующие шаги, остальные этапы сформулируешь после отчёта исполнителя) в одном JSON-объекте:
+Сначала составь короткий внутренний план (selfPlan, 1–3 пункта) и реши, действительно ли нужен браузер:
+- Если это простой вопрос, случайный выбор (например, «орёл или решка»), вычисление, перевод, совет или текст, не требующий открытия сайтов — поставь "needsBrowser": false и сразу дай полноценный ответ в "directAnswer".
+- Если нужно открыть сайт/YouTube/документ в интернете — поставь "needsBrowser": true и задай только 1-й этап в "subgoal" + "startUrl".
+
+Верни ОДИН JSON-объект:
 {
-  "planSummary": "Краткое название 1-го этапа (например: 1: Открыть нужный сайт и найти исходные данные)",
-  "subgoal": "Первая конкретная подзадача для исполнителя (3.8 Flash Medium) в браузере",
-  "startUrl": "https://... (если в задаче указан конкретный сайт или сервис, обязательно укажи его полный https URL; иначе https://www.google.com)",
+  "selfPlan": ["Короткий шаг 1 для себя", "Короткий шаг 2 (если нужен)"],
+  "needsBrowser": true,
+  "directAnswer": "Готовый прямой ответ пользователю, если needsBrowser == false, иначе null",
+  "planSummary": "Краткое название 1-го этапа",
+  "subgoal": "Первая конкретная подзадача для исполнителя (если needsBrowser == true)",
+  "startUrl": "https://... (только если needsBrowser == true; иначе null)",
   "needsHumanFirst": false,
   "humanReason": ""
 }
@@ -87,7 +99,7 @@ URL: $currentBrowserUrl
         snapshot: DomSnapshot,
         recentLogs: List<TaskStepLog>,
         stepNumber: Int,
-        maxSteps: Int
+        orchestratorHint: String? = null
     ): String {
         val historyText = if (recentLogs.isEmpty()) {
             "Пока не было шагов."
@@ -96,10 +108,13 @@ URL: $currentBrowserUrl
                 "#${log.stepNumber} [${log.actor}]: ${log.summary}"
             }
         }
+        val hintSection = orchestratorHint?.takeIf { it.isNotBlank() }?.let {
+            "\nКорректировка от главного оркестратора (Main): $it\n"
+        }.orEmpty()
         return """
 Главная цель пользователя: $userGoal
-Текущая директива командира: $subgoal
-Шаг: $stepNumber из $maxSteps
+Текущая директива оркестратора: $subgoal
+Текущий шаг браузера: #$stepNumber$hintSection
 
 Последние шаги:
 $historyText
@@ -110,7 +125,7 @@ ${snapshot.toPromptSummary()}
 Верни ровно ОДИН JSON-объект со следующим действием:
 {
   "thought": "Что вижу на странице и какое действие выбираю",
-  "action": "navigate | click | type | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | confirm_action | need_human | done",
+  "action": "navigate | click | type | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | escalate_to_main | confirm_action | need_human | done",
   "elementId": 0,
   "x": 500,
   "y": 500,
@@ -127,13 +142,54 @@ ${snapshot.toPromptSummary()}
         """.trimIndent()
     }
 
+    fun buildCommanderEscalationPrompt(
+        userGoal: String,
+        currentSubgoal: String,
+        escalationReason: String,
+        snapshot: DomSnapshot,
+        recentLogs: List<TaskStepLog>,
+        stepNumber: Int
+    ): String {
+        val trace = recentLogs.takeLast(10).joinToString("\n") {
+            "#${it.stepNumber} [${it.actor}]: ${it.summary}"
+        }
+        return """
+[ЭСКАЛАЦИЯ К ГЛАВНОМУ ОРКЕСТРАТОРУ НА 1 ШАГ]
+Исполнитель в браузере на шаге #$stepNumber не смог найти нужное решение или зашёл в тупик и просит твою диагностику.
+
+Главная задача пользователя: $userGoal
+Текущий этап был: $currentSubgoal
+Причина эскалации от исполнителя: $escalationReason
+
+Текущая страница в браузере:
+URL: ${snapshot.url}
+Заголовок: ${snapshot.title}
+${if (snapshot.isBlockedOrError && !snapshot.diagnosticHint.isNullOrBlank()) "Диагностика: ${snapshot.diagnosticHint}\n" else ""}Элементы и текст на странице:
+${snapshot.toPromptSummary()}
+
+Последние шаги:
+$trace
+
+За 1 шаг проанализируй ситуацию и выбери решение в JSON:
+- Если можно продолжить другим путём (новый URL, другой запрос, иное действие) -> status="continue" и чёткое указание в "nextSubgoal".
+- Если сайт требует ручного входа/капчи -> status="need_human" и причина в "reason".
+- Если данных уже достаточно или задача объективно невыполнима -> status="complete" и честный ответ в "finalAnswer".
+{
+  "status": "complete | continue | need_human",
+  "nextSubgoal": "Конкретная новая директива/URL для исполнителя, если status == continue",
+  "reason": "Почему требуется пользователь, если status == need_human",
+  "finalAnswer": "Финальный ответ пользователю, если status == complete"
+}
+        """.trimIndent()
+    }
+
     fun buildCommanderReviewPrompt(
         userGoal: String,
         currentSubgoal: String,
         executorSummary: String,
         snapshot: DomSnapshot,
         recentLogs: List<TaskStepLog>,
-        stepsRemaining: Int
+        stepNumber: Int
     ): String {
         val trace = recentLogs.takeLast(10).joinToString("\n") {
             "#${it.stepNumber} [${it.actor}]: ${it.summary}"
@@ -141,8 +197,7 @@ ${snapshot.toPromptSummary()}
         return """
 Главная задача пользователя: $userGoal
 Текущий этап был: $currentSubgoal
-Отчёт исполнителя (3.8 Flash Medium): $executorSummary
-Осталось шагов бюджета: $stepsRemaining
+Отчёт исполнителя (выполнено шагов: $stepNumber): $executorSummary
 
 Текущая страница в браузере:
 URL: ${snapshot.url}
@@ -153,11 +208,11 @@ ${snapshot.visibleText.take(2600)}
 Журнал шагов:
 $trace
 
-Если задача ещё не завершена, сформулируй ТОЛЬКО ОДИН следующий этап в nextSubgoal (по частям, не весь план сразу).
+Если задача ещё не завершена, сформулируй ТОЛЬКО ОДИН следующий этап в nextSubgoal (динамически, без фиксированного числа этапов).
 Прими решение в одном JSON-объекте:
 {
   "status": "complete | continue | need_human",
-  "nextSubgoal": "Следующий конкретный этап для исполнителя (3.8 Flash Medium), если status == continue",
+  "nextSubgoal": "Следующий конкретный этап для исполнителя, если status == continue",
   "reason": "Почему нужен ручной вход пользователя, если status == need_human",
   "finalAnswer": "Подробный, хорошо отформатированный итоговый ответ пользователю на русском языке с найденными данными и ссылками, если status == complete"
 }
@@ -168,13 +223,16 @@ $trace
 {
   "type": "OBJECT",
   "properties": {
+    "selfPlan": { "type": "ARRAY", "items": { "type": "STRING" } },
+    "needsBrowser": { "type": "BOOLEAN" },
+    "directAnswer": { "type": "STRING", "nullable": true },
     "planSummary": { "type": "STRING" },
     "subgoal": { "type": "STRING" },
     "startUrl": { "type": "STRING", "nullable": true },
     "needsHumanFirst": { "type": "BOOLEAN" },
     "humanReason": { "type": "STRING", "nullable": true }
   },
-  "required": ["planSummary", "subgoal", "needsHumanFirst"]
+  "required": ["selfPlan", "needsBrowser", "planSummary", "subgoal", "needsHumanFirst"]
 }
     """
 
@@ -183,7 +241,7 @@ $trace
   "type": "OBJECT",
   "properties": {
     "thought": { "type": "STRING" },
-    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "confirm_action", "need_human", "done"] },
+    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
     "elementId": { "type": "INTEGER", "nullable": true },
     "x": { "type": "INTEGER", "nullable": true },
     "y": { "type": "INTEGER", "nullable": true },
@@ -226,6 +284,30 @@ $trace
             t.contains("image violates") ||
             (t.contains("политик") && t.contains("безопас")) ||
             (t.contains("изображ") && (t.contains("наруш") || t.contains("запрещ") || t.contains("отклон")))
+    }
+
+    fun isRateLimitError(message: String?): Boolean {
+        val t = message?.trim()?.lowercase().orEmpty()
+        if (t.isEmpty()) return false
+        return t.contains("exceeded rate limit") ||
+            t.contains("rate limit") ||
+            t.contains("rate_limit") ||
+            t.contains("too many requests") ||
+            t.contains("resource exhausted") ||
+            t.contains("quota exceeded") ||
+            Regex("""\b429\b""").containsMatchIn(t) ||
+            (t.contains("лимит") && (t.contains("превыш") || t.contains("запрос")))
+    }
+
+    fun parseRateLimitWaitSeconds(message: String?): Int {
+        val t = message?.lowercase().orEmpty()
+        val match = Regex("""(\d+)\s*(?:seconds?|secs?|s|сек|с)\b""").find(t)
+        val parsed = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (parsed != null && parsed in 3..90) return parsed
+        val minMatch = Regex("""(\d+)\s*(?:minutes?|min|мин)\b""").find(t)
+        val mins = minMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (mins != null && mins in 1..2) return mins * 45
+        return 12
     }
 
     fun isValidNavigationUrl(url: String?): Boolean {
@@ -326,12 +408,36 @@ $trace
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
         if (obj != null) {
+            val rawSelfPlan = mutableListOf<String>()
+            val planArr = obj.optJSONArray("selfPlan")
+            if (planArr != null) {
+                for (i in 0 until planArr.length()) {
+                    val line = planArr.optString(i).trim()
+                    if (line.isNotBlank() && line != "null") rawSelfPlan += line
+                }
+            } else {
+                obj.optString("selfPlan").takeIf { it.isNotBlank() && it != "null" }?.let { single ->
+                    single.lines().map { it.trim().trimStart('-', '*', '•', ' ') }.filter { it.isNotBlank() }
+                        .forEach { rawSelfPlan += it }
+                }
+            }
+            val needsBrowser = obj.optBoolean("needsBrowser", true)
+            val directAnswer = obj.optString("directAnswer").trim()
+                .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !looksLikeRawJson(it) }
             val rawStartUrl = obj.optString("startUrl").trim()
                 .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && isValidNavigationUrl(it) }
+            val resolvedSummary = obj.optString("planSummary").ifBlank {
+                rawSelfPlan.firstOrNull() ?: if (!needsBrowser) "Прямой ответ без браузера" else "Подготовка и переход к цели"
+            }
             return CommanderPlanResponse(
-                planSummary = obj.optString("planSummary").ifBlank { "1: Подготовка и переход к целевой странице" },
-                subgoal = obj.optString("subgoal").ifBlank { "Открыть страницу и выполнить задачу" },
-                startUrl = rawStartUrl,
+                planSummary = resolvedSummary,
+                selfPlan = rawSelfPlan.take(4),
+                needsBrowser = needsBrowser,
+                directAnswer = directAnswer,
+                subgoal = obj.optString("subgoal").ifBlank {
+                    if (!needsBrowser) "Ответить напрямую без открытия браузера" else "Открыть страницу и выполнить задачу"
+                },
+                startUrl = if (needsBrowser) rawStartUrl else null,
                 needsHumanFirst = obj.optBoolean("needsHumanFirst", false),
                 humanReason = obj.optString("humanReason").takeIf { it.isNotBlank() && it != "null" },
                 thoughtText = thoughtText
@@ -340,6 +446,8 @@ $trace
 
         val fbSummary = extractStringFieldFallback(rawText, "planSummary")
         val fbSubgoal = extractStringFieldFallback(rawText, "subgoal")
+        val fbDirect = extractStringFieldFallback(rawText, "directAnswer")
+        val fbNeedsBrowser = extractBoolFieldFallback(rawText, "needsBrowser") ?: (fbDirect.isNullOrBlank())
         val fbStartUrl = (extractStringFieldFallback(rawText, "startUrl")
             ?: Regex("https?://[^\\s\"'<>]+").find(rawText)?.value)
             ?.takeIf { isValidNavigationUrl(it) }
@@ -351,9 +459,12 @@ $trace
             ?: "Открыть нужную страницу и выполнить задачу"
 
         return CommanderPlanResponse(
-            planSummary = fbSummary ?: "1: Поиск и выполнение задачи в браузере",
+            planSummary = fbSummary ?: "Подготовка и выполнение задачи",
+            selfPlan = listOfNotNull(fbSummary ?: safeSubgoal),
+            needsBrowser = fbNeedsBrowser,
+            directAnswer = fbDirect,
             subgoal = safeSubgoal,
-            startUrl = fbStartUrl ?: "https://www.google.com",
+            startUrl = if (fbNeedsBrowser) fbStartUrl else null,
             needsHumanFirst = fbNeedsHuman,
             humanReason = fbHumanReason,
             thoughtText = thoughtText

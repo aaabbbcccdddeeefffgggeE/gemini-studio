@@ -55,10 +55,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.ApiKeyCheckResult
 import com.example.data.GeminiApiClient
 import com.example.model.StudioCatalog
+import com.example.model.TaskEngineProfile
 import com.example.model.VideoProcessingMode
 import kotlinx.coroutines.launch
 
@@ -321,6 +329,8 @@ fun GeminiSettingsDialog(
     structuredOutputEnabled: Boolean = false,
     structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
     showTaskModeExperimental: Boolean = false,
+    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    keepTabsAliveScreenOff: Boolean = false,
     onSaveInstruction: (String) -> Unit,
     onSelectVideoProcessingMode: (VideoProcessingMode) -> Unit,
     onToggleGoogleSearch: (Boolean) -> Unit,
@@ -331,11 +341,37 @@ fun GeminiSettingsDialog(
     onToggleStructuredOutput: (Boolean) -> Unit = {},
     onSaveStructuredSchema: (String) -> Unit = {},
     onToggleShowTaskExperimental: (Boolean) -> Unit = {},
+    onSelectTaskEngineProfile: (TaskEngineProfile) -> Unit = {},
+    onToggleKeepTabsAliveScreenOff: (Boolean) -> Unit = {},
     onOpenTaskBrowser: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     var draftInstruction by remember(currentInstruction) { mutableStateOf(currentInstruction) }
     var draftSchema by remember(structuredOutputSchemaJson) { mutableStateOf(structuredOutputSchemaJson) }
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        onToggleKeepTabsAliveScreenOff(true)
+    }
+
+    fun requestKeepTabsAlive(enable: Boolean) {
+        if (!enable) {
+            onToggleKeepTabsAliveScreenOff(false)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        onToggleKeepTabsAliveScreenOff(true)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -552,6 +588,35 @@ fun GeminiSettingsDialog(
                     testTag = "settings_toggle_experimental_task"
                 )
                 if (showTaskModeExperimental) {
+                    Text(
+                        text = stringResource(R.string.task_engine_profile_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TaskEngineProfile.entries.forEach { profile ->
+                            val desc = when (profile) {
+                                TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> stringResource(R.string.task_engine_standard_desc)
+                                TaskEngineProfile.LIVE_THINKING_SINGLE -> stringResource(R.string.task_engine_live_desc)
+                                TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> stringResource(R.string.task_engine_arena_desc)
+                            }
+                            SettingsRadioOptionCard(
+                                title = profile.label,
+                                description = desc,
+                                selected = profile == taskEngineProfile,
+                                onClick = { onSelectTaskEngineProfile(profile) },
+                                testTag = "settings_task_profile_${profile.id}"
+                            )
+                        }
+                    }
+
+                    SettingsToggleRow(
+                        label = stringResource(R.string.setting_keep_tabs_alive_title),
+                        checked = keepTabsAliveScreenOff,
+                        onCheckedChange = ::requestKeepTabsAlive,
+                        testTag = "settings_toggle_keep_tabs_alive"
+                    )
+
                     FilledTonalButton(
                         onClick = {
                             onDismiss()

@@ -22,6 +22,7 @@ import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.TaskAgentPhase
+import com.example.model.TaskEngineProfile
 import com.example.model.TaskPoolSlot
 import com.example.model.TaskPoolState
 import com.example.model.ThinkingLevel
@@ -35,6 +36,8 @@ import com.example.ui.components.buildInlineMarkdown
 import com.example.ui.components.extractHtmlBuildArtifact
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.components.parseMessageSegments
+import com.example.ui.webview.ArenaStatus
+import com.example.ui.webview.ArenaWebBridge
 import com.example.ui.webview.PlaygroundStatus
 import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.TaskBrowserController
@@ -1636,5 +1639,106 @@ class ExampleRobolectricTest {
         vm.dismissAttachmentError()
         assertNull(vm.uiState.value.attachmentError)
     }
+
+    @Test
+    fun `webGroundingEngine skips web search for trivial direct queries like coin flip`() {
+        assertTrue(WebGroundingEngine.isTrivialDirectQuery("орел или решка"))
+        assertTrue(WebGroundingEngine.isTrivialDirectQuery("подбрось монетку"))
+        assertTrue(WebGroundingEngine.isTrivialDirectQuery("случайное число от 1 до 10"))
+        assertFalse(WebGroundingEngine.shouldRunWebSearch("орел или решка"))
+        assertFalse(WebGroundingEngine.shouldRunWebSearch("орёл или решка"))
+
+        assertFalse(WebGroundingEngine.isTrivialDirectQuery("найди последние новости про Android 16"))
+        assertTrue(WebGroundingEngine.shouldRunWebSearch("найди последние новости про Android 16"))
+    }
+
+    @Test
+    fun `taskAgentProtocol parses selfPlan, needsBrowser directAnswer, escalate_to_main, and rate limit helpers`() {
+        val directPlanRaw = """
+            {
+              "planSummary": "Отвечу сразу без браузера",
+              "selfPlan": ["Выбрать случайно орёл или решка", "Вернуть короткий ответ"],
+              "needsBrowser": false,
+              "directAnswer": "Выпала решка.",
+              "subgoal": "",
+              "startUrl": null
+            }
+        """.trimIndent()
+        val parsedDirect = TaskAgentProtocol.parseCommanderPlan(directPlanRaw)
+        assertFalse(parsedDirect.needsBrowser)
+        assertEquals("Выпала решка.", parsedDirect.directAnswer)
+        assertEquals(2, parsedDirect.selfPlan.size)
+        assertEquals("Выбрать случайно орёл или решка", parsedDirect.selfPlan[0])
+
+        val escalateRaw = """{"action":"escalate_to_main","reason":"Нужен новый маршрут — ссылка не открылась","thought":"Упёрся в ошибку"}"""
+        val escalateAction = TaskAgentProtocol.parseBrowserAction(escalateRaw)
+        assertEquals("escalate_to_main", escalateAction.action)
+        assertEquals("Нужен новый маршрут — ссылка не открылась", escalateAction.reason)
+
+        assertTrue(TaskAgentProtocol.isRateLimitError("You've exceeded rate limit, please wait"))
+        assertTrue(TaskAgentProtocol.isRateLimitError("HTTP 429 Too Many Requests"))
+        assertTrue(TaskAgentProtocol.isRateLimitError("Resource exhausted"))
+        assertFalse(TaskAgentProtocol.isRateLimitError("Connection reset by peer"))
+        assertEquals(18, TaskAgentProtocol.parseRateLimitWaitSeconds("Exceeded rate limit. Retry after 18s"))
+    }
+
+    @Test
+    fun `taskPoolState and viewModel handle all three TaskEngineProfiles and keepTabsAliveScreenOff`() {
+        val pool = TaskPoolState(
+            mainStatus = PoolSlotStatus.READY,
+            low1Status = PoolSlotStatus.READY,
+            low2Status = PoolSlotStatus.UNINITIALIZED,
+            arenaStatus = PoolSlotStatus.LOGIN_REQUIRED
+        )
+        assertEquals(2, pool.readyCountFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
+        assertEquals(3, pool.totalCountFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
+        assertFalse(pool.needsLoginFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
+
+        assertEquals(1, pool.readyCountFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
+        assertEquals(1, pool.totalCountFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
+        assertFalse(pool.needsLoginFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
+
+        assertEquals(1, pool.readyCountFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
+        assertEquals(2, pool.totalCountFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
+        assertTrue(pool.needsLoginFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
+
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+        vm.setTaskEngineProfile(TaskEngineProfile.LIVE_THINKING_SINGLE)
+        assertEquals(TaskEngineProfile.LIVE_THINKING_SINGLE, vm.uiState.value.preferences.taskEngineProfile)
+        assertEquals(TaskEngineProfile.LIVE_THINKING_SINGLE, vm.uiState.value.taskAgentState.engineProfile)
+
+        vm.setTaskEngineProfile(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN)
+        assertEquals(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN, vm.uiState.value.preferences.taskEngineProfile)
+        assertEquals(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN, vm.uiState.value.taskAgentState.engineProfile)
+
+        vm.setKeepTabsAliveScreenOff(true)
+        assertTrue(vm.uiState.value.preferences.keepTabsAliveScreenOff)
+        vm.setKeepTabsAliveScreenOff(false)
+        assertFalse(vm.uiState.value.preferences.keepTabsAliveScreenOff)
+    }
+
+    @Test
+    fun `arenaWebBridge parses readiness, challenge status, and streamed answers`() {
+        val ready = ArenaWebBridge.parseReadinessJson(
+            """{"status":"READY","url":"https://arena.ai/?mode=direct","selectedModel":"claude-sonnet-5.5","turnCount":0}"""
+        )
+        assertEquals(ArenaStatus.READY, ready.status)
+        assertEquals("claude-sonnet-5.5", ready.selectedModel)
+
+        val challenge = ArenaWebBridge.parseReadinessJson(
+            """{"status":"CHALLENGE_REQUIRED","url":"https://arena.ai/","selectedModel":"","turnCount":0}"""
+        )
+        assertEquals(ArenaStatus.CHALLENGE_REQUIRED, challenge.status)
+
+        val snap = ArenaWebBridge.parsePollSnapshotJson(
+            """{"status":"DONE","answerText":"План готов","isGenerating":false,"turnCount":2,"url":"https://arena.ai/?mode=direct"}"""
+        )
+        assertEquals("DONE", snap.status)
+        assertEquals("План готов", snap.answerText)
+        assertFalse(snap.isGenerating)
+        assertEquals(2, snap.turnCount)
+    }
 }
+
 

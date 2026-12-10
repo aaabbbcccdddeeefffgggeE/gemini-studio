@@ -260,12 +260,14 @@ fun StudioWebViewPane(
     onPageError: (String?) -> Unit,
     onFindResults: (activeMatchOrdinal: Int, numberOfMatches: Int) -> Unit,
     onShowMessage: (String) -> Unit,
+    keepAliveInBackground: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val latestModulesEnabled by rememberUpdatedState(agentModulesEnabled)
+    val latestKeepAlive by rememberUpdatedState(keepAliveInBackground)
 
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var webViewSessionKey by remember { mutableIntStateOf(0) }
@@ -541,7 +543,9 @@ fun StudioWebViewPane(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> webViewInstance?.onResume()
                 Lifecycle.Event.ON_PAUSE -> {
-                    webViewInstance?.onPause()
+                    if (!latestKeepAlive) {
+                        webViewInstance?.onPause()
+                    }
                     CookieManager.getInstance().flush()
                 }
                 Lifecycle.Event.ON_STOP -> {

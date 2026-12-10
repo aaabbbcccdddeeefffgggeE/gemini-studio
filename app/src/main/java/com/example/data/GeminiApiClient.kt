@@ -140,7 +140,9 @@ object GeminiApiClient {
                 latestAttachments = latestAttachments,
                 systemInstruction = systemInstruction,
                 thinkingLevel = effectiveLevel,
-                videoProcessingMode = videoProcessingMode
+                videoProcessingMode = videoProcessingMode,
+                enableGoogleSearch = enableGoogleSearch,
+                muteAudio = false
             )
         } else {
             streamSseGenerateContent(
@@ -516,7 +518,9 @@ object GeminiApiClient {
         latestAttachments: List<ChatAttachment>,
         systemInstruction: String,
         thinkingLevel: ThinkingLevel,
-        videoProcessingMode: VideoProcessingMode
+        videoProcessingMode: VideoProcessingMode,
+        enableGoogleSearch: Boolean = true,
+        muteAudio: Boolean = false
     ): Flow<GeminiStreamEvent> = callbackFlow {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -528,7 +532,7 @@ object GeminiApiClient {
         val finished = AtomicBoolean(false)
         val receivedAnyText = AtomicBoolean(false)
         val sentPrompt = AtomicBoolean(false)
-        val audioPlayer = LivePcmAudioPlayer()
+        val audioPlayer = if (muteAudio) null else LivePcmAudioPlayer()
 
         val wsUrl = "$LIVE_WS_BASE_URL?key=$cleanKey"
         val request = Request.Builder().url(wsUrl).build()
@@ -536,7 +540,8 @@ object GeminiApiClient {
         val setupJson = buildLiveSetupPayload(
             modelId = modelId,
             systemInstruction = systemInstruction,
-            thinkingLevel = thinkingLevel.apiValue.lowercase()
+            thinkingLevel = thinkingLevel.apiValue.lowercase(),
+            enableGoogleSearch = enableGoogleSearch
         ).toString()
 
         val clientContentJson = buildLiveClientContentPayload(
@@ -609,11 +614,11 @@ object GeminiApiClient {
                                 trySend(GeminiStreamEvent.Delta(text))
                             }
                             val inlineData = part.optJSONObject("inlineData")
-                            if (inlineData != null) {
+                            if (inlineData != null && !muteAudio) {
                                 val mime = inlineData.optString("mimeType", "")
                                 val b64 = inlineData.optString("data", "")
                                 if (mime.startsWith("audio/pcm", ignoreCase = true) && b64.isNotEmpty()) {
-                                    audioPlayer.enqueueBase64Pcm(b64)
+                                    audioPlayer?.enqueueBase64Pcm(b64)
                                 }
                             }
                         }
@@ -662,7 +667,7 @@ object GeminiApiClient {
                 webSocket.close(1000, "cancelled")
             }
             webSocket.cancel()
-            audioPlayer.release()
+            audioPlayer?.release()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -700,7 +705,8 @@ object GeminiApiClient {
     internal fun buildLiveSetupPayload(
         modelId: String,
         systemInstruction: String,
-        thinkingLevel: String = "medium"
+        thinkingLevel: String = "medium",
+        enableGoogleSearch: Boolean = true
     ): JSONObject {
         val fullModelName = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         val generationConfig = JSONObject()
@@ -726,7 +732,9 @@ object GeminiApiClient {
             .put("model", fullModelName)
             .put("generationConfig", generationConfig)
             .put("outputAudioTranscription", JSONObject())
-            .put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+        if (enableGoogleSearch) {
+            setup.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
+        }
 
         if (systemInstruction.isNotBlank()) {
             setup.put(
@@ -1157,6 +1165,16 @@ object GeminiApiClient {
             )
         }
         val effectiveLevel = resolveEffectiveThinkingLevel(modelId, thinkingLevel)
+        if (modelId.contains("live", ignoreCase = true)) {
+            return@withContext generateLiveTextTurn(
+                apiKey = cleanKey,
+                modelId = modelId,
+                promptText = promptText,
+                systemInstruction = systemInstruction,
+                thinkingLevel = effectiveLevel,
+                screenshotJpegBase64 = screenshotJpegBase64
+            )
+        }
         val payload = buildStructuredStepPayload(
             promptText = promptText,
             systemInstruction = systemInstruction,
@@ -1235,6 +1253,61 @@ object GeminiApiClient {
 
         val err = errorMsg
         if (err != null) {
+            StructuredStepResult.Failure(err)
+        } else {
+            StructuredStepResult.Success(
+                text = textSb.toString().trim(),
+                thoughtText = thoughtSb.toString().trim()
+            )
+        }
+    }
+
+    suspend fun generateLiveTextTurn(
+        apiKey: String,
+        modelId: String,
+        promptText: String,
+        systemInstruction: String,
+        thinkingLevel: ThinkingLevel,
+        screenshotJpegBase64: String? = null
+    ): StructuredStepResult {
+        val attachments = if (!screenshotJpegBase64.isNullOrBlank()) {
+            listOf(
+                ChatAttachment(
+                    fileName = "live_step.jpg",
+                    mimeType = "image/jpeg",
+                    base64Data = screenshotJpegBase64,
+                    isImage = true
+                )
+            )
+        } else {
+            emptyList()
+        }
+        val textSb = StringBuilder()
+        val thoughtSb = StringBuilder()
+        var errorMsg: String? = null
+        streamLiveWebSocket(
+            apiKey = apiKey,
+            modelId = modelId,
+            history = emptyList(),
+            latestUserText = promptText,
+            latestAttachments = attachments,
+            systemInstruction = systemInstruction,
+            thinkingLevel = thinkingLevel,
+            videoProcessingMode = VideoProcessingMode.NORMAL,
+            enableGoogleSearch = false,
+            muteAudio = true
+        ).collect { event ->
+            when (event) {
+                is GeminiStreamEvent.Delta -> textSb.append(event.text)
+                is GeminiStreamEvent.ThoughtDelta -> thoughtSb.append(event.text)
+                is GeminiStreamEvent.Error -> errorMsg = event.message
+                is GeminiStreamEvent.StatusNotice,
+                is GeminiStreamEvent.GroundingUpdate,
+                GeminiStreamEvent.Completed -> Unit
+            }
+        }
+        val err = errorMsg
+        return if (err != null && textSb.isBlank()) {
             StructuredStepResult.Failure(err)
         } else {
             StructuredStepResult.Success(

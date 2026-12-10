@@ -19,6 +19,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -28,6 +29,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.PoolSlotStatus
+import com.example.model.TaskEngineProfile
 import com.example.model.TaskPoolSlot
 import com.example.model.TaskPoolState
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +46,7 @@ class TaskPlaygroundPoolController {
     val mainController = StudioWebViewController()
     val low1Controller = StudioWebViewController()
     val low2Controller = StudioWebViewController()
+    val arenaController = StudioWebViewController()
 
     private val _poolState = MutableStateFlow(TaskPoolState())
     val poolState: StateFlow<TaskPoolState> = _poolState.asStateFlow()
@@ -52,12 +55,15 @@ class TaskPlaygroundPoolController {
         TaskPoolSlot.MAIN -> mainController
         TaskPoolSlot.LOW_1 -> low1Controller
         TaskPoolSlot.LOW_2 -> low2Controller
+        TaskPoolSlot.ARENA -> arenaController
     }
 
     fun onSlotPageStarted(slot: TaskPoolSlot, url: String?) {
         val currentStatus = _poolState.value.statusFor(slot)
         if (currentStatus == PoolSlotStatus.BUSY) return
-        val next = if (url?.contains("accounts.google.com", ignoreCase = true) == true) {
+        val next = if (slot != TaskPoolSlot.ARENA &&
+            url?.contains("accounts.google.com", ignoreCase = true) == true
+        ) {
             PoolSlotStatus.LOGIN_REQUIRED
         } else {
             PoolSlotStatus.LOADING
@@ -73,35 +79,82 @@ class TaskPlaygroundPoolController {
         if (_poolState.value.statusFor(slot) == PoolSlotStatus.BUSY) {
             return PoolSlotStatus.BUSY
         }
+        if (slot == TaskPoolSlot.ARENA) {
+            val webView = controller.internalWebViewOrNull() ?: return _poolState.value.statusFor(slot)
+            val arenaReadiness = ArenaWebBridge.inspectReadiness(webView)
+            val mapped = mapArenaReadinessToSlotStatus(arenaReadiness.status)
+            _poolState.update { it.withSlotStatus(slot, mapped) }
+            return mapped
+        }
         val readiness = controller.inspectPlaygroundReadiness()
         val mapped = mapReadinessToSlotStatus(readiness.status)
         _poolState.update { it.withSlotStatus(slot, mapped) }
         return mapped
     }
 
-    suspend fun warmUpPool(timeoutPerSlotMs: Long = 18_000L): TaskPoolState {
+    suspend fun warmUpPool(
+        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+        timeoutPerSlotMs: Long = 18_000L
+    ): TaskPoolState {
         _poolState.update { it.copy(isWarmingUp = true) }
 
+        val requiredControllers = when (profile) {
+            TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> listOf(mainController, low1Controller, low2Controller)
+            TaskEngineProfile.LIVE_THINKING_SINGLE -> listOf(mainController)
+            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> listOf(arenaController, low1Controller)
+        }
         var waitAttach = 0
-        while ((!mainController.hasAttachedWebView() ||
-                !low1Controller.hasAttachedWebView() ||
-                !low2Controller.hasAttachedWebView()) && waitAttach < 16
-        ) {
+        while (requiredControllers.any { !it.hasAttachedWebView() } && waitAttach < 16) {
             delay(200L)
             waitAttach++
         }
 
         coroutineScope {
-            val mainJob = async { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs) }
-            val low1Job = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
-            val low2Job = async { warmUpSlot(TaskPoolSlot.LOW_2, temporary = true, timeoutMs = timeoutPerSlotMs) }
-            mainJob.await()
-            low1Job.await()
-            low2Job.await()
+            when (profile) {
+                TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+                    val mainJob = async { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs) }
+                    val low1Job = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
+                    val low2Job = async { warmUpSlot(TaskPoolSlot.LOW_2, temporary = true, timeoutMs = timeoutPerSlotMs) }
+                    mainJob.await()
+                    low1Job.await()
+                    low2Job.await()
+                }
+                TaskEngineProfile.LIVE_THINKING_SINGLE -> {
+                    warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs)
+                }
+                TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
+                    val arenaJob = async { warmUpArenaSlot(timeoutMs = timeoutPerSlotMs) }
+                    val execJob = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
+                    arenaJob.await()
+                    execJob.await()
+                }
+            }
         }
 
         _poolState.update { it.copy(isWarmingUp = false) }
         return _poolState.value
+    }
+
+    private suspend fun warmUpArenaSlot(timeoutMs: Long) {
+        val webView = arenaController.internalWebViewOrNull()
+        if (webView == null) {
+            _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.UNINITIALIZED) }
+            return
+        }
+        if (_poolState.value.statusFor(TaskPoolSlot.ARENA) == PoolSlotStatus.BUSY) return
+        var readiness = ArenaWebBridge.inspectReadiness(webView)
+        if (readiness.status == ArenaStatus.WRONG_PAGE) {
+            _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
+            ArenaWebBridge.openDirectChat(webView)
+            delay(500L)
+            readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+        } else if (readiness.status == ArenaStatus.LOADING) {
+            _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
+            readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+        }
+        _poolState.update {
+            it.withSlotStatus(TaskPoolSlot.ARENA, mapArenaReadinessToSlotStatus(readiness.status))
+        }
     }
 
     private suspend fun warmUpSlot(
@@ -109,6 +162,10 @@ class TaskPlaygroundPoolController {
         temporary: Boolean,
         timeoutMs: Long
     ) {
+        if (slot == TaskPoolSlot.ARENA) {
+            warmUpArenaSlot(timeoutMs)
+            return
+        }
         val controller = controllerFor(slot)
         if (!controller.hasAttachedWebView()) {
             _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.UNINITIALIZED) }
@@ -182,10 +239,45 @@ class TaskPlaygroundPoolController {
         return readiness
     }
 
+    suspend fun ensureArenaReadyForOrchestration(
+        startFresh: Boolean = false,
+        timeoutMs: Long = 20_000L
+    ): ArenaReadiness {
+        val webView = arenaController.internalWebViewOrNull()
+            ?: return ArenaReadiness(status = ArenaStatus.LOADING)
+        _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
+        var readiness = ArenaWebBridge.inspectReadiness(webView)
+        if (startFresh || readiness.status == ArenaStatus.WRONG_PAGE) {
+            if (startFresh || readiness.turnCount > 0 || readiness.status == ArenaStatus.WRONG_PAGE) {
+                ArenaWebBridge.openDirectChat(webView)
+                delay(500L)
+            }
+            readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+        } else if (readiness.status == ArenaStatus.LOADING) {
+            readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+        }
+        val nextStatus = if (readiness.status == ArenaStatus.READY) {
+            PoolSlotStatus.BUSY
+        } else {
+            mapArenaReadinessToSlotStatus(readiness.status)
+        }
+        _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, nextStatus) }
+        return readiness
+    }
+
     fun releaseMainSlot(ready: Boolean = true) {
         _poolState.update {
             it.withSlotStatus(
                 TaskPoolSlot.MAIN,
+                if (ready) PoolSlotStatus.READY else PoolSlotStatus.LOADING
+            )
+        }
+    }
+
+    fun releaseArenaSlot(ready: Boolean = true) {
+        _poolState.update {
+            it.withSlotStatus(
+                TaskPoolSlot.ARENA,
                 if (ready) PoolSlotStatus.READY else PoolSlotStatus.LOADING
             )
         }
@@ -214,6 +306,41 @@ class TaskPlaygroundPoolController {
             altStatus == PoolSlotStatus.LOADING -> alternate
             else -> preferred
         }
+    }
+
+    suspend fun acquireReadyLow1Slot(timeoutMs: Long = 18_000L): TaskPoolSlot? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!low1Controller.hasAttachedWebView()) {
+                delay(250L)
+                continue
+            }
+            val readiness = low1Controller.inspectPlaygroundReadiness()
+            val mapped = mapReadinessToSlotStatus(readiness.status)
+            _poolState.update { it.withSlotStatus(TaskPoolSlot.LOW_1, mapped) }
+            if (readiness.status == PlaygroundStatus.LOGIN_REQUIRED) return null
+            if (readiness.status == PlaygroundStatus.READY) {
+                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) || readiness.turnCount > 0
+                if (wrongMode) {
+                    _poolState.update { it.withSlotStatus(TaskPoolSlot.LOW_1, PoolSlotStatus.LOADING) }
+                    low1Controller.openNewPlaygroundChat(temporary = true)
+                    delay(400L)
+                    continue
+                }
+                _poolState.update {
+                    it.withSlotStatus(TaskPoolSlot.LOW_1, PoolSlotStatus.BUSY)
+                        .copy(activeLowSlot = TaskPoolSlot.LOW_1)
+                }
+                return TaskPoolSlot.LOW_1
+            }
+            if (readiness.status == PlaygroundStatus.WRONG_PAGE) {
+                _poolState.update { it.withSlotStatus(TaskPoolSlot.LOW_1, PoolSlotStatus.LOADING) }
+                low1Controller.openNewPlaygroundChat(temporary = true)
+                delay(400L)
+            }
+            delay(300L)
+        }
+        return null
     }
 
     suspend fun acquireNextReadyLowSlot(timeoutMs: Long = 18_000L): TaskPoolSlot? {
@@ -268,6 +395,10 @@ class TaskPlaygroundPoolController {
             releaseMainSlot()
             return
         }
+        if (slot == TaskPoolSlot.ARENA) {
+            releaseArenaSlot()
+            return
+        }
         val nextSlot = slot.otherLow()
         _poolState.update {
             it.withSlotStatus(slot, PoolSlotStatus.LOADING)
@@ -291,12 +422,10 @@ class TaskPlaygroundPoolController {
         }
     }
 
-    suspend fun reloadPoolAfterLogin() {
-        coroutineScope {
-            launch { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = 18_000L) }
-            launch { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = 18_000L) }
-            launch { warmUpSlot(TaskPoolSlot.LOW_2, temporary = true, timeoutMs = 18_000L) }
-        }
+    suspend fun reloadPoolAfterLogin(
+        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH
+    ) {
+        warmUpPool(profile = profile, timeoutPerSlotMs = 18_000L)
     }
 
     suspend fun stopAllGeneration() {
@@ -306,9 +435,12 @@ class TaskPlaygroundPoolController {
                 runCatching { ctrl.stopPlaygroundGeneration() }
             }
         }
+        arenaController.internalWebViewOrNull()?.let { webView ->
+            runCatching { ArenaWebBridge.stopGeneration(webView) }
+        }
         _poolState.update { state ->
             var updated = state.copy(isWarmingUp = false)
-            listOf(TaskPoolSlot.MAIN, TaskPoolSlot.LOW_1, TaskPoolSlot.LOW_2).forEach { slot ->
+            TaskPoolSlot.entries.forEach { slot ->
                 if (updated.statusFor(slot) == PoolSlotStatus.BUSY) {
                     updated = updated.withSlotStatus(slot, PoolSlotStatus.READY)
                 }
@@ -323,43 +455,86 @@ class TaskPlaygroundPoolController {
             PlaygroundStatus.LOGIN_REQUIRED -> PoolSlotStatus.LOGIN_REQUIRED
             PlaygroundStatus.LOADING, PlaygroundStatus.WRONG_PAGE -> PoolSlotStatus.LOADING
         }
+
+        fun mapArenaReadinessToSlotStatus(status: ArenaStatus): PoolSlotStatus = when (status) {
+            ArenaStatus.READY -> PoolSlotStatus.READY
+            ArenaStatus.CHALLENGE_REQUIRED -> PoolSlotStatus.LOGIN_REQUIRED
+            ArenaStatus.LOADING, ArenaStatus.WRONG_PAGE -> PoolSlotStatus.LOADING
+        }
     }
 }
 
 @Composable
 fun TaskPlaygroundPoolHost(
     poolController: TaskPlaygroundPoolController,
+    engineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    keepAliveInBackground: Boolean = false,
     onSlotPageStarted: (TaskPoolSlot, String?) -> Unit,
     onSlotPageFinished: (TaskPoolSlot) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Hidden behind main UI with full layout bounds so Angular DOM/getBoundingClientRect checks always succeed
+    // Hidden behind main UI with full layout bounds so Angular/React DOM/getBoundingClientRect checks always succeed
     Box(
         modifier = modifier
             .fillMaxSize()
             .zIndex(-3f)
     ) {
-        PoolSlotWebView(
-            slot = TaskPoolSlot.MAIN,
-            initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
-            controller = poolController.mainController,
-            onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
-            onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
-        )
-        PoolSlotWebView(
-            slot = TaskPoolSlot.LOW_1,
-            initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
-            controller = poolController.low1Controller,
-            onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
-            onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_1) }
-        )
-        PoolSlotWebView(
-            slot = TaskPoolSlot.LOW_2,
-            initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
-            controller = poolController.low2Controller,
-            onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_2, url) },
-            onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_2) }
-        )
+        when (engineProfile) {
+            TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.MAIN,
+                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    controller = poolController.mainController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
+                )
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.LOW_1,
+                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    controller = poolController.low1Controller,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_1) }
+                )
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.LOW_2,
+                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    controller = poolController.low2Controller,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_2, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_2) }
+                )
+            }
+            TaskEngineProfile.LIVE_THINKING_SINGLE -> {
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.MAIN,
+                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    controller = poolController.mainController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
+                )
+            }
+            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.ARENA,
+                    initialUrl = ArenaWebBridge.ARENA_DIRECT_URL,
+                    controller = poolController.arenaController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.ARENA, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.ARENA) }
+                )
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.LOW_1,
+                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    controller = poolController.low1Controller,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_1) }
+                )
+            }
+        }
     }
 }
 
@@ -369,10 +544,12 @@ private fun PoolSlotWebView(
     slot: TaskPoolSlot,
     initialUrl: String,
     controller: StudioWebViewController,
+    keepAliveInBackground: Boolean,
     onPageStarted: (String?) -> Unit,
     onPageFinished: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val latestKeepAlive by rememberUpdatedState(keepAliveInBackground)
     var webViewInstance by remember(slot) { mutableStateOf<WebView?>(null) }
     var sessionKey by remember(slot) { mutableIntStateOf(0) }
 
@@ -381,7 +558,9 @@ private fun PoolSlotWebView(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> webViewInstance?.onResume()
                 Lifecycle.Event.ON_PAUSE -> {
-                    webViewInstance?.onPause()
+                    if (!latestKeepAlive) {
+                        webViewInstance?.onPause()
+                    }
                     CookieManager.getInstance().flush()
                 }
                 else -> Unit

@@ -74,6 +74,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,10 +108,12 @@ fun TaskBrowserOverlayHost(
     onStopAgent: () -> Unit,
     onCloseOverlay: () -> Unit,
     onShowMessage: (String) -> Unit,
+    keepAliveInBackground: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val routeState by controller.routeState.collectAsStateWithLifecycle()
+    val latestKeepAlive by rememberUpdatedState(keepAliveInBackground)
     var webViewSessionKey by remember { mutableIntStateOf(0) }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var desktopMode by remember { mutableStateOf(false) }
@@ -135,8 +138,16 @@ fun TaskBrowserOverlayHost(
 
     DisposableEffect(lifecycleOwner, webViewInstance) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                controller.flushCookies()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> webViewInstance?.onResume()
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!latestKeepAlive) {
+                        webViewInstance?.onPause()
+                    }
+                    controller.flushCookies()
+                }
+                Lifecycle.Event.ON_STOP -> controller.flushCookies()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -593,7 +604,9 @@ fun TaskBrowserOverlayHost(
                                     text = when {
                                         taskState.isPaused -> taskState.pauseReason
                                             ?: stringResource(R.string.task_paused_human_default)
-                                        else -> "Шаг ${taskState.stepCount}/${taskState.maxSteps}: ${taskState.currentSubgoal}"
+                                        taskState.rateLimitCooldownSeconds != null ->
+                                            "Лимит запросов: повтор через ${taskState.rateLimitCooldownSeconds} с"
+                                        else -> "Шаг ${taskState.stepCount}: ${taskState.currentSubgoal}"
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                     color = if (taskState.isPaused) {

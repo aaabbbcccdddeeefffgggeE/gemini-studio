@@ -171,8 +171,12 @@ object PlaygroundWebBridge {
                 "(function(){ return String((window.location && window.location.href) || ''); })();"
             )?.trim('"').orEmpty()
             if (currentHref.contains("temporary=true", ignoreCase = true)) {
-                val cleaned = stripTemporaryChatParam(currentHref)
-                webView.loadUrl(cleaned.ifBlank { NEW_CHAT_URL })
+                val cleaned = stripTemporaryChatParam(currentHref).ifBlank { NEW_CHAT_URL }
+                evaluateJsSuspend(
+                    webView,
+                    "(function(){ try { window.history && window.history.replaceState && window.history.replaceState(null, '', ${JSONObject.quote(cleaned)}); } catch (e) {} })();"
+                )
+                webView.loadUrl(cleaned)
                 return@withContext
             }
             evaluateJsSuspend(
@@ -181,12 +185,16 @@ object PlaygroundWebBridge {
                 (function() {
                     var h = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
                     if (h.indexOf('aistudio.google.com') === -1) return 'SKIP';
+                    if (window.location && window.location.search && window.location.search.toLowerCase().indexOf('temporary=true') !== -1) {
+                        var cleanUrl = window.location.pathname;
+                        try { window.history.replaceState(null, '', cleanUrl); } catch (e) {}
+                    }
                     $QUERY_ALL_DEEP_JS
                     var tempBtns = queryAllDeep(
                         document,
                         'button[aria-label*="Temporary" i], [role="switch"][aria-label*="Temporary" i], button[mattooltip*="Temporary" i], ' +
                         'button[aria-label*="Private" i], button[aria-label*="Временн" i], button[aria-label*="Приват" i], ' +
-                        '[class*="temporary-chat" i] button, ms-temporary-chat-toggle button'
+                        '[class*="temporary-chat" i] button, ms-temporary-chat-toggle button, [data-test-id*="temporary" i] button'
                     );
                     for (var i = 0; i < tempBtns.length; i++) {
                         var tb = tempBtns[i];
@@ -444,6 +452,10 @@ object PlaygroundWebBridge {
                     function matchesWantedModel(textLower) {
                         if (!textLower || !wantModel) return false;
                         if (textLower.indexOf(wantModel) !== -1) return true;
+                        if (wantModel.indexOf('live') !== -1 && textLower.indexOf('live') !== -1) {
+                            if (wantModel.indexOf('3.8') !== -1 && textLower.indexOf('3.8') !== -1) return true;
+                            if (wantModel.indexOf('3.8') === -1) return true;
+                        }
                         if (wantTokens.length === 0) return false;
                         for (var wt = 0; wt < wantTokens.length; wt++) {
                             if (textLower.indexOf(wantTokens[wt]) === -1) return false;
@@ -488,6 +500,9 @@ object PlaygroundWebBridge {
                         function matchesOption(txt) {
                             if (!txt || !wantModel) return false;
                             if (txt.indexOf(wantModel) !== -1) return true;
+                            if (wantModel.indexOf('live') !== -1 && txt.indexOf('live') !== -1) {
+                                if (wantModel.indexOf('3.8') === -1 || txt.indexOf('3.8') !== -1) return true;
+                            }
                             if (wantTokens.length === 0) return false;
                             for (var wt = 0; wt < wantTokens.length; wt++) {
                                 if (txt.indexOf(wantTokens[wt]) === -1) return false;
@@ -502,8 +517,10 @@ object PlaygroundWebBridge {
                                 return 'MODEL_SELECTED';
                             }
                         }
-                        // Fallback: match primary key token (e.g. "flash" or "hydrogen") if minor version label differs
-                        var keyToken = wantTokens.length > 1 ? wantTokens[wantTokens.length - 1] : wantModel;
+                        // Fallback: match primary key token (e.g. "flash", "hydrogen", or "live") if minor version label differs
+                        var keyToken = wantModel.indexOf('live') !== -1
+                            ? 'live'
+                            : (wantTokens.length > 1 ? wantTokens[wantTokens.length - 1] : wantModel);
                         for (var j = 0; j < opts.length; j++) {
                             var txt2 = (opts[j].innerText || opts[j].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
                             if (keyToken && txt2.indexOf(keyToken) !== -1 && (wantModel.indexOf('3.8') === -1 || txt2.indexOf('lite') === -1)) {
@@ -700,7 +717,7 @@ object PlaygroundWebBridge {
                             .replace(/\s+(?:close|dismiss|x)$/i, '')
                             .trim();
                         if (rawAlert.length > 0 && (
-                            /safety|polic|prohibit|violat|harmful|inappropriate|cannot process|different image|unsupported|too large|политик|безопасн|наруш/i.test(rawAlert) ||
+                            /safety|polic|prohibit|violat|harmful|inappropriate|cannot process|different image|unsupported|too large|exceeded\s*rate\s*limit|rate[\s_-]*limit|too many requests|resource exhausted|quota|\b429\b|политик|безопасн|наруш|лимит/i.test(rawAlert) ||
                             (an.closest && an.closest('mat-snack-bar-container')) ||
                             an.getAttribute('role') === 'alert'
                         )) {
@@ -1796,11 +1813,40 @@ object PlaygroundWebBridge {
                 .replace(/^\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*\n*/i, '')
                 .trim();
 
-            // Extract error banner cleanly without material-icon ligature text ("error ")
-            var errNodes = queryAllDeep(targetTurn, '.error-container, [class*="error-message" i], [class*="error-banner" i]');
-            var errEl = errNodes.length > 0 ? errNodes[0] : document.querySelector('mat-snack-bar-container .mdc-snackbar__label');
-            var rawErr = errEl ? extractReadableText(errEl, isAnswerExcluded) : '';
-            var errorText = rawErr.replace(/^(?:error|warning|info|close)\s+/i, '').trim();
+            // Extract turn or global error/rate-limit banners & snackbars cleanly
+            var errNodes = queryAllDeep(targetTurn, '.error-container, [class*="error-message" i], [class*="error-banner" i], [role="alert"]');
+            var errorText = '';
+            for (var en = 0; en < errNodes.length; en++) {
+                var rawTurnErr = extractReadableText(errNodes[en], isAnswerExcluded)
+                    .replace(/^(?:error|warning|info|close|clear)\s+/i, '')
+                    .replace(/\s+(?:close|dismiss|x)$/i, '')
+                    .trim();
+                if (rawTurnErr) { errorText = rawTurnErr; break; }
+            }
+            if (!errorText) {
+                var globalErrs = queryAllDeep(
+                    document,
+                    'mat-snack-bar-container, .mdc-snackbar__label, .mat-mdc-snack-bar-label, ' +
+                    '[role="alert"], .error-container, [class*="error-banner" i], [class*="rate-limit" i]'
+                );
+                for (var ge = 0; ge < globalErrs.length; ge++) {
+                    var gNode = globalErrs[ge];
+                    var gRect = gNode.getBoundingClientRect ? gNode.getBoundingClientRect() : null;
+                    if (!gRect || gRect.width <= 4 || gRect.height <= 4) continue;
+                    var rawGlobalErr = (gNode.innerText || gNode.textContent || '')
+                        .replace(/^(?:error|warning|info|close|clear)\s+/i, '')
+                        .replace(/\s+(?:close|dismiss|x)$/i, '')
+                        .trim();
+                    if (rawGlobalErr && (
+                        /exceeded\s*rate\s*limit|rate[\s_-]*limit|too many requests|resource exhausted|quota|internal error|safety|polic|\b429\b|лимит/i.test(rawGlobalErr) ||
+                        (gNode.closest && gNode.closest('mat-snack-bar-container')) ||
+                        gNode.getAttribute('role') === 'alert'
+                    )) {
+                        errorText = rawGlobalErr;
+                        break;
+                    }
+                }
+            }
 
             // Grounding sources & search queries (deduplicated)
             var sources = [];

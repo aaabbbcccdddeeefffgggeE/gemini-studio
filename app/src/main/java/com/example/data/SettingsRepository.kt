@@ -11,6 +11,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
 import com.example.model.StudioWorkspaceMode
+import com.example.model.TaskEngineProfile
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import kotlinx.coroutines.flow.Flow
@@ -41,7 +42,9 @@ data class StudioPreferences(
     val usePlaygroundBridge: Boolean = true,
     val structuredOutputEnabled: Boolean = false,
     val structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
-    val showTaskModeExperimental: Boolean = true
+    val showTaskModeExperimental: Boolean = true,
+    val taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    val keepTabsAliveScreenOff: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -68,6 +71,8 @@ class SettingsRepository(private val context: Context) {
         val STRUCTURED_OUTPUT_ENABLED = booleanPreferencesKey("structured_output_enabled")
         val STRUCTURED_OUTPUT_SCHEMA_JSON = stringPreferencesKey("structured_output_schema_json")
         val SHOW_TASK_MODE_EXPERIMENTAL = booleanPreferencesKey("show_task_mode_experimental")
+        val TASK_ENGINE_PROFILE = stringPreferencesKey("task_engine_profile")
+        val KEEP_TABS_ALIVE_SCREEN_OFF = booleanPreferencesKey("keep_tabs_alive_screen_off")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -102,7 +107,9 @@ class SettingsRepository(private val context: Context) {
             structuredOutputEnabled = prefs[Keys.STRUCTURED_OUTPUT_ENABLED] ?: false,
             structuredOutputSchemaJson = prefs[Keys.STRUCTURED_OUTPUT_SCHEMA_JSON]
                 ?: StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
-            showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: true
+            showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: true,
+            taskEngineProfile = TaskEngineProfile.fromId(prefs[Keys.TASK_ENGINE_PROFILE]),
+            keepTabsAliveScreenOff = prefs[Keys.KEEP_TABS_ALIVE_SCREEN_OFF] ?: false
         )
     }
 
@@ -188,5 +195,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setShowTaskModeExperimental(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.SHOW_TASK_MODE_EXPERIMENTAL] = enabled }
+    }
+
+    suspend fun setTaskEngineProfile(profile: TaskEngineProfile) {
+        context.studioDataStore.edit { it[Keys.TASK_ENGINE_PROFILE] = profile.id }
+    }
+
+    suspend fun setKeepTabsAliveScreenOff(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.KEEP_TABS_ALIVE_SCREEN_OFF] = enabled }
     }
 }

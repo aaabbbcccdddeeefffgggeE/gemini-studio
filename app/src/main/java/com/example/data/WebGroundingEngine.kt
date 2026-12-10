@@ -60,21 +60,69 @@ object WebGroundingEngine {
             .toList()
     }
 
+    fun isTrivialDirectQuery(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        if (trimmed.isBlank()) return true
+        if (trimmed == "Проанализируй вложения.") return true
+        if (extractUrls(trimmed).isNotEmpty()) return false
+
+        val normalized = trimmed
+            .lowercase(Locale.ROOT)
+            .replace('ё', 'е')
+            .replace(Regex("""[?!.,:;«»"'()]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (normalized.isEmpty()) return true
+
+        val greetingOnly = normalized in setOf(
+            "привет", "здравствуй", "здравствуйте", "связь", "тест", "да", "нет",
+            "hi", "hello", "hey", "ok", "ок", "понял", "спасибо", "thanks", "thank you"
+        )
+        if (greetingOnly) return true
+
+        val trivialRandomOrGame = listOf(
+            "орел или решка", "решка или орел", "подбрось монет", "брось монет", "кинь монет",
+            "flip a coin", "toss a coin", "heads or tails", "coin flip",
+            "случайное число", "рандомное число", "random number",
+            "кинь кубик", "брось кубик", "подбрось кубик", "roll a dice", "roll dice",
+            "камень ножницы бумага", "rock paper scissors", "да или нет", "yes or no"
+        )
+        if (trivialRandomOrGame.any { normalized.contains(it) }) return true
+
+        // Simple math expression like "2+2" or "125 * 4 ="
+        if (trimmed.length <= 48 &&
+            Regex("""^[\d\s+\-*/().=^%?,]+$""").matches(trimmed) &&
+            trimmed.any { it.isDigit() }
+        ) {
+            return true
+        }
+
+        val currentNewsOrLookup = listOf(
+            "найди", "поищи", "загугли", "инфу", "информац", "обновлен", "новости",
+            "сейчас", "сегодня", "вчера", "2025", "2026", "курс ", "погода", "цена",
+            "сколько стоит", "когда выш", "актуальн", "changelog", "wiki", "вики",
+            "youtube", "ютуб", "видео", "сайт", "search", "google", "latest", "current"
+        )
+        if (currentNewsOrLookup.any { normalized.contains(it) }) return false
+
+        return normalized.startsWith("напиши стих") ||
+            normalized.startsWith("сочини ") ||
+            normalized.startsWith("переведи") ||
+            normalized.startsWith("translate ")
+    }
+
     fun shouldRunWebSearch(prompt: String, hasExplicitUrls: Boolean = false): Boolean {
         val trimmed = prompt.trim()
         if (trimmed.isBlank()) return false
         if (trimmed == "Проанализируй вложения.") return false
+        if (!hasExplicitUrls && isTrivialDirectQuery(trimmed)) return false
         if (hasExplicitUrls && trimmed.length < 180) {
             val withoutUrls = urlRegex.replace(trimmed, "").trim()
             if (withoutUrls.length < 18) return false
         }
 
         val lower = trimmed.lowercase(Locale.ROOT)
-        val greetingOnly = lower in setOf(
-            "привет", "здравствуй", "здравствуйте", "hi", "hello", "hey",
-            "ок", "понял", "спасибо", "thanks", "thank you"
-        )
-        if (greetingOnly) return false
+        if (isTrivialDirectQuery(trimmed)) return false
 
         val explicitSearchKeywords = listOf(
             "найди", "поищи", "загугли", "инфу", "информац", "обновлен", "механик",

@@ -114,6 +114,7 @@ import com.example.model.ChatSession
 import com.example.model.StudioCatalog
 import com.example.model.TaskAgentPhase
 import com.example.model.TaskAgentState
+import com.example.model.TaskEngineProfile
 import com.example.model.TaskPoolState
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
@@ -200,7 +201,11 @@ fun GeminiChatScreen(
     taskModeEnabled: Boolean = false,
     taskAgentState: TaskAgentState = TaskAgentState(),
     taskPoolState: TaskPoolState = taskAgentState.poolState,
+    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    keepTabsAliveScreenOff: Boolean = false,
     onToggleTaskMode: (Boolean) -> Unit = {},
+    onSelectTaskEngineProfile: (TaskEngineProfile) -> Unit = {},
+    onToggleKeepTabsAliveScreenOff: (Boolean) -> Unit = {},
     onOpenTaskBrowser: () -> Unit = {},
     onPauseTaskAgent: () -> Unit = {},
     onResumeTaskAgent: () -> Unit = {},
@@ -219,6 +224,7 @@ fun GeminiChatScreen(
     var showModelMenu by remember { mutableStateOf(false) }
     var showThinkingMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var showTaskProfileMenu by remember { mutableStateOf(false) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showSystemDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -738,6 +744,7 @@ fun GeminiChatScreen(
                     TaskPoolStatusBanner(
                         poolState = taskPoolState,
                         commanderThinkingLabel = effectiveThinkingLabel,
+                        engineProfile = taskEngineProfile,
                         onOpenWebLogin = { onSwitchToWebStudio(StudioCatalog.sectionById("new_chat").url) },
                         modifier = Modifier.widthIn(max = 780.dp)
                     )
@@ -799,6 +806,78 @@ fun GeminiChatScreen(
                             },
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
                         )
+                    }
+
+                    if (taskModeEnabled) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box {
+                            Surface(
+                                onClick = { showTaskProfileMenu = true },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                modifier = Modifier.testTag("gemini_task_profile_chip")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = taskEngineProfile.badge,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = stringResource(R.string.task_engine_profile_title),
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showTaskProfileMenu,
+                                onDismissRequest = { showTaskProfileMenu = false }
+                            ) {
+                                TaskEngineProfile.entries.forEach { profile ->
+                                    val desc = when (profile) {
+                                        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> stringResource(R.string.task_engine_standard_desc)
+                                        TaskEngineProfile.LIVE_THINKING_SINGLE -> stringResource(R.string.task_engine_live_desc)
+                                        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> stringResource(R.string.task_engine_arena_desc)
+                                    }
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = profile.label,
+                                                    style = MaterialTheme.typography.titleSmall
+                                                )
+                                                Text(
+                                                    text = desc,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        },
+                                        trailingIcon = if (profile == taskEngineProfile) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            onSelectTaskEngineProfile(profile)
+                                            showTaskProfileMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1294,6 +1373,8 @@ fun GeminiChatScreen(
             structuredOutputEnabled = structuredOutputEnabled,
             structuredOutputSchemaJson = structuredOutputSchemaJson,
             showTaskModeExperimental = showTaskModeExperimental,
+            taskEngineProfile = taskEngineProfile,
+            keepTabsAliveScreenOff = keepTabsAliveScreenOff,
             onSaveInstruction = onSaveSystemInstruction,
             onSelectVideoProcessingMode = onSelectVideoProcessingMode,
             onToggleGoogleSearch = onToggleGoogleSearch,
@@ -1304,6 +1385,8 @@ fun GeminiChatScreen(
             onToggleStructuredOutput = onToggleStructuredOutput,
             onSaveStructuredSchema = onSaveStructuredSchema,
             onToggleShowTaskExperimental = onToggleShowTaskExperimental,
+            onSelectTaskEngineProfile = onSelectTaskEngineProfile,
+            onToggleKeepTabsAliveScreenOff = onToggleKeepTabsAliveScreenOff,
             onOpenTaskBrowser = onOpenTaskBrowser,
             onDismiss = { showSystemDialog = false }
         )

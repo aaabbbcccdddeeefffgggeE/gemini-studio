@@ -162,6 +162,8 @@ class StudioWebViewController {
 
     fun hasAttachedWebView(): Boolean = webViewRef?.get() != null
 
+    fun internalWebViewOrNull(): WebView? = webViewRef?.get()
+
     suspend fun inspectPlaygroundReadiness(): PlaygroundReadiness {
         val webView = webViewRef?.get() ?: return PlaygroundReadiness(status = PlaygroundStatus.LOADING)
         return PlaygroundWebBridge.inspectReadiness(webView)

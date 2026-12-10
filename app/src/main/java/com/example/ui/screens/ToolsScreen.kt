@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -73,6 +74,7 @@ import com.example.R
 import com.example.data.StudioPreferences
 import com.example.model.AppThemeMode
 import com.example.model.StudioCatalog
+import com.example.model.TaskEngineProfile
 import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import com.example.ui.components.ApiKeySetupDialog
@@ -92,6 +94,8 @@ fun ToolsScreen(
     onOpenGetApiKeyPage: () -> Unit,
     onDesktopModeChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
+    onSelectTaskEngineProfile: (TaskEngineProfile) -> Unit = {},
+    onToggleKeepTabsAliveScreenOff: (Boolean) -> Unit = {},
     onTextZoomChange: (Int) -> Unit,
     onThemeModeChange: (AppThemeMode) -> Unit,
     onStartSectionChange: (String) -> Unit,
@@ -119,6 +123,30 @@ fun ToolsScreen(
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
         )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        onToggleKeepTabsAliveScreenOff(true)
+    }
+
+    fun handleKeepTabsAliveToggle(enable: Boolean) {
+        if (!enable) {
+            onToggleKeepTabsAliveScreenOff(false)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        onToggleKeepTabsAliveScreenOff(true)
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -314,6 +342,23 @@ fun ToolsScreen(
                                 )
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = stringResource(R.string.task_engine_profile_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(TaskEngineProfile.entries, key = { it.id }) { profile ->
+                                FilterChip(
+                                    selected = preferences.taskEngineProfile == profile,
+                                    onClick = { onSelectTaskEngineProfile(profile) },
+                                    label = { Text(profile.label) },
+                                    modifier = Modifier.testTag("tools_task_profile_${profile.id}")
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -338,6 +383,17 @@ fun ToolsScreen(
                         checked = preferences.keepScreenOn,
                         onCheckedChange = onKeepScreenOnChange,
                         testTag = "tools_keep_screen_switch"
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    SwitchSettingRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        title = stringResource(R.string.setting_keep_tabs_alive_title),
+                        subtitle = stringResource(R.string.setting_keep_tabs_alive_desc),
+                        checked = preferences.keepTabsAliveScreenOff,
+                        onCheckedChange = ::handleKeepTabsAliveToggle,
+                        testTag = "tools_keep_tabs_alive_switch"
                     )
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

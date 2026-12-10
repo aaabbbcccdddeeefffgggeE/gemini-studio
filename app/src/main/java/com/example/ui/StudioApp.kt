@@ -220,6 +220,10 @@ fun StudioApp(
                 .imePadding()
         ) {
             if (uiState.isInitialized) {
+                val keepAliveInBackground = uiState.preferences.keepTabsAliveScreenOff ||
+                    uiState.taskAgentState.isRunning ||
+                    uiState.taskAgentState.needsUserAttention
+
                 // Keep WebView alive silently underneath Gemini GUI so Playground preloads at launch
                 if (uiState.preferences.usePlaygroundBridge || uiState.hasOpenedWebStudio || uiState.activeWorkspaceMode.isWebWorkspace) {
                     StudioWebViewPane(
@@ -238,7 +242,8 @@ fun StudioApp(
                         onHistoryUpdated = viewModel::onHistoryUpdated,
                         onPageError = viewModel::onPageError,
                         onFindResults = viewModel::onFindResults,
-                        onShowMessage = ::showMessage
+                        onShowMessage = ::showMessage,
+                        keepAliveInBackground = keepAliveInBackground
                     )
                 }
 
@@ -257,11 +262,12 @@ fun StudioApp(
                         onCancelPendingAction = viewModel::cancelPendingTaskAction,
                         onStopAgent = viewModel::stopTaskAgent,
                         onCloseOverlay = viewModel::closeTaskBrowser,
-                        onShowMessage = ::showMessage
+                        onShowMessage = ::showMessage,
+                        keepAliveInBackground = keepAliveInBackground || uiState.taskAgentState.hasActiveBrowserSession
                     )
                 }
 
-                // 3-window Playground Pool for Task Mode (Main + alternating Low-1 <-> Low-2)
+                // Playground Pool for Task Mode (Main/Low1/Low2 or Live single or Arena+Hydrogen)
                 if (uiState.preferences.usePlaygroundBridge &&
                     uiState.preferences.showTaskModeExperimental &&
                     (uiState.preferences.taskModeEnabled ||
@@ -271,6 +277,8 @@ fun StudioApp(
                 ) {
                     TaskPlaygroundPoolHost(
                         poolController = viewModel.taskPoolController,
+                        engineProfile = uiState.preferences.taskEngineProfile,
+                        keepAliveInBackground = keepAliveInBackground,
                         onSlotPageStarted = viewModel::onTaskPoolSlotStarted,
                         onSlotPageFinished = viewModel::onTaskPoolSlotFinished
                     )
@@ -376,7 +384,11 @@ fun StudioApp(
                             taskModeEnabled = uiState.preferences.taskModeEnabled,
                             taskAgentState = uiState.taskAgentState,
                             taskPoolState = uiState.taskAgentState.poolState,
+                            taskEngineProfile = uiState.preferences.taskEngineProfile,
+                            keepTabsAliveScreenOff = uiState.preferences.keepTabsAliveScreenOff,
                             onToggleTaskMode = viewModel::setTaskModeEnabled,
+                            onSelectTaskEngineProfile = viewModel::setTaskEngineProfile,
+                            onToggleKeepTabsAliveScreenOff = viewModel::setKeepTabsAliveScreenOff,
                             onOpenTaskBrowser = viewModel::openTaskBrowser,
                             onPauseTaskAgent = viewModel::pauseTaskAgent,
                             onResumeTaskAgent = viewModel::resumeTaskAgent,
@@ -462,6 +474,8 @@ fun StudioApp(
                             },
                             onDesktopModeChange = viewModel::setDesktopMode,
                             onKeepScreenOnChange = viewModel::setKeepScreenOn,
+                            onSelectTaskEngineProfile = viewModel::setTaskEngineProfile,
+                            onToggleKeepTabsAliveScreenOff = viewModel::setKeepTabsAliveScreenOff,
                             onTextZoomChange = viewModel::setTextZoom,
                             onThemeModeChange = viewModel::setThemeMode,
                             onStartSectionChange = viewModel::setStartSection,
