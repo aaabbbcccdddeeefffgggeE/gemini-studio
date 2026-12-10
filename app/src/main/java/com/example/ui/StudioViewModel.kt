@@ -869,9 +869,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         preUploadedBatchSignature = null
         lastUserAttachments = emptyList()
         _uiState.update {
+            val profile = it.preferences.taskEngineProfile
             val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                 requested = it.preferences.thinkingLevel,
-                usePlayground = it.preferences.usePlaygroundBridge
+                usePlayground = it.preferences.usePlaygroundBridge,
+                profile = profile
             )
             it.copy(
                 activeChatId = target.id,
@@ -885,8 +887,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 activeTab = StudioTab.STUDIO,
                 isTopBarExpanded = false,
                 taskAgentState = TaskAgentState(
+                    engineProfile = profile,
+                    commanderModelId = resolveCommanderModelId(profile),
                     commanderThinking = cmdThinking,
-                    executorModelId = "gemini-3.8-flash",
+                    executorModelId = resolveExecutorModelId(profile),
                     executorThinking = execThinking,
                     hasActiveBrowserSession = it.taskAgentState.hasActiveBrowserSession || it.preferences.taskModeEnabled,
                     currentUrl = it.taskAgentState.currentUrl,
@@ -1718,32 +1722,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     internal fun resolveColdLaunchPreferences(rawPrefs: StudioPreferences): StudioPreferences =
         rawPrefs.copy(taskModeEnabled = false)
 
-    internal fun resolveCommanderModelId(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "gemini-3.8-live-extended-thinking"
-        else -> "gemini-4-hydrogen"
-    }
+    internal fun resolveCommanderModelId(profile: TaskEngineProfile): String = "gemini-4-hydrogen"
 
     internal fun resolveExecutorModelId(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "gemini-3.8-flash"
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "gemini-3.8-live-extended-thinking"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "gemini-4-hydrogen"
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> "claude-haiku-high"
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "gemini-3.8-live-extended-thinking"
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> "gemini-4-hydrogen"
     }
 
     internal fun resolveTaskThinkingLevels(
         requested: ThinkingLevel,
         usePlayground: Boolean = false,
-        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH
+        profile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU
     ): Pair<ThinkingLevel, ThinkingLevel> {
-        val commander = when (profile) {
-            TaskEngineProfile.LIVE_THINKING_SINGLE ->
-                if (requested == ThinkingLevel.XHIGH) ThinkingLevel.HIGH else requested
-            else -> GeminiApiClient.resolveEffectiveThinkingLevel("gemini-4-hydrogen", requested)
-        }
-        val executor = if (profile == TaskEngineProfile.LIVE_THINKING_SINGLE) {
-            ThinkingLevel.HIGH
-        } else {
-            ThinkingLevel.MEDIUM
-        }
+        val commander = if (requested == ThinkingLevel.XHIGH) ThinkingLevel.XHIGH else ThinkingLevel.HIGH
+        val executor = ThinkingLevel.HIGH
         return commander to executor
     }
 

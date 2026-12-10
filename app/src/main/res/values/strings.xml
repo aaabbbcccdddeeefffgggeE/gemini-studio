@@ -260,11 +260,11 @@
     <string name="task_pool_ready">Окна Задачи готовы: %1$d/%2$d</string>
     <string name="task_pool_warming">Подготовка окон Задачи: %1$d/%2$d…</string>
     <string name="task_pool_login_needed">Войдите в Google AI Studio, чтобы активировать окна Задачи</string>
-    <string name="task_pool_arena_login_needed">Войдите в Arena AI / AI Studio во вкладке браузера для запуска</string>
+    <string name="task_pool_arena_login_needed">Войдите в Google AI Studio и Arena AI (при проверке Cloudflare) для запуска</string>
     <string name="task_engine_profile_title">Движок режима «Задача»</string>
-    <string name="task_engine_standard_desc">4 Hydrogen планирует и проверяет, 2× 3.8 Flash Med выполняют действия</string>
-    <string name="task_engine_live_desc">Эксперимент: 1 окно 3.8 Live Extended Thinking вместо пула (быстрее)</string>
-    <string name="task_engine_arena_desc">Claude Sonnet 5.5 High (Arena AI в фоне) планирует + 4 Hydrogen Med выполняет</string>
+    <string name="task_engine_standard_desc">4 Hydrogen High планирует, проверяет и сам кликает в браузере (2 слота)</string>
+    <string name="task_engine_live_desc">4 Hydrogen High говорит и проверяет, 3.8 Live Extended Thinking выполняет в браузере</string>
+    <string name="task_engine_arena_desc">4 Hydrogen High планирует и проверяет (может дать серию подзадач), Haiku High (Arena AI) выполняет</string>
     <string name="setting_keep_tabs_alive_title">Не усыплять вкладки при выключенном экране</string>
     <string name="setting_keep_tabs_alive_desc">Поддерживает загрузку страниц, YouTube и задач в фоне с постоянным уведомлением</string>
     <string name="msg_notifications_denied">Разрешение на уведомления не выдано — фоновое уведомление может быть скрыто</string>

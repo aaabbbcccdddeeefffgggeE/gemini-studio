@@ -312,7 +312,7 @@ object TaskAgentRunner {
                     }
                     val execRes = callApiWithRateLimitRetry(
                         apiKey = apiKey,
-                        modelId = state.executorModelId,
+                        modelId = resolveApiExecutorModelId(state),
                         promptText = promptForAttempt,
                         systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
                         thinkingLevel = state.executorThinking,
@@ -675,25 +675,152 @@ object TaskAgentRunner {
                     }
 
                     else -> {
-                        state = state.copy(liveActivityText = describeBrowserAction(resolvedAction, snapshot))
-                        onStateChange(state)
-                        val execOutcome = browserController.executeAction(resolvedAction, snapshot)
-                        delay(420L)
-                        val afterSnapshot = browserController.extractDomSnapshot()
-                        val afterScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
-                        state = state.copy(
-                            currentUrl = afterSnapshot.url.ifBlank { state.currentUrl },
-                            pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
-                            latestScreenshotBase64 = afterScreenshot ?: state.latestScreenshotBase64,
-                            lastActionSummary = execOutcome,
-                            stepLogs = state.stepLogs + TaskStepLog(
-                                stepNumber = currentStep,
-                                actor = "Браузер",
-                                summary = execOutcome,
-                                url = afterSnapshot.url
+                        val batchList = resolvedAction.batchActions.ifEmpty { listOf(resolvedAction) }
+                        var batchSnapshot = snapshot
+                        var batchScreenshot = screenshot
+                        var batchSummaryParts = mutableListOf<String>()
+                        var batchStoppedForVerify = false
+
+                        for ((idx, subAction) in batchList.withIndex()) {
+                            if (subAction.action in setOf("done", "need_human", "escalate_to_main", "confirm_action", "timer")) {
+                                if (subAction.action == "done" || subAction.action == "escalate_to_main") {
+                                    batchSummaryParts += (subAction.result ?: subAction.reason ?: subAction.thought)
+                                    batchStoppedForVerify = true
+                                }
+                                break
+                            }
+                            if (idx > 0) {
+                                val subSensitive = TaskAgentProtocol.detectSensitivePurchaseAction(subAction, batchSnapshot)
+                                if (subSensitive != null) {
+                                    val subCoords = formatActionCoordinatesBadge(subSensitive.pendingAction, batchSnapshot)
+                                    val awaiting = state.copy(
+                                        phase = TaskAgentPhase.AWAITING_CONFIRMATION,
+                                        isBrowserVisible = false,
+                                        isCardMinimized = false,
+                                        pauseReason = subSensitive.description,
+                                        lastActionSummary = subSensitive.title,
+                                        liveActivityText = "Ожидаю подтверждения важного действия",
+                                        pendingConfirmation = subSensitive,
+                                        planStages = pausePlanStages(state.planStages, subSensitive.title),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Подтверждение",
+                                            summary = "${subSensitive.title}: ${subSensitive.description}",
+                                            url = batchSnapshot.url,
+                                            isPauseOrError = true,
+                                            coordinatesText = subCoords
+                                        )
+                                    )
+                                    onStateChange(awaiting)
+                                    return
+                                }
+                            }
+                            state = state.copy(liveActivityText = describeBrowserAction(subAction, batchSnapshot))
+                            onStateChange(state)
+                            val execOutcome = browserController.executeAction(subAction, batchSnapshot)
+                            batchSummaryParts += execOutcome
+                            delay(if (subAction.action == "navigate") 450L else 280L)
+                            val prevUrl = batchSnapshot.url
+                            batchSnapshot = browserController.extractDomSnapshot()
+                            batchScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
+                            state = state.copy(
+                                currentUrl = batchSnapshot.url.ifBlank { state.currentUrl },
+                                pageTitle = batchSnapshot.title.ifBlank { state.pageTitle },
+                                latestScreenshotBase64 = batchScreenshot ?: state.latestScreenshotBase64,
+                                lastActionSummary = execOutcome,
+                                stepLogs = state.stepLogs + TaskStepLog(
+                                    stepNumber = currentStep,
+                                    actor = "Браузер",
+                                    summary = execOutcome,
+                                    url = batchSnapshot.url
+                                )
                             )
-                        )
-                        onStateChange(state)
+                            onStateChange(state)
+                            if (subAction.action == "navigate" && batchSnapshot.url != prevUrl && idx < batchList.lastIndex) {
+                                break
+                            }
+                        }
+
+                        if (resolvedAction.askVerify || batchStoppedForVerify) {
+                            val verifyReport = resolvedAction.result?.takeIf { it.isNotBlank() }
+                                ?: batchSummaryParts.joinToString(" -> ").ifBlank { resolvedAction.thought }
+                            state = state.copy(
+                                phase = TaskAgentPhase.REVIEWING,
+                                liveActivityText = "Проверяю результат в 4 Hydrogen High…",
+                                stepLogs = state.stepLogs + TaskStepLog(
+                                    stepNumber = currentStep,
+                                    actor = "Проверка",
+                                    summary = "Запрос проверки оркестратором: ${verifyReport.take(120)}",
+                                    url = batchSnapshot.url
+                                )
+                            )
+                            onStateChange(state)
+                            when (val reviewOutcome = runCommanderReview(
+                                apiKey = apiKey,
+                                state = state,
+                                executorSummary = verifyReport,
+                                snapshot = batchSnapshot,
+                                screenshotBase64 = if (safetyTextOnlyMode) null else batchScreenshot,
+                                stepNumber = currentStep,
+                                onThoughtDelta = onThoughtDelta,
+                                onStatusNotice = onStatusNotice
+                            )) {
+                                is ReviewDecision.Error -> {
+                                    val failed = state.copy(
+                                        phase = TaskAgentPhase.ERROR,
+                                        liveActivityText = "",
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                    )
+                                    onError(reviewOutcome.message, failed)
+                                    return
+                                }
+                                is ReviewDecision.NeedHuman -> {
+                                    val paused = state.copy(
+                                        phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
+                                        isBrowserVisible = true,
+                                        pauseReason = reviewOutcome.reason,
+                                        liveActivityText = "Нужно участие пользователя",
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Пауза",
+                                            summary = "Нужен вход: ${reviewOutcome.reason}",
+                                            url = batchSnapshot.url,
+                                            isPauseOrError = true
+                                        )
+                                    )
+                                    onStateChange(paused)
+                                    return
+                                }
+                                is ReviewDecision.Continue -> {
+                                    val nextStages = advancePlanStages(state.planStages, verifyReport, reviewOutcome.nextSubgoal)
+                                    state = state.copy(
+                                        planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                        planStages = nextStages,
+                                        currentSubgoal = reviewOutcome.nextSubgoal,
+                                        liveActivityText = "Проверка пройдена — перехожу к следующему этапу…"
+                                    )
+                                    onStateChange(state)
+                                    continue
+                                }
+                                is ReviewDecision.Complete -> {
+                                    val finished = state.copy(
+                                        phase = TaskAgentPhase.COMPLETED,
+                                        liveActivityText = "Задача выполнена",
+                                        planStages = completePlanStages(state.planStages),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Готово",
+                                            summary = "Итоговый отчёт готов",
+                                            url = batchSnapshot.url
+                                        )
+                                    )
+                                    onStateChange(finished)
+                                    onCompleted(reviewOutcome.finalAnswer, finished)
+                                    return
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1049,9 +1176,9 @@ ${snapshot.visibleText.take(2400)}
 
     /**
      * Multi-profile Web Playground Task runner:
-     * - STANDARD_HYDROGEN_FLASH: Main (4 Hydrogen) orchestrator + alternating Flash-1 <-> Flash-2 (3.8 Flash Medium)
-     * - LIVE_THINKING_SINGLE: Single Main window (3.8 Live Thinking) without dual pool
-     * - ARENA_CLAUDE_HYDROGEN: Hidden Arena AI (Claude Sonnet 5.5 High) orchestrator + Low-1 (4 Hydrogen Medium) executor
+     * 1. HYDROGEN_ARENA_HAIKU (default): Main (4 Hydrogen High) orchestrator + Arena AI (Claude Haiku High) executor
+     * 2. HYDROGEN_LIVE_THINKING: Main (4 Hydrogen High) orchestrator + Slot-1 (3.8 Live Extended Thinking) executor
+     * 3. HYDROGEN_HIGH_SOLO: Main (4 Hydrogen High) orchestrator + alternating Slot-1 <-> Slot-2 (4 Hydrogen High) executor
      */
     suspend fun runViaPlayground(
         initialState: TaskAgentState,
@@ -1080,20 +1207,17 @@ ${snapshot.visibleText.take(2400)}
         )
         onStateChange(state)
 
-        // Ensure orchestrator WebView window is mounted
+        // Ensure orchestrator WebView window (Main = 4 Hydrogen High in all 3 modes) is mounted
         val orchReadyNotice = when (profile) {
-            TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "Подключаю пул AI Studio (Main + Flash-1 + Flash-2)…"
-            TaskEngineProfile.LIVE_THINKING_SINGLE -> "Подключаю 3.8 Live Thinking (1 окно)…"
-            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "Подключаю Claude Sonnet 5.5 High (Arena AI) + Hydrogen…"
+            TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> "Подключаю 4 Hydrogen High (Main) + Haiku High (Arena AI)…"
+            TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "Подключаю 4 Hydrogen High (Main) + 3.8 Live Extended…"
+            TaskEngineProfile.HYDROGEN_HIGH_SOLO -> "Подключаю 4 Hydrogen High (Main + 2 слота)…"
         }
         onStatusNotice(orchReadyNotice)
         state = state.copy(liveActivityText = orchReadyNotice)
         onStateChange(state)
 
-        val primaryAttachedCheck: () -> Boolean = when (profile) {
-            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> { -> poolController.arenaController.hasAttachedWebView() }
-            else -> { -> poolController.mainController.hasAttachedWebView() }
-        }
+        val primaryAttachedCheck: () -> Boolean = { poolController.mainController.hasAttachedWebView() }
         var attachWait = 0
         while (!primaryAttachedCheck() && attachWait < 20) {
             delay(250L)
@@ -1415,158 +1539,289 @@ ${snapshot.visibleText.take(2400)}
                 var rateLimitRetries = 0
                 var attempt = 0
 
+                var humanPauseFromExecutor: String? = null
+                var arenaFirstTurnSent = false
+
                 while (attempt <= 1) {
-                    val execModelLabel = executorPlaygroundModelLabel(profile)
-                    val execThinking = executorThinkingLevel(profile)
-                    onStatusNotice("Подключаю $execModelLabel · шаг $currentStep…")
-                    browserController.suspendDirectForPlayground()
-
-                    val activeSlot: TaskPoolSlot? = when (profile) {
-                        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> poolController.acquireNextReadyLowSlot(20_000L)
-                        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> poolController.acquireReadyLow1Slot(20_000L)
-                        TaskEngineProfile.LIVE_THINKING_SINGLE -> {
-                            val mainReady = poolController.ensureMainReadyForReview(state.plannerChatUrl, 20_000L)
-                            when (mainReady.status) {
-                                PlaygroundStatus.READY -> TaskPoolSlot.MAIN
-                                PlaygroundStatus.LOGIN_REQUIRED -> null
-                                else -> null
-                            }
+                    if (profile == TaskEngineProfile.HYDROGEN_ARENA_HAIKU) {
+                        val arenaWebView = poolController.arenaController.internalWebViewOrNull()
+                        if (arenaWebView == null) {
+                            fatalStepError = "Скрытое окно Arena AI (Haiku High) ещё не готово."
+                            break
                         }
-                    }
-
-                    if (activeSlot == null) {
-                        val poolSnap = poolController.poolState.value
-                        fatalStepError = if (poolSnap.needsLoginFor(profile)) {
-                            "Требуется вход в аккаунт Google в AI Studio (Web)."
-                        } else {
-                            "Окно исполнителя (${profile.badge}) не успело загрузиться."
-                        }
-                        break
-                    }
-                    usedSlotLabel = activeSlot.label
-                    val execController = poolController.controllerFor(activeSlot)
-                    val activityMsg = "${activeSlot.label} ($execModelLabel ${execThinking.shortLabel}) анализирует сайт…"
-                    onStatusNotice(activityMsg)
-                    state = state.copy(liveActivityText = activityMsg)
-                    onStateChange(state)
-
-                    val promptForAttempt = when {
-                        attempt == 0 -> stepPrompt
-                        omitImageThisStep -> "$stepPrompt\n\nВАЖНО: скриншот отключён политикой безопасности, ориентируйся по DOM-элементам и тексту страницы. Верни строго ОДИН JSON!"
-                        else -> "$stepPrompt\n\nВАЖНО: предыдущий ответ был неполным или со сбоем. Верни строго ОДИН валидный JSON!"
-                    }
-                    val attemptAttachments = if (omitImageThisStep) emptyList() else fullStepAttachments
-
-                    val execSend = execController.sendPromptToPlayground(
-                        PlaygroundSendConfig(
-                            promptText = promptForAttempt,
-                            attachments = attemptAttachments,
-                            modelLabel = execModelLabel,
-                            thinkingLevel = execThinking,
-                            systemInstruction = if (profile == TaskEngineProfile.LIVE_THINKING_SINGLE) {
-                                TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION
-                            } else {
-                                TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION
-                            },
-                            structuredOutputEnabled = true,
-                            structuredOutputSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
-                            useNativeStructuredOutputUi = false,
-                            temporaryChat = activeSlot != TaskPoolSlot.MAIN
+                        usedSlotLabel = TaskPoolSlot.ARENA.label
+                        onStatusNotice("Подключаю Claude Haiku High (Arena AI) · шаг $currentStep…")
+                        val readiness = poolController.ensureArenaReadyForOrchestration(
+                            startFresh = (currentStep == 1 && attempt == 0 && !isResuming && !arenaFirstTurnSent),
+                            timeoutMs = 20_000L
                         )
-                    )
-                    if (!execSend.sent) {
-                        releaseSlotAfterStep(profile, activeSlot, poolController, poolResetScope)
-                        val errMsg = execSend.message ?: "Не удалось отправить шаг в ${activeSlot.label}."
-                        if (TaskAgentProtocol.isRateLimitError(errMsg) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+                        if (readiness.status == ArenaStatus.CHALLENGE_REQUIRED) {
+                            poolController.releaseArenaSlot(ready = false)
+                            humanPauseFromExecutor =
+                                "Arena AI (Haiku High) запросила проверку Cloudflare или вход. Откройте вкладку «Arena AI» в верхнем меню, пройдите проверку и нажмите «Продолжить»."
+                            break
+                        }
+                        if (readiness.status != ArenaStatus.READY) {
+                            poolController.releaseArenaSlot(ready = false)
+                            fatalStepError = "Arena AI (Haiku High) не успела загрузиться (${readiness.status})."
+                            break
+                        }
+
+                        val roleHeader = if (currentStep == 1 || attempt > 0) {
+                            "${TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION}\n\n"
+                        } else {
+                            ""
+                        }
+                        val promptForAttempt = if (attempt == 0) {
+                            "$roleHeader$stepPrompt"
+                        } else {
+                            "$roleHeader$stepPrompt\n\nВАЖНО: верни строго ОДИН валидный JSON-объект по схеме (без markdown и пояснений вокруг)."
+                        }
+                        val activityMsg = "Arena (Haiku High) анализирует сайт…"
+                        onStatusNotice(activityMsg)
+                        state = state.copy(liveActivityText = activityMsg)
+                        onStateChange(state)
+
+                        val sendRes = ArenaWebBridge.sendPrompt(arenaWebView, promptForAttempt)
+                        if (!sendRes.sent) {
+                            poolController.releaseArenaSlot(ready = sendRes.status != "CHALLENGE_REQUIRED")
+                            if (sendRes.status == "CHALLENGE_REQUIRED") {
+                                humanPauseFromExecutor =
+                                    "Arena AI запросила проверку Cloudflare. Откройте вкладку «Arena AI», подтвердите проверку и нажмите «Продолжить»."
+                                break
+                            }
+                            val errMsg = sendRes.message ?: "Arena AI (Haiku High) не смогла отправить шаг."
+                            if (TaskAgentProtocol.isRateLimitError(errMsg) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+                                rateLimitRetries++
+                                val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(errMsg)
+                                state = runRateLimitCountdown(
+                                    seconds = waitSec,
+                                    reason = "Лимит Arena AI — пауза",
+                                    initialState = state,
+                                    onStateChange = onStateChange,
+                                    onStatusNotice = onStatusNotice
+                                )
+                                continue
+                            }
+                            if (attempt == 1) {
+                                fatalStepError = errMsg
+                                break
+                            }
+                            attempt++
+                            delay(700L)
+                            continue
+                        }
+
+                        arenaFirstTurnSent = true
+                        val arenaSnap = awaitArenaDone(arenaWebView, sendRes.beforeTurnCount)
+                        poolController.releaseArenaSlot(ready = true)
+                        onStatusNotice(null)
+
+                        if (arenaSnap.status == "CHALLENGE_REQUIRED") {
+                            humanPauseFromExecutor =
+                                "Arena AI запросила проверку Cloudflare. Пройдите её во вкладке «Arena AI» и нажмите «Продолжить»."
+                            break
+                        }
+
+                        val combinedArenaErr = listOfNotNull(
+                            arenaSnap.errorText,
+                            arenaSnap.answerText.takeIf { it.length < 260 && TaskAgentProtocol.isRateLimitError(it) }
+                        ).firstOrNull()
+                        if (combinedArenaErr != null && TaskAgentProtocol.isRateLimitError(combinedArenaErr) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
                             rateLimitRetries++
-                            val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(errMsg)
+                            val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(combinedArenaErr)
                             state = runRateLimitCountdown(
                                 seconds = waitSec,
-                                reason = "Лимит запросов в ${activeSlot.label} — пауза",
+                                reason = "Лимит Arena AI — жду",
                                 initialState = state,
                                 onStateChange = onStateChange,
                                 onStatusNotice = onStatusNotice
                             )
                             continue
                         }
-                        if (attempt == 1) {
-                            fatalStepError = errMsg
+
+                        if (arenaSnap.errorText != null && arenaSnap.answerText.isBlank()) {
+                            if (attempt == 0) {
+                                attempt++
+                                delay(700L)
+                                continue
+                            }
+                            fatalStepError = arenaSnap.errorText
                             break
                         }
-                        attempt++
-                        delay(700L)
-                        continue
-                    }
 
-                    val execSnap = awaitPlaygroundDone(
-                        controller = execController,
-                        beforeTurnCount = execSend.beforeTurnCount,
-                        thoughtPrefix = "Шаг $currentStep (${activeSlot.label}): ",
-                        onThoughtDelta = onThoughtDelta
-                    )
-                    releaseSlotAfterStep(profile, activeSlot, poolController, poolResetScope)
-                    onStatusNotice(null)
-
-                    if (execSnap.status == "LOGIN_REQUIRED") {
-                        fatalStepError = "Требуется вход в аккаунт Google в AI Studio (Web)."
+                        val parsedAction = TaskAgentProtocol.parseBrowserAction(arenaSnap.answerText)
+                        if (parsedAction.action == "malformed_retry" && attempt == 0) {
+                            attempt++
+                            continue
+                        }
+                        if (parsedAction.thought.isNotBlank()) {
+                            onThoughtDelta("Шаг $currentStep (Haiku): ${parsedAction.thought}\n")
+                        }
+                        action = parsedAction
                         break
-                    }
-                    if (TaskAgentProtocol.isImageSafetyPolicyError(execSnap.errorText) && !omitImageThisStep) {
-                        omitImageThisStep = true
-                        safetyTextOnlyMode = true
-                        onStatusNotice("Скриншот отклонён политикой безопасности — повторяю шаг по DOM…")
-                        state = state.copy(
-                            stepLogs = state.stepLogs + TaskStepLog(
-                                stepNumber = currentStep,
-                                actor = "Защита",
-                                summary = "Скриншот отклонён политикой безопасности — переключился на DOM-анализ",
-                                url = snapshot.url,
-                                slotTag = activeSlot.label
+                    } else {
+                        val execModelLabel = executorPlaygroundModelLabel(profile)
+                        val execThinking = executorThinkingLevel(profile)
+                        onStatusNotice("Подключаю $execModelLabel · шаг $currentStep…")
+                        browserController.suspendDirectForPlayground()
+
+                        val activeSlot: TaskPoolSlot? = when (profile) {
+                            TaskEngineProfile.HYDROGEN_LIVE_THINKING -> poolController.acquireReadyLow1Slot(20_000L)
+                            TaskEngineProfile.HYDROGEN_HIGH_SOLO -> poolController.acquireNextReadyLowSlot(20_000L)
+                            TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> null
+                        }
+
+                        if (activeSlot == null) {
+                            val poolSnap = poolController.poolState.value
+                            fatalStepError = if (poolSnap.needsLoginFor(profile)) {
+                                "Требуется вход в аккаунт Google в AI Studio (Web)."
+                            } else {
+                                "Окно исполнителя (${profile.badge}) не успело загрузиться."
+                            }
+                            break
+                        }
+                        usedSlotLabel = executorSlotTag(profile, activeSlot)
+                        val execController = poolController.controllerFor(activeSlot)
+                        val activityMsg = "$usedSlotLabel ($execModelLabel ${execThinking.shortLabel}) анализирует сайт…"
+                        onStatusNotice(activityMsg)
+                        state = state.copy(liveActivityText = activityMsg)
+                        onStateChange(state)
+
+                        val promptForAttempt = when {
+                            attempt == 0 -> stepPrompt
+                            omitImageThisStep -> "$stepPrompt\n\nВАЖНО: скриншот отключён политикой безопасности, ориентируйся по DOM-элементам и тексту страницы. Верни строго ОДИН JSON!"
+                            else -> "$stepPrompt\n\nВАЖНО: предыдущий ответ был неполным или со сбоем. Верни строго ОДИН валидный JSON!"
+                        }
+                        val attemptAttachments = if (omitImageThisStep) emptyList() else fullStepAttachments
+
+                        val execSend = execController.sendPromptToPlayground(
+                            PlaygroundSendConfig(
+                                promptText = promptForAttempt,
+                                attachments = attemptAttachments,
+                                modelLabel = execModelLabel,
+                                thinkingLevel = execThinking,
+                                systemInstruction = TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION,
+                                structuredOutputEnabled = true,
+                                structuredOutputSchemaJson = TaskAgentProtocol.EXECUTOR_ACTION_SCHEMA_JSON,
+                                useNativeStructuredOutputUi = false,
+                                temporaryChat = true
                             )
                         )
-                        onStateChange(state)
-                        delay(500L)
-                        continue
-                    }
-
-                    val combinedErr = listOfNotNull(
-                        execSnap.errorText,
-                        execSnap.answerText.takeIf { it.length < 260 && TaskAgentProtocol.isRateLimitError(it) }
-                    ).firstOrNull()
-                    if (combinedErr != null && TaskAgentProtocol.isRateLimitError(combinedErr) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
-                        rateLimitRetries++
-                        val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(combinedErr)
-                        state = runRateLimitCountdown(
-                            seconds = waitSec,
-                            reason = "Лимит запросов (${activeSlot.label}) — жду",
-                            initialState = state,
-                            onStateChange = onStateChange,
-                            onStatusNotice = onStatusNotice
-                        )
-                        continue
-                    }
-
-                    if (execSnap.errorText != null && execSnap.answerText.isBlank()) {
-                        if (attempt == 0) {
+                        if (!execSend.sent) {
+                            releaseSlotAfterStep(activeSlot, poolController, poolResetScope)
+                            val errMsg = execSend.message ?: "Не удалось отправить шаг в $usedSlotLabel."
+                            if (TaskAgentProtocol.isRateLimitError(errMsg) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+                                rateLimitRetries++
+                                val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(errMsg)
+                                state = runRateLimitCountdown(
+                                    seconds = waitSec,
+                                    reason = "Лимит запросов в $usedSlotLabel — пауза",
+                                    initialState = state,
+                                    onStateChange = onStateChange,
+                                    onStatusNotice = onStatusNotice
+                                )
+                                continue
+                            }
+                            if (attempt == 1) {
+                                fatalStepError = errMsg
+                                break
+                            }
                             attempt++
                             delay(700L)
                             continue
                         }
-                        fatalStepError = execSnap.errorText
+
+                        val execSnap = awaitPlaygroundDone(
+                            controller = execController,
+                            beforeTurnCount = execSend.beforeTurnCount,
+                            thoughtPrefix = "Шаг $currentStep ($usedSlotLabel): ",
+                            onThoughtDelta = onThoughtDelta
+                        )
+                        releaseSlotAfterStep(activeSlot, poolController, poolResetScope)
+                        onStatusNotice(null)
+
+                        if (execSnap.status == "LOGIN_REQUIRED") {
+                            fatalStepError = "Требуется вход в аккаунт Google в AI Studio (Web)."
+                            break
+                        }
+                        if (TaskAgentProtocol.isImageSafetyPolicyError(execSnap.errorText) && !omitImageThisStep) {
+                            omitImageThisStep = true
+                            safetyTextOnlyMode = true
+                            onStatusNotice("Скриншот отклонён политикой безопасности — повторяю шаг по DOM…")
+                            state = state.copy(
+                                stepLogs = state.stepLogs + TaskStepLog(
+                                    stepNumber = currentStep,
+                                    actor = "Защита",
+                                    summary = "Скриншот отклонён политикой безопасности — переключился на DOM-анализ",
+                                    url = snapshot.url,
+                                    slotTag = usedSlotLabel
+                                )
+                            )
+                            onStateChange(state)
+                            delay(500L)
+                            continue
+                        }
+
+                        val combinedErr = listOfNotNull(
+                            execSnap.errorText,
+                            execSnap.answerText.takeIf { it.length < 260 && TaskAgentProtocol.isRateLimitError(it) }
+                        ).firstOrNull()
+                        if (combinedErr != null && TaskAgentProtocol.isRateLimitError(combinedErr) && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+                            rateLimitRetries++
+                            val waitSec = TaskAgentProtocol.parseRateLimitWaitSeconds(combinedErr)
+                            state = runRateLimitCountdown(
+                                seconds = waitSec,
+                                reason = "Лимит запросов ($usedSlotLabel) — жду",
+                                initialState = state,
+                                onStateChange = onStateChange,
+                                onStatusNotice = onStatusNotice
+                            )
+                            continue
+                        }
+
+                        if (execSnap.errorText != null && execSnap.answerText.isBlank()) {
+                            if (attempt == 0) {
+                                attempt++
+                                delay(700L)
+                                continue
+                            }
+                            fatalStepError = execSnap.errorText
+                            break
+                        }
+
+                        val parsedAction = TaskAgentProtocol.parseBrowserAction(execSnap.answerText, execSnap.thoughtText)
+                        if (parsedAction.action == "malformed_retry" && attempt == 0) {
+                            attempt++
+                            continue
+                        }
+                        val execThought = parsedAction.thought.ifBlank { execSnap.thoughtText }
+                        if (execThought.isNotBlank() && execSnap.thoughtText.isBlank()) {
+                            onThoughtDelta("Шаг $currentStep ($usedSlotLabel): $execThought\n")
+                        }
+                        action = parsedAction
                         break
                     }
+                }
 
-                    val parsedAction = TaskAgentProtocol.parseBrowserAction(execSnap.answerText, execSnap.thoughtText)
-                    if (parsedAction.action == "malformed_retry" && attempt == 0) {
-                        attempt++
-                        continue
-                    }
-                    val execThought = parsedAction.thought.ifBlank { execSnap.thoughtText }
-                    if (execThought.isNotBlank() && execSnap.thoughtText.isBlank()) {
-                        onThoughtDelta("Шаг $currentStep (${activeSlot.label}): $execThought\n")
-                    }
-                    action = parsedAction
-                    break
+                if (humanPauseFromExecutor != null) {
+                    val paused = state.copy(
+                        phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
+                        isBrowserVisible = false,
+                        pauseReason = humanPauseFromExecutor,
+                        liveActivityText = humanPauseFromExecutor,
+                        planStages = pausePlanStages(state.planStages, humanPauseFromExecutor),
+                        stepLogs = state.stepLogs + TaskStepLog(
+                            stepNumber = currentStep,
+                            actor = "Пауза",
+                            summary = humanPauseFromExecutor,
+                            url = snapshot.url,
+                            isPauseOrError = true,
+                            slotTag = TaskPoolSlot.ARENA.label
+                        )
+                    )
+                    onStateChange(paused)
+                    return
                 }
 
                 if (fatalStepError != null) {
@@ -1771,7 +2026,7 @@ ${snapshot.visibleText.take(2400)}
                                 browserController.resumeDirectRouteIfNeeded()
                                 val paused = state.copy(
                                     phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
-                                    isBrowserVisible = !profile.usesArenaOrchestrator,
+                                    isBrowserVisible = true,
                                     pauseReason = escDecision.reason,
                                     liveActivityText = escDecision.reason,
                                     planStages = pausePlanStages(state.planStages, escDecision.reason),
@@ -1879,7 +2134,7 @@ ${snapshot.visibleText.take(2400)}
                                 browserController.resumeDirectRouteIfNeeded()
                                 val paused = state.copy(
                                     phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
-                                    isBrowserVisible = !profile.usesArenaOrchestrator,
+                                    isBrowserVisible = true,
                                     pauseReason = reviewOutcome.reason,
                                     liveActivityText = reviewOutcome.reason,
                                     planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
@@ -1935,31 +2190,186 @@ ${snapshot.visibleText.take(2400)}
                     }
 
                     else -> {
-                        state = state.copy(liveActivityText = describeBrowserAction(action, snapshot))
-                        onStateChange(state)
-                        browserController.resumeDirectRouteIfNeeded()
-                        if (browserController.routeState.value.mode == TaskRouteMode.DIRECT) {
-                            delay(150L)
-                        }
-                        val execOutcome = browserController.executeAction(action, snapshot)
-                        delay(260L)
-                        val afterSnapshot = browserController.extractDomSnapshot()
-                        val afterScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
-                        state = state.copy(
-                            currentUrl = afterSnapshot.url.ifBlank { state.currentUrl },
-                            pageTitle = afterSnapshot.title.ifBlank { state.pageTitle },
-                            latestScreenshotBase64 = afterScreenshot ?: state.latestScreenshotBase64,
-                            lastActionSummary = execOutcome,
-                            stepLogs = state.stepLogs + TaskStepLog(
-                                stepNumber = currentStep,
-                                actor = "Браузер",
-                                summary = execOutcome,
-                                url = afterSnapshot.url,
-                                slotTag = usedSlotLabel,
-                                coordinatesText = coordsBadge
+                        val batchList = action.batchActions.ifEmpty { listOf(action) }
+                        var batchSnapshot = snapshot
+                        var batchScreenshot = screenshot
+                        val batchSummaryParts = mutableListOf<String>()
+                        var batchStoppedForVerify = false
+
+                        for ((idx, subAction) in batchList.withIndex()) {
+                            if (subAction.action in setOf("done", "need_human", "escalate_to_main", "confirm_action", "timer")) {
+                                if (subAction.action == "done" || subAction.action == "escalate_to_main") {
+                                    batchSummaryParts += (subAction.result ?: subAction.reason ?: subAction.thought)
+                                    batchStoppedForVerify = true
+                                }
+                                break
+                            }
+                            if (idx > 0) {
+                                val subSensitive = TaskAgentProtocol.detectSensitivePurchaseAction(subAction, batchSnapshot)
+                                if (subSensitive != null) {
+                                    browserController.resumeDirectRouteIfNeeded()
+                                    val subCoords = formatActionCoordinatesBadge(subSensitive.pendingAction, batchSnapshot)
+                                    val awaiting = state.copy(
+                                        phase = TaskAgentPhase.AWAITING_CONFIRMATION,
+                                        isBrowserVisible = false,
+                                        isCardMinimized = false,
+                                        pauseReason = subSensitive.description,
+                                        pendingConfirmation = subSensitive,
+                                        lastActionSummary = subSensitive.title,
+                                        liveActivityText = "Жду подтверждения оплаты или заказа",
+                                        planStages = pausePlanStages(state.planStages, subSensitive.title),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Подтверждение",
+                                            summary = "${subSensitive.title}: ${subSensitive.description}",
+                                            url = batchSnapshot.url,
+                                            isPauseOrError = true,
+                                            slotTag = usedSlotLabel,
+                                            coordinatesText = subCoords
+                                        )
+                                    )
+                                    onStateChange(awaiting)
+                                    return
+                                }
+                            }
+                            state = state.copy(liveActivityText = describeBrowserAction(subAction, batchSnapshot))
+                            onStateChange(state)
+                            browserController.resumeDirectRouteIfNeeded()
+                            if (browserController.routeState.value.mode == TaskRouteMode.DIRECT) {
+                                delay(150L)
+                            }
+                            val subCoords = formatActionCoordinatesBadge(subAction, batchSnapshot)
+                            val execOutcome = browserController.executeAction(subAction, batchSnapshot)
+                            batchSummaryParts += execOutcome
+                            delay(if (subAction.action == "navigate") 420L else 260L)
+                            val prevUrl = batchSnapshot.url
+                            batchSnapshot = browserController.extractDomSnapshot()
+                            batchScreenshot = if (safetyTextOnlyMode) null else browserController.captureScreenshotBase64()
+                            state = state.copy(
+                                currentUrl = batchSnapshot.url.ifBlank { state.currentUrl },
+                                pageTitle = batchSnapshot.title.ifBlank { state.pageTitle },
+                                latestScreenshotBase64 = batchScreenshot ?: state.latestScreenshotBase64,
+                                lastActionSummary = execOutcome,
+                                stepLogs = state.stepLogs + TaskStepLog(
+                                    stepNumber = currentStep,
+                                    actor = "Браузер",
+                                    summary = execOutcome,
+                                    url = batchSnapshot.url,
+                                    slotTag = usedSlotLabel,
+                                    coordinatesText = subCoords
+                                )
                             )
-                        )
-                        onStateChange(state)
+                            onStateChange(state)
+                            if (subAction.action == "navigate" && batchSnapshot.url != prevUrl && idx < batchList.lastIndex) {
+                                break
+                            }
+                        }
+
+                        if (action.askVerify || batchStoppedForVerify) {
+                            val verifyReport = action.result?.takeIf { it.isNotBlank() }
+                                ?: batchSummaryParts.joinToString(" -> ").ifBlank { action.thought }
+                            state = state.copy(
+                                phase = TaskAgentPhase.REVIEWING,
+                                lastActionSummary = "Проверка оркестратором (${orchestratorLabel(profile, state)})",
+                                liveActivityText = "Проверяю выполненное в ${orchestratorLabel(profile, state)}…",
+                                stepLogs = state.stepLogs + TaskStepLog(
+                                    stepNumber = currentStep,
+                                    actor = "Проверка",
+                                    summary = "$usedSlotLabel просит проверить: ${verifyReport.take(120)}",
+                                    url = batchSnapshot.url,
+                                    slotTag = usedSlotLabel
+                                )
+                            )
+                            onStateChange(state)
+                            val verifyPrompt = TaskAgentProtocol.buildCommanderReviewPrompt(
+                                userGoal = state.goal,
+                                currentSubgoal = state.currentSubgoal,
+                                executorSummary = "Исполнитель выполнил действие(я) и попросил проверить результат: $verifyReport",
+                                snapshot = batchSnapshot,
+                                recentLogs = state.stepLogs,
+                                stepNumber = currentStep
+                            )
+                            when (val reviewOutcome = runPlaygroundOrArenaReview(
+                                profile = profile,
+                                poolController = poolController,
+                                promptText = verifyPrompt,
+                                state = state,
+                                snapshot = batchSnapshot,
+                                screenshotBase64 = if (safetyTextOnlyMode) null else batchScreenshot,
+                                fallbackSummary = verifyReport,
+                                thoughtPrefix = "\nПроверка (${orchestratorSlotTag(profile)}): ",
+                                stateProvider = { state },
+                                onStateChange = { state = it; onStateChange(it) },
+                                onThoughtDelta = onThoughtDelta,
+                                onStatusNotice = onStatusNotice
+                            )) {
+                                is ReviewDecision.Error -> {
+                                    val failed = state.copy(
+                                        phase = TaskAgentPhase.ERROR,
+                                        liveActivityText = "",
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.message)
+                                    )
+                                    onError(reviewOutcome.message, failed)
+                                    return
+                                }
+                                is ReviewDecision.NeedHuman -> {
+                                    browserController.resumeDirectRouteIfNeeded()
+                                    val paused = state.copy(
+                                        phase = TaskAgentPhase.PAUSED_FOR_HUMAN,
+                                        isBrowserVisible = true,
+                                        pauseReason = reviewOutcome.reason,
+                                        liveActivityText = reviewOutcome.reason,
+                                        planStages = pausePlanStages(state.planStages, reviewOutcome.reason),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Пауза",
+                                            summary = "Нужен вход: ${reviewOutcome.reason}",
+                                            url = batchSnapshot.url,
+                                            isPauseOrError = true,
+                                            slotTag = orchestratorSlotTag(profile)
+                                        )
+                                    )
+                                    onStateChange(paused)
+                                    return
+                                }
+                                is ReviewDecision.Continue -> {
+                                    val nextSubgoal = reviewOutcome.nextSubgoal
+                                    val nextStages = advancePlanStages(state.planStages, verifyReport, nextSubgoal)
+                                    state = state.copy(
+                                        planSummary = nextStages.lastOrNull()?.title ?: state.planSummary,
+                                        planStages = nextStages,
+                                        currentSubgoal = nextSubgoal,
+                                        liveActivityText = "Проверено — перехожу к этапу ${nextStages.size}…",
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Этап ${nextStages.size}",
+                                            summary = "Проверено оркестратором: $nextSubgoal",
+                                            url = batchSnapshot.url,
+                                            slotTag = orchestratorSlotTag(profile)
+                                        )
+                                    )
+                                    onStateChange(state)
+                                    continue
+                                }
+                                is ReviewDecision.Complete -> {
+                                    val finished = state.copy(
+                                        phase = TaskAgentPhase.COMPLETED,
+                                        liveActivityText = "Задача выполнена",
+                                        planStages = completePlanStages(state.planStages),
+                                        stepLogs = state.stepLogs + TaskStepLog(
+                                            stepNumber = currentStep,
+                                            actor = "Готово",
+                                            summary = "Итоговый отчёт проверен и готов",
+                                            url = batchSnapshot.url,
+                                            slotTag = orchestratorSlotTag(profile)
+                                        )
+                                    )
+                                    onStateChange(finished)
+                                    onCompleted(reviewOutcome.finalAnswer, finished)
+                                    return
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2023,71 +2433,7 @@ ${snapshot.visibleText.take(2400)}
         onThoughtDelta: (String) -> Unit,
         onStatusNotice: (String?) -> Unit
     ): OrchestratorPlanOutcome {
-        if (profile == TaskEngineProfile.ARENA_CLAUDE_HYDROGEN) {
-            val arenaWebView = poolController.arenaController.internalWebViewOrNull()
-                ?: return OrchestratorPlanOutcome.Failure("Скрытое окно Arena AI ещё не готово.")
-            var rateAttempt = 0
-            while (true) {
-                val readiness = poolController.ensureArenaReadyForOrchestration(startFresh = true, timeoutMs = 22_000L)
-                if (readiness.status == ArenaStatus.CHALLENGE_REQUIRED) {
-                    poolController.releaseArenaSlot(ready = false)
-                    return OrchestratorPlanOutcome.NeedHuman(
-                        "Arena AI (Claude 5.5) запросила проверку Cloudflare или вход. Откройте вкладку «Arena AI» в верхнем меню, пройдите проверку и нажмите «Продолжить»."
-                    )
-                }
-                if (readiness.status != ArenaStatus.READY) {
-                    poolController.releaseArenaSlot(ready = false)
-                    return OrchestratorPlanOutcome.Failure("Arena AI не успела загрузиться (${readiness.status}).")
-                }
-
-                val sendRes = ArenaWebBridge.sendPrompt(arenaWebView, planPrompt)
-                if (!sendRes.sent) {
-                    poolController.releaseArenaSlot(ready = sendRes.status != "CHALLENGE_REQUIRED")
-                    if (sendRes.status == "CHALLENGE_REQUIRED") {
-                        return OrchestratorPlanOutcome.NeedHuman(
-                            "Arena AI запросила проверку Cloudflare. Откройте вкладку «Arena AI», подтвердите проверку и нажмите «Продолжить»."
-                        )
-                    }
-                    return OrchestratorPlanOutcome.Failure(sendRes.message ?: "Arena AI не смогла отправить план-запрос.")
-                }
-
-                val pollSnap = awaitArenaDone(arenaWebView, sendRes.beforeTurnCount)
-                poolController.releaseArenaSlot(ready = true)
-                if (pollSnap.status == "CHALLENGE_REQUIRED") {
-                    return OrchestratorPlanOutcome.NeedHuman(
-                        "Arena AI запросила проверку Cloudflare. Пройдите её во вкладке «Arena AI» и нажмите «Продолжить»."
-                    )
-                }
-                val rateMsg = listOfNotNull(
-                    pollSnap.errorText,
-                    pollSnap.answerText.takeIf { it.length < 280 && TaskAgentProtocol.isRateLimitError(it) }
-                ).firstOrNull { TaskAgentProtocol.isRateLimitError(it) }
-                if (rateMsg != null && rateAttempt < MAX_RATE_LIMIT_RETRIES) {
-                    rateAttempt++
-                    val waited = runRateLimitCountdown(
-                        seconds = TaskAgentProtocol.parseRateLimitWaitSeconds(rateMsg),
-                        reason = "Лимит Arena AI — жду",
-                        initialState = stateProvider(),
-                        onStateChange = onStateChange,
-                        onStatusNotice = onStatusNotice
-                    )
-                    onStateChange(waited)
-                    continue
-                }
-                if (pollSnap.errorText != null && pollSnap.answerText.isBlank()) {
-                    return OrchestratorPlanOutcome.Failure(pollSnap.errorText)
-                }
-                if (pollSnap.answerText.isBlank()) {
-                    return OrchestratorPlanOutcome.Failure("Arena AI вернула пустой ответ.")
-                }
-                return OrchestratorPlanOutcome.Success(
-                    plan = TaskAgentProtocol.parseCommanderPlan(pollSnap.answerText),
-                    savedChatUrl = pollSnap.url.takeIf { it.startsWith("http") }
-                )
-            }
-        }
-
-        // STANDARD_HYDROGEN_FLASH or LIVE_THINKING_SINGLE via Playground Main window
+        // All 3 modes plan via 4 Hydrogen High in Playground Main window
         browserController.suspendDirectForPlayground()
         val plannerReady = poolController.ensureMainReadyForPlanning(20_000L)
         if (plannerReady.status == PlaygroundStatus.LOGIN_REQUIRED) {
@@ -2219,26 +2565,6 @@ ${snapshot.visibleText.take(2400)}
         state: TaskAgentState,
         onThoughtDelta: (String) -> Unit
     ): String? {
-        if (profile == TaskEngineProfile.ARENA_CLAUDE_HYDROGEN) {
-            val webView = poolController.arenaController.internalWebViewOrNull() ?: return null
-            val ready = poolController.ensureArenaReadyForOrchestration(startFresh = false, timeoutMs = 15_000L)
-            if (ready.status != ArenaStatus.READY) {
-                poolController.releaseArenaSlot(ready = false)
-                return null
-            }
-            val sendRes = ArenaWebBridge.sendPrompt(
-                webView,
-                "Ответь пользователю прямо и понятно без JSON на запрос: ${state.goal}"
-            )
-            if (!sendRes.sent) {
-                poolController.releaseArenaSlot(ready = true)
-                return null
-            }
-            val snap = awaitArenaDone(webView, sendRes.beforeTurnCount)
-            poolController.releaseArenaSlot(ready = true)
-            return snap.answerText.trim().takeIf { it.isNotBlank() && !TaskAgentProtocol.looksLikeRawJson(it) }
-        }
-
         val modelLabel = orchestratorPlaygroundModelLabel(profile)
         val thinkLevel = orchestratorThinkingLevel(profile, state.commanderThinking)
         val sendRes = poolController.mainController.sendPromptToPlayground(
@@ -2278,72 +2604,7 @@ ${snapshot.visibleText.take(2400)}
         onThoughtDelta: (String) -> Unit,
         onStatusNotice: (String?) -> Unit
     ): ReviewDecision {
-        if (profile == TaskEngineProfile.ARENA_CLAUDE_HYDROGEN) {
-            val arenaWebView = poolController.arenaController.internalWebViewOrNull()
-                ?: return ReviewDecision.Complete(buildFallbackSummary(state, snapshot, fallbackSummary))
-            var rateAttempt = 0
-            while (true) {
-                val ready = poolController.ensureArenaReadyForOrchestration(startFresh = false, timeoutMs = 18_000L)
-                if (ready.status == ArenaStatus.CHALLENGE_REQUIRED) {
-                    poolController.releaseArenaSlot(ready = false)
-                    return ReviewDecision.NeedHuman(
-                        "Arena AI запросила проверку Cloudflare. Откройте вкладку «Arena AI», подтвердите проверку и нажмите «Продолжить»."
-                    )
-                }
-                if (ready.status != ArenaStatus.READY) {
-                    poolController.releaseArenaSlot(ready = false)
-                    return ReviewDecision.Complete(buildFallbackSummary(state, snapshot, fallbackSummary))
-                }
-                val sendRes = ArenaWebBridge.sendPrompt(arenaWebView, promptText)
-                if (!sendRes.sent) {
-                    poolController.releaseArenaSlot(ready = true)
-                    return ReviewDecision.Complete(buildFallbackSummary(state, snapshot, fallbackSummary))
-                }
-                val snap = awaitArenaDone(arenaWebView, sendRes.beforeTurnCount)
-                poolController.releaseArenaSlot(ready = true)
-                onStatusNotice(null)
-                if (snap.status == "CHALLENGE_REQUIRED") {
-                    return ReviewDecision.NeedHuman(
-                        "Arena AI запросила проверку Cloudflare. Пройдите её во вкладке «Arena AI» и нажмите «Продолжить»."
-                    )
-                }
-                val rateMsg = listOfNotNull(
-                    snap.errorText,
-                    snap.answerText.takeIf { it.length < 280 && TaskAgentProtocol.isRateLimitError(it) }
-                ).firstOrNull { TaskAgentProtocol.isRateLimitError(it) }
-                if (rateMsg != null && rateAttempt < MAX_RATE_LIMIT_RETRIES) {
-                    rateAttempt++
-                    val waited = runRateLimitCountdown(
-                        seconds = TaskAgentProtocol.parseRateLimitWaitSeconds(rateMsg),
-                        reason = "Лимит Arena AI при проверке — жду",
-                        initialState = stateProvider(),
-                        onStateChange = onStateChange,
-                        onStatusNotice = onStatusNotice
-                    )
-                    onStateChange(waited)
-                    continue
-                }
-                if (snap.errorText != null && snap.answerText.isBlank()) {
-                    return ReviewDecision.Error(snap.errorText)
-                }
-                val review = TaskAgentProtocol.parseCommanderReview(snap.answerText)
-                return when {
-                    review.status == "need_human" -> ReviewDecision.NeedHuman(
-                        review.reason ?: "Требуется ручной вход или подтверждение на сайте."
-                    )
-                    review.status == "continue" -> ReviewDecision.Continue(
-                        review.nextSubgoal?.takeIf { it.isNotBlank() }
-                            ?: "Продолжить выполнение задачи на целевом сайте"
-                    )
-                    else -> ReviewDecision.Complete(
-                        review.finalAnswer?.takeIf { it.isNotBlank() && !TaskAgentProtocol.looksLikeRawJson(it) }
-                            ?: buildFallbackSummary(state, snapshot, fallbackSummary)
-                    )
-                }
-            }
-        }
-
-        // Main Playground review (STANDARD_HYDROGEN_FLASH or LIVE_THINKING_SINGLE)
+        // Main Playground review (4 Hydrogen High in all 3 modes)
         val modelLabel = orchestratorPlaygroundModelLabel(profile)
         val thinkLevel = orchestratorThinkingLevel(profile, state.commanderThinking)
         onStatusNotice("Передаю данные в открытый чат ${orchestratorSlotTag(profile)} (${thinkLevel.label})…")
@@ -2673,65 +2934,57 @@ ${snapshot.visibleText.take(2400)}
         return browserController.hasAttachedWebView()
     }
 
+    private fun resolveApiExecutorModelId(state: TaskAgentState): String =
+        if (state.executorModelId == "claude-haiku-high") {
+            "gemini-4-hydrogen"
+        } else {
+            state.executorModelId
+        }
+
     private fun releaseSlotAfterStep(
-        profile: TaskEngineProfile,
         slot: TaskPoolSlot,
         poolController: TaskPlaygroundPoolController,
         poolResetScope: CoroutineScope
     ) {
-        when {
-            profile == TaskEngineProfile.LIVE_THINKING_SINGLE -> poolController.releaseMainSlot(ready = true)
-            else -> poolController.releaseAndResetLowSlot(slot, poolResetScope)
-        }
+        poolController.releaseAndResetLowSlot(slot, poolResetScope)
     }
 
-    private fun orchestratorLabel(profile: TaskEngineProfile, state: TaskAgentState): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "Main (${state.commanderThinking.label})"
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "3.8 Live Thinking"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "Claude Sonnet 5.5 High (Arena)"
-    }
+    private fun orchestratorLabel(profile: TaskEngineProfile, state: TaskAgentState): String =
+        "4 Hydrogen (${state.commanderThinking.label})"
 
-    private fun orchestratorSlotTag(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "Main"
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "Live"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "Arena"
-    }
+    private fun orchestratorSlotTag(profile: TaskEngineProfile): String = "Main"
 
-    private fun orchestratorPlaygroundModelLabel(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "3.8 Live Thinking"
-        else -> "4 Hydrogen"
-    }
+    private fun orchestratorPlaygroundModelLabel(profile: TaskEngineProfile): String = "4 Hydrogen"
 
     private fun orchestratorThinkingLevel(
         profile: TaskEngineProfile,
         requested: ThinkingLevel
-    ): ThinkingLevel = when (profile) {
-        TaskEngineProfile.LIVE_THINKING_SINGLE ->
-            if (requested == ThinkingLevel.XHIGH) ThinkingLevel.HIGH else requested
-        else -> requested
-    }
+    ): ThinkingLevel = if (requested == ThinkingLevel.XHIGH) ThinkingLevel.XHIGH else ThinkingLevel.HIGH
 
     private fun executorModelDisplay(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "3.8 Flash Med"
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "3.8 Live Thinking"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "4 Hydrogen Med"
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> "Haiku High"
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "3.8 Live Extended"
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> "4 Hydrogen High"
     }
 
     private fun executorPlaygroundModelLabel(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> "3.8 Flash"
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "3.8 Live Thinking"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> "4 Hydrogen"
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> "4 Hydrogen"
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "3.8 Live Thinking"
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> "4 Hydrogen"
     }
 
-    private fun executorThinkingLevel(profile: TaskEngineProfile): ThinkingLevel = when (profile) {
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> ThinkingLevel.HIGH
-        else -> ThinkingLevel.MEDIUM
-    }
+    private fun executorThinkingLevel(profile: TaskEngineProfile): ThinkingLevel = ThinkingLevel.HIGH
 
     private fun executorDefaultSlotTag(profile: TaskEngineProfile): String = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> TaskPoolSlot.LOW_1.label
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> "Live"
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> TaskPoolSlot.LOW_1.label
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> TaskPoolSlot.ARENA.label
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "Live Ex"
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> "Hydrogen-1"
+    }
+
+    private fun executorSlotTag(profile: TaskEngineProfile, slot: TaskPoolSlot): String = when (profile) {
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> TaskPoolSlot.ARENA.label
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> "Live Ex"
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> if (slot == TaskPoolSlot.LOW_2) "Hydrogen-2" else "Hydrogen-1"
     }
 
     private fun shortHost(rawUrl: String): String {

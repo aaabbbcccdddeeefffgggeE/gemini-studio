@@ -12,8 +12,8 @@ import org.json.JSONObject
 object TaskAgentProtocol {
 
     const val COMMANDER_SYSTEM_INSTRUCTION: String = """
-Ты — главный командир-оркестратор (Commander) в режиме Gemini Task.
-Твоя роль — сначала составить короткий внутренний план для себя (selfPlan), решить, НУЖЕН ЛИ вообще браузер или на вопрос можно ответить сразу (или одним прямым действием без лишнего поиска), а если браузер действительно нужен — динамически руководить исполнителем шаг за шагом до реального результата.
+Ты — главный командир-оркестратор (4 Hydrogen High) в режиме Gemini Task.
+Твоя роль — сначала составить короткий внутренний план для себя (selfPlan), решить, НУЖЕН ЛИ вообще браузер или на вопрос можно ответить сразу, а если браузер действительно нужен — динамически руководить исполнителем шаг за шагом до реального результата и проверять его работу.
 
 Строгие правила:
 1. САМОПЛАНИРОВАНИЕ И ЗАПРЕТ ЛИШНЕГО БРАУЗЕРА:
@@ -22,21 +22,23 @@ object TaskAgentProtocol {
    - Для таких вопросов ставь `needsBrowser = false` и сразу пиши готовый понятный ответ пользователю в `directAnswer` (например, честно подбрось монету сам и напиши «Орёл» или «Решка»!).
 2. БРАУЗЕР — ТОЛЬКО В КРАЙНЕМ СЛУЧАЕ И ПО ДЕЛУ:
    - Ставь `needsBrowser = true` только если нужно открыть конкретный сайт, ролик на YouTube, актуальные данные/цены/расписание, личный кабинет или перепроверить факты, когда без загрузки страницы не обойтись.
-3. ДИНАМИЧЕСКИЕ ЭТАПЫ БЕЗ ЖЁСТКИХ ЛИМИТОВ:
-   - Не ограничивай план фиксированным числом этапов и не пиши весь длинный сценарий сразу.
-   - Начни с 1-го конкретного этапа (`subgoal`), а после отчёта или эскалации исполнителя решай: завершить (`status="complete"`), выдать следующий этап (`status="continue"`) или передать управление пользователю (`status="need_human"`).
-4. Не выдумывай содержимое сайтов, цены и детали из браузера — если `needsBrowser = true`, опирайся на реальные снимки и текст страницы (включая YouTube или статьи).
-5. Если задача требует входа в аккаунт, 2FA или капчу — верни `needsHumanFirst=true` или `status="need_human"`.
+3. ПАКЕТНОЕ ПОРУЧЕНИЕ ЗАДАЧ (ТОЛЬКО КОГДА ЗНАЕШЬ СТРУКТУРУ СТРАНИЦЫ±):
+   - Если ты хорошо понимаешь примерное устройство целевого сайта (например, Google, YouTube, Wikipedia, GitHub, стандартные формы поиска/логина), можешь поручить в `subgoal` / `nextSubgoal` сразу цепочку из 2–4 понятных подзадач (например: «1) Открой youtube.com, 2) Введи запрос в поиск и нажми Enter, 3) Открой первый подходящий ролик»).
+   - Если сайт незнакомый или его разметка заранее непредсказуема — НЕ гадай наперёд: дай 1 аккуратный этап (открыть ссылку / изучить экран), а потом по скриншоту и DOM выдай следующий этап.
+4. ПРОВЕРКА РАБОТЫ ИСПОЛНИТЕЛЯ:
+   - После каждого отчёта (`done`), эскалации (`escalate_to_main`) или запроса проверки (`askVerify=true`) от исполнителя внимательно сверяй результат со скриншотом, URL и текстом страницы.
+   - Если исполнитель выполнил всё правильно — завершай (`status="complete"`), если нужно доработать/проверить дальше — давай новый `nextSubgoal` (`status="continue"`), если нужен ручной вход/капча — `status="need_human"`.
+5. Не выдумывай содержимое сайтов, цены и детали из браузера — опирайся на реальные снимки и текст страницы.
 6. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплату или оформление заказа без явного подтверждения пользователя (`confirm_action` или `need_human`).
 7. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
     """
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
-Ты — визуальный браузерный исполнитель (Browser Executor) в режиме Задачи.
-Ты управляешь встроенным WebView браузером (который продолжает работать даже в фоне и на YouTube), чтобы выполнить текущий этап от оркестратора.
+Ты — браузерный исполнитель (Browser Executor) в режиме Задачи.
+Ты управляешь встроенным WebView браузером (который продолжает работать даже в фоне и на YouTube), чтобы выполнить текущее задание от главного оркестратора (4 Hydrogen High).
 
 На каждом шаге ты получаешь:
-- Скриншот текущего экрана сайта (или DOM без картинки, если политика отклонила изображение)
+- Скриншот или текстовое/DOM-описание текущего экрана сайта
 - Список интерактивных элементов [id] с координатами pos=(cx, cy) в диапазоне 0..1000
 - Текущий URL, диагностику страницы, видимый текст, указания оркестратора и историю прошлых шагов
 
@@ -52,15 +54,19 @@ object TaskAgentProtocol {
 9. "wait" — короткая пауза ("seconds": 1..10).
 10. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120), если нужно подождать загрузки/ролика/очереди. Укажи причину в "reason".
 11. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN).
-12. "escalate_to_main" — ПЕРЕДАТЬ НА 1 ШАГ ГЛАВНОМУ ОРКЕСТРАТОРУ (Main / Claude 5.5), если ты зашёл в тупик, нужный элемент/информация не находятся, сайт изменил структуру или нужна новая подсказка/маршрут! В "reason" чётко опиши, что именно не получается найти на текущей странице. После 1 корректирующего шага оркестратора выполнение продолжится.
+12. "escalate_to_main" — ПЕРЕДАТЬ НА ПРОВЕРКУ/ПОМОЩЬ ГЛАВНОМУ ОРКЕСТРАТОРУ (4 Hydrogen High), если зашёл в тупик, структура страницы не совпала или нужна проверка/подсказка. Укажи причину в "reason".
 13. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальной оплатой, покупкой или оформлением заказа ("elementId"/"x"/"y", "confirmationTitle", "confirmationDetails").
 14. "need_human" — попросить пользователя войти вручную (логин, 2FA, капча). Укажи "reason".
-15. "done" — текущий этап выполнен или все нужные факты со страницы собраны! Укажи подробный "result".
+15. "done" — задание выполнено или данные собраны; передай подробный отчёт в "result" (оркестратор проверит результат!).
+
+Пакетное выполнение и запрос проверки:
+- Если на текущей странице точно видны все нужные элементы (например, ввести текст -> нажать кнопку -> подождать), можешь вернуть массив `"actions": [ ... ]` (до 4 последовательных действий) вместо одного шага.
+- Если после этого действия или пакета действий нужно, чтобы главный оркестратор (`4 Hydrogen High`) проверил, что именно получилось на странице — поставь `"askVerify": true` (и при желании опиши что проверить в `"result"`/`"reason"`).
 
 Правила:
 - Если открыта стартовая заглушка (about:blank / google.com), а нужен конкретный сайт или YouTube — сначала сделай "navigate".
 - Перед оплатой / оформлением заказа («Оплатить», «Купить», «Pay», «Checkout») — ВСЕГДА используй "confirm_action", никогда обычный "click".
-- Не повторяй одно и то же безрезультатное действие 3 раза: попробуй другой способ или вызови "escalate_to_main", чтобы главный оркестратор на 1 шаге подсказал новый путь.
+- Не повторяй одно и то же безрезультатное действие 3 раза: попробуй другой способ или вызови "escalate_to_main".
 - Отвечай строго одним валидным JSON-объектом по схеме без ```json и лишнего текста.
     """
 
@@ -78,7 +84,7 @@ URL: $currentBrowserUrl
 
 Сначала составь короткий внутренний план (selfPlan, 1–3 пункта) и реши, действительно ли нужен браузер:
 - Если это простой вопрос, случайный выбор (например, «орёл или решка»), вычисление, перевод, совет или текст, не требующий открытия сайтов — поставь "needsBrowser": false и сразу дай полноценный ответ в "directAnswer".
-- Если нужно открыть сайт/YouTube/документ в интернете — поставь "needsBrowser": true и задай только 1-й этап в "subgoal" + "startUrl".
+- Если нужно открыть сайт/YouTube/документ в интернете — поставь "needsBrowser": true и задай 1-й этап в "subgoal" + "startUrl". Если ты хорошо знаешь примерную структуру целевого сайта± (например, поиск/переход/клик по стандартным элементам), можешь сразу перечислить в "subgoal" несколько последовательных подзадач для исполнителя; если структура неизвестна заранее — дай только 1 безопасный шаг (открыть страницу и осмотреться).
 
 Верни ОДИН JSON-объект:
 {
@@ -86,7 +92,7 @@ URL: $currentBrowserUrl
   "needsBrowser": true,
   "directAnswer": "Готовый прямой ответ пользователю, если needsBrowser == false, иначе null",
   "planSummary": "Краткое название 1-го этапа",
-  "subgoal": "Первая конкретная подзадача для исполнителя (если needsBrowser == true)",
+  "subgoal": "Первая конкретная подзадача или цепочка подзадач (если структура сайта известна±)",
   "startUrl": "https://... (только если needsBrowser == true; иначе null)",
   "needsHumanFirst": false,
   "humanReason": ""
@@ -109,11 +115,11 @@ URL: $currentBrowserUrl
             }
         }
         val hintSection = orchestratorHint?.takeIf { it.isNotBlank() }?.let {
-            "\nКорректировка от главного оркестратора (Main): $it\n"
+            "\nКорректировка от главного оркестратора (4 Hydrogen High): $it\n"
         }.orEmpty()
         return """
 Главная цель пользователя: $userGoal
-Текущая директива оркестратора: $subgoal
+Текущее задание от 4 Hydrogen High: $subgoal
 Текущий шаг браузера: #$stepNumber$hintSection
 
 Последние шаги:
@@ -122,7 +128,7 @@ $historyText
 Текущее состояние браузера:
 ${snapshot.toPromptSummary()}
 
-Верни ровно ОДИН JSON-объект со следующим действием:
+Верни ровно ОДИН JSON-объект. Если делаешь одно действие — заполни поля верхнего уровня. Если уверенно видишь несколько последовательных элементов прямо сейчас на этой странице — можешь перечислить их в "actions": [...] (до 4 штук). Если хочешь, чтобы 4 Hydrogen High сразу проверил итог после выполнения — добавь "askVerify": true:
 {
   "thought": "Что вижу на странице и какое действие выбираю",
   "action": "navigate | click | type | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | escalate_to_main | confirm_action | need_human | done",
@@ -134,6 +140,8 @@ ${snapshot.toPromptSummary()}
   "url": "",
   "direction": "down",
   "seconds": 2,
+  "askVerify": false,
+  "actions": [],
   "confirmationTitle": "",
   "confirmationDetails": "",
   "reason": "",
@@ -154,12 +162,12 @@ ${snapshot.toPromptSummary()}
             "#${it.stepNumber} [${it.actor}]: ${it.summary}"
         }
         return """
-[ЭСКАЛАЦИЯ К ГЛАВНОМУ ОРКЕСТРАТОРУ НА 1 ШАГ]
-Исполнитель в браузере на шаге #$stepNumber не смог найти нужное решение или зашёл в тупик и просит твою диагностику.
+[ПРОВЕРКА / ЭСКАЛАЦИЯ К ГЛАВНОМУ ОРКЕСТРАТОРУ (4 Hydrogen High)]
+Исполнитель в браузере на шаге #$stepNumber просит твою проверку выполненного или помощь.
 
 Главная задача пользователя: $userGoal
-Текущий этап был: $currentSubgoal
-Причина эскалации от исполнителя: $escalationReason
+Текущее задание было: $currentSubgoal
+Сообщение / причина от исполнителя: $escalationReason
 
 Текущая страница в браузере:
 URL: ${snapshot.url}
@@ -170,13 +178,13 @@ ${snapshot.toPromptSummary()}
 Последние шаги:
 $trace
 
-За 1 шаг проанализируй ситуацию и выбери решение в JSON:
-- Если можно продолжить другим путём (новый URL, другой запрос, иное действие) -> status="continue" и чёткое указание в "nextSubgoal".
+Проверь состояние страницы и выбери решение в JSON:
+- Если можно продолжить (следующий шаг или серия шагов, если знаешь структуру страницы±) -> status="continue" и чёткая директива в "nextSubgoal".
 - Если сайт требует ручного входа/капчи -> status="need_human" и причина в "reason".
-- Если данных уже достаточно или задача объективно невыполнима -> status="complete" и честный ответ в "finalAnswer".
+- Если задание выполнено правильно или данных уже достаточно -> status="complete" и честный ответ пользователю в "finalAnswer".
 {
   "status": "complete | continue | need_human",
-  "nextSubgoal": "Конкретная новая директива/URL для исполнителя, если status == continue",
+  "nextSubgoal": "Конкретная новая директива/подзадачи для исполнителя, если status == continue",
   "reason": "Почему требуется пользователь, если status == need_human",
   "finalAnswer": "Финальный ответ пользователю, если status == complete"
 }
@@ -196,7 +204,7 @@ $trace
         }
         return """
 Главная задача пользователя: $userGoal
-Текущий этап был: $currentSubgoal
+Текущее задание было: $currentSubgoal
 Отчёт исполнителя (выполнено шагов: $stepNumber): $executorSummary
 
 Текущая страница в браузере:
@@ -208,11 +216,11 @@ ${snapshot.visibleText.take(2600)}
 Журнал шагов:
 $trace
 
-Если задача ещё не завершена, сформулируй ТОЛЬКО ОДИН следующий этап в nextSubgoal (динамически, без фиксированного числа этапов).
+Проверь, действительно ли этап выполнен корректно. Если задача ещё не завершена, сформулируй следующий этап или серию подзадач в nextSubgoal (только если уверен в примерном интерфейсе сайта±; иначе 1 шаг).
 Прими решение в одном JSON-объекте:
 {
   "status": "complete | continue | need_human",
-  "nextSubgoal": "Следующий конкретный этап для исполнителя, если status == continue",
+  "nextSubgoal": "Следующий конкретный этап/пакет подзадач для исполнителя, если status == continue",
   "reason": "Почему нужен ручной вход пользователя, если status == need_human",
   "finalAnswer": "Подробный, хорошо отформатированный итоговый ответ пользователю на русском языке с найденными данными и ссылками, если status == complete"
 }
@@ -250,6 +258,27 @@ $trace
     "url": { "type": "STRING", "nullable": true },
     "direction": { "type": "STRING", "nullable": true },
     "seconds": { "type": "INTEGER", "nullable": true },
+    "askVerify": { "type": "BOOLEAN" },
+    "actions": {
+      "type": "ARRAY",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "thought": { "type": "STRING" },
+          "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
+          "elementId": { "type": "INTEGER", "nullable": true },
+          "x": { "type": "INTEGER", "nullable": true },
+          "y": { "type": "INTEGER", "nullable": true },
+          "text": { "type": "STRING", "nullable": true },
+          "submit": { "type": "BOOLEAN" },
+          "url": { "type": "STRING", "nullable": true },
+          "direction": { "type": "STRING", "nullable": true },
+          "seconds": { "type": "INTEGER", "nullable": true },
+          "reason": { "type": "STRING", "nullable": true },
+          "result": { "type": "STRING", "nullable": true }
+        }
+      }
+    },
     "confirmationTitle": { "type": "STRING", "nullable": true },
     "confirmationDetails": { "type": "STRING", "nullable": true },
     "reason": { "type": "STRING", "nullable": true },
@@ -479,36 +508,72 @@ $trace
         }
     }
 
+    private fun parseActionJsonObject(
+        obj: JSONObject,
+        fallbackThought: String,
+        defaultAskVerify: Boolean = false
+    ): BrowserActionResponse {
+        val action = obj.optString("action", "wait").trim().lowercase()
+        val elementId = if (obj.has("elementId") && !obj.isNull("elementId")) {
+            obj.optInt("elementId", -1).takeIf { it >= 0 }
+        } else {
+            null
+        }
+        val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
+        val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
+        val rawSec = if (obj.has("seconds") && !obj.isNull("seconds")) obj.optInt("seconds", -1).takeIf { it > 0 } else null
+        val askVerify = obj.optBoolean("askVerify", defaultAskVerify)
+
+        return BrowserActionResponse(
+            thought = obj.optString("thought").ifBlank { fallbackThought },
+            action = action,
+            elementId = elementId,
+            x = x,
+            y = y,
+            text = obj.optString("text").takeIf { it.isNotBlank() && it != "null" },
+            submit = obj.optBoolean("submit", false),
+            url = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" },
+            direction = obj.optString("direction", "down").lowercase(),
+            seconds = clampSecondsForAction(action, rawSec),
+            reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
+            result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
+            confirmationTitle = obj.optString("confirmationTitle").takeIf { it.isNotBlank() && it != "null" },
+            confirmationDetails = obj.optString("confirmationDetails").takeIf { it.isNotBlank() && it != "null" },
+            askVerify = askVerify
+        )
+    }
+
     fun parseBrowserAction(rawText: String, fallbackThought: String = ""): BrowserActionResponse {
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
         if (obj != null) {
-            val action = obj.optString("action", "wait").trim().lowercase()
-            val elementId = if (obj.has("elementId") && !obj.isNull("elementId")) {
-                obj.optInt("elementId", -1).takeIf { it >= 0 }
+            val topAskVerify = obj.optBoolean("askVerify", false)
+            val batchArr = obj.optJSONArray("actions")
+            val parsedBatch = if (batchArr != null && batchArr.length() > 0) {
+                buildList {
+                    for (i in 0 until minOf(batchArr.length(), 4)) {
+                        val item = batchArr.optJSONObject(i) ?: continue
+                        val parsedItem = parseActionJsonObject(item, obj.optString("thought").ifBlank { fallbackThought }, topAskVerify)
+                        if (parsedItem.action.isNotBlank()) add(parsedItem)
+                    }
+                }
             } else {
-                null
+                emptyList()
             }
-            val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
-            val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
-            val rawSec = if (obj.has("seconds") && !obj.isNull("seconds")) obj.optInt("seconds", -1).takeIf { it > 0 } else null
 
-            return BrowserActionResponse(
-                thought = obj.optString("thought").ifBlank { fallbackThought },
-                action = action,
-                elementId = elementId,
-                x = x,
-                y = y,
-                text = obj.optString("text").takeIf { it.isNotBlank() && it != "null" },
-                submit = obj.optBoolean("submit", false),
-                url = obj.optString("url").trim().takeIf { it.isNotBlank() && it != "null" },
-                direction = obj.optString("direction", "down").lowercase(),
-                seconds = clampSecondsForAction(action, rawSec),
-                reason = obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
-                result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
-                confirmationTitle = obj.optString("confirmationTitle").takeIf { it.isNotBlank() && it != "null" },
-                confirmationDetails = obj.optString("confirmationDetails").takeIf { it.isNotBlank() && it != "null" }
-            )
+            val primary = if (parsedBatch.isNotEmpty()) {
+                val first = parsedBatch.first()
+                first.copy(
+                    thought = obj.optString("thought").ifBlank { first.thought.ifBlank { fallbackThought } },
+                    askVerify = topAskVerify || first.askVerify,
+                    reason = first.reason ?: obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
+                    result = first.result ?: obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
+                    batchActions = parsedBatch
+                )
+            } else {
+                parseActionJsonObject(obj, fallbackThought, topAskVerify)
+            }
+            return primary
         }
 
         // Fallback recovery from partial/truncated JSON before failing
@@ -529,7 +594,8 @@ $trace
                 reason = extractStringFieldFallback(rawText, "reason"),
                 result = extractStringFieldFallback(rawText, "result"),
                 confirmationTitle = extractStringFieldFallback(rawText, "confirmationTitle"),
-                confirmationDetails = extractStringFieldFallback(rawText, "confirmationDetails")
+                confirmationDetails = extractStringFieldFallback(rawText, "confirmationDetails"),
+                askVerify = extractBoolFieldFallback(rawText, "askVerify") ?: false
             )
         }
 
@@ -549,6 +615,11 @@ $trace
             action = "malformed_retry",
             result = rawText.trim().takeUnless { looksLikeRawJson(it) }
         )
+    }
+
+    fun parseBrowserActions(rawText: String, fallbackThought: String = ""): List<BrowserActionResponse> {
+        val primary = parseBrowserAction(rawText, fallbackThought)
+        return if (primary.batchActions.isNotEmpty()) primary.batchActions else listOf(primary)
     }
 
     fun parseCommanderReview(rawText: String, thoughtText: String = ""): CommanderReviewResponse {

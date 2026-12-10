@@ -201,7 +201,7 @@ fun GeminiChatScreen(
     taskModeEnabled: Boolean = false,
     taskAgentState: TaskAgentState = TaskAgentState(),
     taskPoolState: TaskPoolState = taskAgentState.poolState,
-    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     keepTabsAliveScreenOff: Boolean = false,
     onToggleTaskMode: (Boolean) -> Unit = {},
     onSelectTaskEngineProfile: (TaskEngineProfile) -> Unit = {},
@@ -842,9 +842,9 @@ fun GeminiChatScreen(
                             ) {
                                 TaskEngineProfile.entries.forEach { profile ->
                                     val desc = when (profile) {
-                                        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> stringResource(R.string.task_engine_standard_desc)
-                                        TaskEngineProfile.LIVE_THINKING_SINGLE -> stringResource(R.string.task_engine_live_desc)
-                                        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> stringResource(R.string.task_engine_arena_desc)
+                                        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> stringResource(R.string.task_engine_arena_desc)
+                                        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> stringResource(R.string.task_engine_live_desc)
+                                        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> stringResource(R.string.task_engine_standard_desc)
                                     }
                                     DropdownMenuItem(
                                         text = {

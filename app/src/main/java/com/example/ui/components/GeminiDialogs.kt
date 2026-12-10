@@ -329,7 +329,7 @@ fun GeminiSettingsDialog(
     structuredOutputEnabled: Boolean = false,
     structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
     showTaskModeExperimental: Boolean = false,
-    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    taskEngineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     keepTabsAliveScreenOff: Boolean = false,
     onSaveInstruction: (String) -> Unit,
     onSelectVideoProcessingMode: (VideoProcessingMode) -> Unit,
@@ -596,9 +596,9 @@ fun GeminiSettingsDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         TaskEngineProfile.entries.forEach { profile ->
                             val desc = when (profile) {
-                                TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> stringResource(R.string.task_engine_standard_desc)
-                                TaskEngineProfile.LIVE_THINKING_SINGLE -> stringResource(R.string.task_engine_live_desc)
-                                TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> stringResource(R.string.task_engine_arena_desc)
+                                TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> stringResource(R.string.task_engine_arena_desc)
+                                TaskEngineProfile.HYDROGEN_LIVE_THINKING -> stringResource(R.string.task_engine_live_desc)
+                                TaskEngineProfile.HYDROGEN_HIGH_SOLO -> stringResource(R.string.task_engine_standard_desc)
                             }
                             SettingsRadioOptionCard(
                                 title = profile.label,

@@ -887,30 +887,31 @@ class ExampleRobolectricTest {
         val vm = StudioViewModel(app)
 
         val defaults = vm.uiState.value.taskAgentState
+        assertEquals(TaskEngineProfile.HYDROGEN_ARENA_HAIKU, defaults.engineProfile)
         assertEquals("gemini-4-hydrogen", defaults.commanderModelId)
         assertEquals(ThinkingLevel.HIGH, defaults.commanderThinking)
-        assertEquals("gemini-3.8-flash", defaults.executorModelId)
-        assertEquals(ThinkingLevel.MEDIUM, defaults.executorThinking)
-        assertEquals("Flash-1", TaskPoolSlot.LOW_1.label)
-        assertEquals("Flash-2", TaskPoolSlot.LOW_2.label)
+        assertEquals("claude-haiku-high", defaults.executorModelId)
+        assertEquals(ThinkingLevel.HIGH, defaults.executorThinking)
+        assertEquals("Slot-1", TaskPoolSlot.LOW_1.label)
+        assertEquals("Slot-2", TaskPoolSlot.LOW_2.label)
         assertEquals(TaskAgentPhase.IDLE, defaults.phase)
         assertFalse(defaults.isBrowserVisible)
 
         vm.setThinkingLevel(ThinkingLevel.LOW)
-        assertEquals(ThinkingLevel.LOW, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.commanderThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.executorThinking)
 
         vm.setThinkingLevel(ThinkingLevel.MEDIUM)
-        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.commanderThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.executorThinking)
 
         vm.setThinkingLevel(ThinkingLevel.XHIGH)
         assertEquals(ThinkingLevel.XHIGH, vm.uiState.value.taskAgentState.commanderThinking)
-        assertEquals(ThinkingLevel.MEDIUM, vm.uiState.value.taskAgentState.executorThinking)
+        assertEquals(ThinkingLevel.HIGH, vm.uiState.value.taskAgentState.executorThinking)
 
-        // Direct API fallback also uses Commander XHigh and Executor Medium (3.8 Flash)
+        // Direct API fallback also enforces Hydrogen High (or XHigh) + High executor
         assertEquals(
-            ThinkingLevel.XHIGH to ThinkingLevel.MEDIUM,
+            ThinkingLevel.XHIGH to ThinkingLevel.HIGH,
             vm.resolveTaskThinkingLevels(ThinkingLevel.XHIGH, usePlayground = false)
         )
 
@@ -1683,39 +1684,79 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `taskPoolState and viewModel handle all three TaskEngineProfiles and keepTabsAliveScreenOff`() {
+    fun `taskPoolState and viewModel handle all three reworked TaskEngineProfiles and batch askVerify`() {
+        assertEquals(
+            listOf(
+                TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
+                TaskEngineProfile.HYDROGEN_LIVE_THINKING,
+                TaskEngineProfile.HYDROGEN_HIGH_SOLO
+            ),
+            TaskEngineProfile.entries
+        )
+        assertEquals(TaskEngineProfile.HYDROGEN_ARENA_HAIKU, TaskEngineProfile.fromId(null))
+        assertEquals(TaskEngineProfile.HYDROGEN_ARENA_HAIKU, TaskEngineProfile.fromId("arena_claude_hydrogen"))
+        assertEquals(TaskEngineProfile.HYDROGEN_LIVE_THINKING, TaskEngineProfile.fromId("live_thinking_single"))
+        assertEquals(TaskEngineProfile.HYDROGEN_HIGH_SOLO, TaskEngineProfile.fromId("standard_hydrogen_flash"))
+
         val pool = TaskPoolState(
             mainStatus = PoolSlotStatus.READY,
             low1Status = PoolSlotStatus.READY,
             low2Status = PoolSlotStatus.UNINITIALIZED,
             arenaStatus = PoolSlotStatus.LOGIN_REQUIRED
         )
-        assertEquals(2, pool.readyCountFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
-        assertEquals(3, pool.totalCountFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
-        assertFalse(pool.needsLoginFor(TaskEngineProfile.STANDARD_HYDROGEN_FLASH))
+        // Mode 1: Main + Arena (total 2)
+        assertEquals(1, pool.readyCountFor(TaskEngineProfile.HYDROGEN_ARENA_HAIKU))
+        assertEquals(2, pool.totalCountFor(TaskEngineProfile.HYDROGEN_ARENA_HAIKU))
+        assertTrue(pool.needsLoginFor(TaskEngineProfile.HYDROGEN_ARENA_HAIKU))
 
-        assertEquals(1, pool.readyCountFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
-        assertEquals(1, pool.totalCountFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
-        assertFalse(pool.needsLoginFor(TaskEngineProfile.LIVE_THINKING_SINGLE))
+        // Mode 2: Main + Low-1 (total 2)
+        assertEquals(2, pool.readyCountFor(TaskEngineProfile.HYDROGEN_LIVE_THINKING))
+        assertEquals(2, pool.totalCountFor(TaskEngineProfile.HYDROGEN_LIVE_THINKING))
+        assertFalse(pool.needsLoginFor(TaskEngineProfile.HYDROGEN_LIVE_THINKING))
 
-        assertEquals(1, pool.readyCountFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
-        assertEquals(2, pool.totalCountFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
-        assertTrue(pool.needsLoginFor(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN))
+        // Mode 3: Main + Low-1 + Low-2 (total 3)
+        assertEquals(2, pool.readyCountFor(TaskEngineProfile.HYDROGEN_HIGH_SOLO))
+        assertEquals(3, pool.totalCountFor(TaskEngineProfile.HYDROGEN_HIGH_SOLO))
+        assertFalse(pool.needsLoginFor(TaskEngineProfile.HYDROGEN_HIGH_SOLO))
 
         val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         val vm = StudioViewModel(app)
-        vm.setTaskEngineProfile(TaskEngineProfile.LIVE_THINKING_SINGLE)
-        assertEquals(TaskEngineProfile.LIVE_THINKING_SINGLE, vm.uiState.value.preferences.taskEngineProfile)
-        assertEquals(TaskEngineProfile.LIVE_THINKING_SINGLE, vm.uiState.value.taskAgentState.engineProfile)
+        assertEquals(TaskEngineProfile.HYDROGEN_ARENA_HAIKU, vm.uiState.value.preferences.taskEngineProfile)
 
-        vm.setTaskEngineProfile(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN)
-        assertEquals(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN, vm.uiState.value.preferences.taskEngineProfile)
-        assertEquals(TaskEngineProfile.ARENA_CLAUDE_HYDROGEN, vm.uiState.value.taskAgentState.engineProfile)
+        vm.setTaskEngineProfile(TaskEngineProfile.HYDROGEN_LIVE_THINKING)
+        assertEquals(TaskEngineProfile.HYDROGEN_LIVE_THINKING, vm.uiState.value.preferences.taskEngineProfile)
+        assertEquals("gemini-4-hydrogen", vm.uiState.value.taskAgentState.commanderModelId)
+        assertEquals("gemini-3.8-live-extended-thinking", vm.uiState.value.taskAgentState.executorModelId)
+
+        vm.setTaskEngineProfile(TaskEngineProfile.HYDROGEN_HIGH_SOLO)
+        assertEquals(TaskEngineProfile.HYDROGEN_HIGH_SOLO, vm.uiState.value.preferences.taskEngineProfile)
+        assertEquals("gemini-4-hydrogen", vm.uiState.value.taskAgentState.commanderModelId)
+        assertEquals("gemini-4-hydrogen", vm.uiState.value.taskAgentState.executorModelId)
 
         vm.setKeepTabsAliveScreenOff(true)
         assertTrue(vm.uiState.value.preferences.keepTabsAliveScreenOff)
         vm.setKeepTabsAliveScreenOff(false)
         assertFalse(vm.uiState.value.preferences.keepTabsAliveScreenOff)
+
+        // Multi-action batch parsing with askVerify=true
+        val batchJson = """
+            {
+              "thought": "Ввожу запрос и нажимаю поиск, затем прошу Hydrogen проверить",
+              "action": "type",
+              "askVerify": true,
+              "actions": [
+                {"thought": "Ввожу запрос", "action": "type", "elementId": 4, "text": "kotlin", "submit": false},
+                {"thought": "Нажимаю кнопку поиска", "action": "click", "elementId": 5}
+              ],
+              "result": "Поиск выполнен, проверь результаты"
+            }
+        """.trimIndent()
+        val primary = TaskAgentProtocol.parseBrowserAction(batchJson)
+        assertTrue(primary.askVerify)
+        assertEquals(2, primary.batchActions.size)
+        assertEquals("type", primary.batchActions[0].action)
+        assertEquals("click", primary.batchActions[1].action)
+        assertEquals(5, primary.batchActions[1].elementId)
     }
 
     @Test

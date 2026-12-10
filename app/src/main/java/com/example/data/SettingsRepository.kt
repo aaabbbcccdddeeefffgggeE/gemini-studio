@@ -43,7 +43,7 @@ data class StudioPreferences(
     val structuredOutputEnabled: Boolean = false,
     val structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
     val showTaskModeExperimental: Boolean = true,
-    val taskEngineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    val taskEngineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     val keepTabsAliveScreenOff: Boolean = false
 )
 

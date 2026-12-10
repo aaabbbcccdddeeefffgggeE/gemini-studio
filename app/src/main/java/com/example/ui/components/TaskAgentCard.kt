@@ -85,7 +85,7 @@ import kotlinx.coroutines.withContext
 fun TaskPoolStatusBanner(
     poolState: TaskPoolState,
     commanderThinkingLabel: String,
-    engineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    engineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     onOpenWebLogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -123,7 +123,7 @@ fun TaskPoolStatusBanner(
             ) {
                 Text(
                     text = when {
-                        needsLogin && engineProfile == TaskEngineProfile.ARENA_CLAUDE_HYDROGEN ->
+                        needsLogin && engineProfile == TaskEngineProfile.HYDROGEN_ARENA_HAIKU ->
                             stringResource(R.string.task_pool_arena_login_needed)
                         needsLogin -> stringResource(R.string.task_pool_login_needed)
                         readyCount < totalCount -> stringResource(R.string.task_pool_warming, readyCount, totalCount)
@@ -162,40 +162,45 @@ fun TaskPoolStatusBanner(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 when (engineProfile) {
-                    TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+                    TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> {
+                        PoolSlotDotChip(
+                            label = "Main · 4 Hydrogen High",
+                            status = poolState.mainStatus,
+                            isActiveSlot = true
+                        )
+                        PoolSlotDotChip(
+                            label = "Arena · Haiku High",
+                            status = poolState.arenaStatus,
+                            isActiveSlot = true
+                        )
+                    }
+                    TaskEngineProfile.HYDROGEN_LIVE_THINKING -> {
                         PoolSlotDotChip(
                             label = "Main · $commanderThinkingLabel",
                             status = poolState.mainStatus,
                             isActiveSlot = false
                         )
                         PoolSlotDotChip(
-                            label = TaskPoolSlot.LOW_1.label,
+                            label = "Live · 3.8 Ext",
                             status = poolState.low1Status,
                             isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
                         )
-                        PoolSlotDotChip(
-                            label = TaskPoolSlot.LOW_2.label,
-                            status = poolState.low2Status,
-                            isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
-                        )
                     }
-                    TaskEngineProfile.LIVE_THINKING_SINGLE -> {
+                    TaskEngineProfile.HYDROGEN_HIGH_SOLO -> {
                         PoolSlotDotChip(
-                            label = "Live · $commanderThinkingLabel",
+                            label = "Main · $commanderThinkingLabel",
                             status = poolState.mainStatus,
-                            isActiveSlot = true
-                        )
-                    }
-                    TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
-                        PoolSlotDotChip(
-                            label = "Arena · 5.5 High",
-                            status = poolState.arenaStatus,
-                            isActiveSlot = true
+                            isActiveSlot = false
                         )
                         PoolSlotDotChip(
                             label = "Hydrogen-1",
                             status = poolState.low1Status,
                             isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_1
+                        )
+                        PoolSlotDotChip(
+                            label = "Hydrogen-2",
+                            status = poolState.low2Status,
+                            isActiveSlot = poolState.activeLowSlot == TaskPoolSlot.LOW_2
                         )
                     }
                 }
@@ -956,7 +961,7 @@ private fun TaskPlanStagesTimeline(
     stages: List<TaskPlanStage>,
     currentSubgoal: String,
     isCompleted: Boolean,
-    profileBadge: String = TaskEngineProfile.STANDARD_HYDROGEN_FLASH.badge,
+    profileBadge: String = TaskEngineProfile.HYDROGEN_ARENA_HAIKU.badge,
     modifier: Modifier = Modifier
 ) {
     Surface(

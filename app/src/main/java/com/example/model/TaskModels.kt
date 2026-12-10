@@ -17,40 +17,44 @@ enum class TaskEngineProfile(
     val label: String,
     val badge: String,
     val usesSingleWindow: Boolean,
-    val usesArenaOrchestrator: Boolean
+    val usesArenaExecutor: Boolean
 ) {
-    STANDARD_HYDROGEN_FLASH(
-        id = "standard_hydrogen_flash",
-        label = "4 Hydrogen + 2× 3.8 Flash",
-        badge = "Flash · Med",
+    HYDROGEN_ARENA_HAIKU(
+        id = "hydrogen_arena_haiku",
+        label = "1. Hydrogen High + Haiku High",
+        badge = "1 · Haiku High",
         usesSingleWindow = false,
-        usesArenaOrchestrator = false
+        usesArenaExecutor = true
     ),
-    LIVE_THINKING_SINGLE(
-        id = "live_thinking_single",
-        label = "3.8 Live Thinking (1 окно)",
-        badge = "1 окно · Live",
-        usesSingleWindow = true,
-        usesArenaOrchestrator = false
-    ),
-    ARENA_CLAUDE_HYDROGEN(
-        id = "arena_claude_hydrogen",
-        label = "Claude Sonnet 5.5 High (Arena) + Hydrogen",
-        badge = "Arena · 5.5 High",
+    HYDROGEN_LIVE_THINKING(
+        id = "hydrogen_live_thinking",
+        label = "2. Hydrogen High + 3.8 Live",
+        badge = "2 · Live Ex",
         usesSingleWindow = false,
-        usesArenaOrchestrator = true
+        usesArenaExecutor = false
+    ),
+    HYDROGEN_HIGH_SOLO(
+        id = "hydrogen_high_solo",
+        label = "3. Hydrogen High (всё сам)",
+        badge = "3 · Hydrogen High",
+        usesSingleWindow = false,
+        usesArenaExecutor = false
     );
 
     companion object {
-        fun fromId(id: String?): TaskEngineProfile =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: STANDARD_HYDROGEN_FLASH
+        fun fromId(id: String?): TaskEngineProfile = when (id?.trim()?.lowercase()) {
+            "hydrogen_arena_haiku", "arena_claude_hydrogen" -> HYDROGEN_ARENA_HAIKU
+            "hydrogen_live_thinking", "live_thinking_single" -> HYDROGEN_LIVE_THINKING
+            "hydrogen_high_solo", "standard_hydrogen_flash" -> HYDROGEN_HIGH_SOLO
+            else -> HYDROGEN_ARENA_HAIKU
+        }
     }
 }
 
 enum class TaskPoolSlot(val label: String) {
     MAIN("Main"),
-    LOW_1("Flash-1"),
-    LOW_2("Flash-2"),
+    LOW_1("Slot-1"),
+    LOW_2("Slot-2"),
     ARENA("Arena");
 
     fun otherLow(): TaskPoolSlot = if (this == LOW_1) LOW_2 else LOW_1
@@ -91,18 +95,18 @@ data class TaskPoolState(
             .count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
 
     fun readyCountFor(profile: TaskEngineProfile): Int = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH ->
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU ->
+            listOf(mainStatus, arenaStatus).count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING ->
+            listOf(mainStatus, low1Status).count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO ->
             listOf(mainStatus, low1Status, low2Status).count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
-        TaskEngineProfile.LIVE_THINKING_SINGLE ->
-            if (mainStatus == PoolSlotStatus.READY || mainStatus == PoolSlotStatus.BUSY) 1 else 0
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN ->
-            listOf(arenaStatus, low1Status).count { it == PoolSlotStatus.READY || it == PoolSlotStatus.BUSY }
     }
 
     fun totalCountFor(profile: TaskEngineProfile): Int = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> 3
-        TaskEngineProfile.LIVE_THINKING_SINGLE -> 1
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> 2
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> 2
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING -> 2
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO -> 3
     }
 
     val needsLogin: Boolean
@@ -112,15 +116,16 @@ data class TaskPoolState(
             arenaStatus == PoolSlotStatus.LOGIN_REQUIRED
 
     fun needsLoginFor(profile: TaskEngineProfile): Boolean = when (profile) {
-        TaskEngineProfile.STANDARD_HYDROGEN_FLASH ->
+        TaskEngineProfile.HYDROGEN_ARENA_HAIKU ->
+            mainStatus == PoolSlotStatus.LOGIN_REQUIRED ||
+                arenaStatus == PoolSlotStatus.LOGIN_REQUIRED
+        TaskEngineProfile.HYDROGEN_LIVE_THINKING ->
+            mainStatus == PoolSlotStatus.LOGIN_REQUIRED ||
+                low1Status == PoolSlotStatus.LOGIN_REQUIRED
+        TaskEngineProfile.HYDROGEN_HIGH_SOLO ->
             mainStatus == PoolSlotStatus.LOGIN_REQUIRED ||
                 low1Status == PoolSlotStatus.LOGIN_REQUIRED ||
                 low2Status == PoolSlotStatus.LOGIN_REQUIRED
-        TaskEngineProfile.LIVE_THINKING_SINGLE ->
-            mainStatus == PoolSlotStatus.LOGIN_REQUIRED
-        TaskEngineProfile.ARENA_CLAUDE_HYDROGEN ->
-            arenaStatus == PoolSlotStatus.LOGIN_REQUIRED ||
-                low1Status == PoolSlotStatus.LOGIN_REQUIRED
     }
 
     val isMainReady: Boolean
@@ -169,11 +174,11 @@ data class PendingCriticalAction(
 data class TaskAgentState(
     val phase: TaskAgentPhase = TaskAgentPhase.IDLE,
     val goal: String = "",
-    val engineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    val engineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     val commanderModelId: String = "gemini-4-hydrogen",
     val commanderThinking: ThinkingLevel = ThinkingLevel.HIGH,
-    val executorModelId: String = "gemini-3.8-flash",
-    val executorThinking: ThinkingLevel = ThinkingLevel.MEDIUM,
+    val executorModelId: String = "claude-haiku-high",
+    val executorThinking: ThinkingLevel = ThinkingLevel.HIGH,
     val planSummary: String = "",
     val selfPlanLines: List<String> = emptyList(),
     val needsBrowser: Boolean = true,
@@ -298,7 +303,9 @@ data class BrowserActionResponse(
     val reason: String? = null,
     val result: String? = null,
     val confirmationTitle: String? = null,
-    val confirmationDetails: String? = null
+    val confirmationDetails: String? = null,
+    val askVerify: Boolean = false,
+    val batchActions: List<BrowserActionResponse> = emptyList()
 )
 
 data class CommanderReviewResponse(

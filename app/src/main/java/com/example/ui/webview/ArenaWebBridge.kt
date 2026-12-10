@@ -42,8 +42,8 @@ data class ArenaPollSnapshot(
 
 /**
  * Automates https://arena.ai/?mode=direct in a background WebView slot,
- * selecting Claude Sonnet 5.5 (and High reasoning effort when available) as
- * the orchestrator for Task Mode.
+ * selecting Claude Haiku (Sonnet 5.5 Haiku / Haiku High and High reasoning effort
+ * when available) as the browser executor for Mode 1.
  */
 object ArenaWebBridge {
 
@@ -79,7 +79,7 @@ object ArenaWebBridge {
         }
     }
 
-    suspend fun ensureDirectClaudeSonnet55High(webView: WebView): String {
+    suspend fun ensureDirectClaudeHaikuHigh(webView: WebView): String {
         val initialCheck = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
@@ -107,7 +107,7 @@ object ArenaWebBridge {
                     for (var t = 0; t < thinkBtns.length; t++) {
                         var tb = thinkBtns[t];
                         var tt = ((tb.innerText || tb.textContent || '') + ' ' + (tb.getAttribute('aria-label') || '')).trim().toLowerCase();
-                        if ((tt === 'high' || tt.indexOf('thinking: high') !== -1 || tt.indexOf('reasoning: high') !== -1) &&
+                        if ((tt === 'high' || tt.indexOf('thinking: high') !== -1 || tt.indexOf('reasoning: high') !== -1 || tt.indexOf('effort: high') !== -1) &&
                             tb.getAttribute('aria-pressed') !== 'true' && tb.getAttribute('aria-checked') !== 'true') {
                             try { tb.click(); } catch (e) {}
                         }
@@ -125,7 +125,7 @@ object ArenaWebBridge {
                         if (rect.width < 40 || rect.height < 16) continue;
                         var label = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim();
                         var low = label.toLowerCase();
-                        if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1 && low.indexOf('5.5') !== -1) {
+                        if (low.indexOf('haiku') !== -1) {
                             return 'ALREADY:' + label;
                         }
                         if (tr.getAttribute('role') === 'combobox' ||
@@ -151,7 +151,7 @@ object ArenaWebBridge {
 
         delay(320L)
 
-        // Type filter query if dropdown has search input, then click Claude Sonnet 5.5 (preferring High/thinking)
+        // Type filter query if dropdown has search input, then click Claude Haiku (preferring 5.5/4.5 + High/thinking)
         val filtered = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
@@ -164,7 +164,7 @@ object ArenaWebBridge {
                         var r = inp.getBoundingClientRect();
                         if (r.width > 30 && r.height > 12) {
                             var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                            if (setter) setter.call(inp, 'sonnet 5.5'); else inp.value = 'sonnet 5.5';
+                            if (setter) setter.call(inp, 'haiku'); else inp.value = 'haiku';
                             inp.dispatchEvent(new Event('input', { bubbles: true }));
                             return 'TYPED';
                         }
@@ -174,7 +174,7 @@ object ArenaWebBridge {
                 """.trimIndent()
             )?.trim('"').orEmpty()
         }
-        if (filtered == "TYPED") delay(220L)
+        if (filtered == "TYPED") delay(240L)
 
         val picked = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
@@ -193,13 +193,17 @@ object ArenaWebBridge {
                         if (!txt || txt.length > 120) continue;
                         var low = txt.toLowerCase();
                         var score = 0;
-                        if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1 && low.indexOf('5.5') !== -1) {
+                        if (low.indexOf('haiku') !== -1) {
                             score = 100;
+                            if (low.indexOf('claude') !== -1) score += 20;
+                            if (low.indexOf('5.5') !== -1) score += 30;
+                            else if (low.indexOf('4.5') !== -1) score += 22;
                             if (low.indexOf('high') !== -1) score += 25;
-                            if (low.indexOf('thinking') !== -1) score += 15;
+                            if (low.indexOf('thinking') !== -1 || low.indexOf('reasoning') !== -1) score += 15;
+                        } else if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1 && low.indexOf('5.5') !== -1) {
+                            score = 65;
+                            if (low.indexOf('high') !== -1) score += 15;
                         } else if (low.indexOf('claude') !== -1 && low.indexOf('5.5') !== -1) {
-                            score = 75;
-                        } else if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1) {
                             score = 50;
                         }
                         if (score > bestScore) {
@@ -231,7 +235,7 @@ object ArenaWebBridge {
                         var r = b.getBoundingClientRect();
                         if (r.width < 12 || r.height < 12) continue;
                         var txt = ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
-                        if (txt === 'high' || txt.indexOf('reasoning: high') !== -1 || txt.indexOf('effort: high') !== -1) {
+                        if (txt === 'high' || txt.indexOf('reasoning: high') !== -1 || txt.indexOf('effort: high') !== -1 || txt.indexOf('thinking: high') !== -1) {
                             if (b.getAttribute('aria-pressed') !== 'true' && b.getAttribute('aria-checked') !== 'true') {
                                 try { b.click(); } catch (e) {}
                             }
@@ -247,6 +251,9 @@ object ArenaWebBridge {
         return picked
     }
 
+    suspend fun ensureDirectClaudeSonnet55High(webView: WebView): String =
+        ensureDirectClaudeHaikuHigh(webView)
+
     suspend fun sendPrompt(
         webView: WebView,
         promptText: String
@@ -259,7 +266,7 @@ object ArenaWebBridge {
             return ArenaSendResult(sent = false, status = readiness.status.name)
         }
 
-        val selectedModel = ensureDirectClaudeSonnet55High(webView)
+        val selectedModel = ensureDirectClaudeHaikuHigh(webView)
             .ifBlank { readiness.selectedModel }
 
         val quotedPrompt = JSONObject.quote(promptText)
@@ -473,14 +480,16 @@ object ArenaWebBridge {
                 if (node.parentElement && node.parentElement.closest &&
                     node.parentElement.closest('.prose, .markdown-body')) continue;
                 var roleAttr = (node.getAttribute('data-message-author-role') || '').toLowerCase();
-                if (roleAttr === 'user') continue;
+                var testIdAttr = (node.getAttribute('data-testid') || '').toLowerCase();
+                if (roleAttr === 'user' || /\buser\b/.test(testIdAttr)) continue;
                 var cloned = node.cloneNode(true);
                 var noise = cloned.querySelectorAll('button, [role="button"], svg, script, style, textarea');
                 for (var n = 0; n < noise.length; n++) {
                     if (noise[n].parentNode) noise[n].parentNode.removeChild(noise[n]);
                 }
                 var t = (cloned.innerText || cloned.textContent || '').trim();
-                if (t) candidates.push(t);
+                if (!t || t.indexOf('Главная цель пользователя:') === 0) continue;
+                candidates.push(t);
             }
             var answerText = '';
             if (allMsgNodes.length > $beforeTurnCount && candidates.length > 0) {

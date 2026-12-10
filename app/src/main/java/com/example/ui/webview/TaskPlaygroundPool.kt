@@ -93,15 +93,15 @@ class TaskPlaygroundPoolController {
     }
 
     suspend fun warmUpPool(
-        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+        profile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
         timeoutPerSlotMs: Long = 18_000L
     ): TaskPoolState {
         _poolState.update { it.copy(isWarmingUp = true) }
 
         val requiredControllers = when (profile) {
-            TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> listOf(mainController, low1Controller, low2Controller)
-            TaskEngineProfile.LIVE_THINKING_SINGLE -> listOf(mainController)
-            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> listOf(arenaController, low1Controller)
+            TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> listOf(mainController, arenaController)
+            TaskEngineProfile.HYDROGEN_LIVE_THINKING -> listOf(mainController, low1Controller)
+            TaskEngineProfile.HYDROGEN_HIGH_SOLO -> listOf(mainController, low1Controller, low2Controller)
         }
         var waitAttach = 0
         while (requiredControllers.any { !it.hasAttachedWebView() } && waitAttach < 16) {
@@ -111,22 +111,25 @@ class TaskPlaygroundPoolController {
 
         coroutineScope {
             when (profile) {
-                TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+                TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> {
+                    val mainJob = async { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs) }
+                    val arenaJob = async { warmUpArenaSlot(timeoutMs = timeoutPerSlotMs) }
+                    mainJob.await()
+                    arenaJob.await()
+                }
+                TaskEngineProfile.HYDROGEN_LIVE_THINKING -> {
+                    val mainJob = async { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs) }
+                    val low1Job = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
+                    mainJob.await()
+                    low1Job.await()
+                }
+                TaskEngineProfile.HYDROGEN_HIGH_SOLO -> {
                     val mainJob = async { warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs) }
                     val low1Job = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
                     val low2Job = async { warmUpSlot(TaskPoolSlot.LOW_2, temporary = true, timeoutMs = timeoutPerSlotMs) }
                     mainJob.await()
                     low1Job.await()
                     low2Job.await()
-                }
-                TaskEngineProfile.LIVE_THINKING_SINGLE -> {
-                    warmUpSlot(TaskPoolSlot.MAIN, temporary = false, timeoutMs = timeoutPerSlotMs)
-                }
-                TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
-                    val arenaJob = async { warmUpArenaSlot(timeoutMs = timeoutPerSlotMs) }
-                    val execJob = async { warmUpSlot(TaskPoolSlot.LOW_1, temporary = true, timeoutMs = timeoutPerSlotMs) }
-                    arenaJob.await()
-                    execJob.await()
                 }
             }
         }
@@ -423,7 +426,7 @@ class TaskPlaygroundPoolController {
     }
 
     suspend fun reloadPoolAfterLogin(
-        profile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH
+        profile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU
     ) {
         warmUpPool(profile = profile, timeoutPerSlotMs = 18_000L)
     }
@@ -467,7 +470,7 @@ class TaskPlaygroundPoolController {
 @Composable
 fun TaskPlaygroundPoolHost(
     poolController: TaskPlaygroundPoolController,
-    engineProfile: TaskEngineProfile = TaskEngineProfile.STANDARD_HYDROGEN_FLASH,
+    engineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
     keepAliveInBackground: Boolean = false,
     onSlotPageStarted: (TaskPoolSlot, String?) -> Unit,
     onSlotPageFinished: (TaskPoolSlot) -> Unit,
@@ -480,7 +483,43 @@ fun TaskPlaygroundPoolHost(
             .zIndex(-3f)
     ) {
         when (engineProfile) {
-            TaskEngineProfile.STANDARD_HYDROGEN_FLASH -> {
+            TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> {
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.MAIN,
+                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    controller = poolController.mainController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
+                )
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.ARENA,
+                    initialUrl = ArenaWebBridge.ARENA_DIRECT_URL,
+                    controller = poolController.arenaController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.ARENA, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.ARENA) }
+                )
+            }
+            TaskEngineProfile.HYDROGEN_LIVE_THINKING -> {
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.MAIN,
+                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    controller = poolController.mainController,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
+                )
+                PoolSlotWebView(
+                    slot = TaskPoolSlot.LOW_1,
+                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    controller = poolController.low1Controller,
+                    keepAliveInBackground = keepAliveInBackground,
+                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
+                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_1) }
+                )
+            }
+            TaskEngineProfile.HYDROGEN_HIGH_SOLO -> {
                 PoolSlotWebView(
                     slot = TaskPoolSlot.MAIN,
                     initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
@@ -504,34 +543,6 @@ fun TaskPlaygroundPoolHost(
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_2, url) },
                     onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_2) }
-                )
-            }
-            TaskEngineProfile.LIVE_THINKING_SINGLE -> {
-                PoolSlotWebView(
-                    slot = TaskPoolSlot.MAIN,
-                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
-                    controller = poolController.mainController,
-                    keepAliveInBackground = keepAliveInBackground,
-                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
-                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.MAIN) }
-                )
-            }
-            TaskEngineProfile.ARENA_CLAUDE_HYDROGEN -> {
-                PoolSlotWebView(
-                    slot = TaskPoolSlot.ARENA,
-                    initialUrl = ArenaWebBridge.ARENA_DIRECT_URL,
-                    controller = poolController.arenaController,
-                    keepAliveInBackground = keepAliveInBackground,
-                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.ARENA, url) },
-                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.ARENA) }
-                )
-                PoolSlotWebView(
-                    slot = TaskPoolSlot.LOW_1,
-                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
-                    controller = poolController.low1Controller,
-                    keepAliveInBackground = keepAliveInBackground,
-                    onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
-                    onPageFinished = { onSlotPageFinished(TaskPoolSlot.LOW_1) }
                 )
             }
         }
