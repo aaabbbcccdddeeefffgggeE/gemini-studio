@@ -121,58 +121,106 @@ object ArenaWebBridge {
     }
 
     suspend fun ensureDirectClaudeHaikuHigh(webView: WebView): String {
-        for (attempt in 0 until 2) {
+        for (attempt in 0 until 3) {
             val selected = ensureDirectClaudeHaikuHighAttempt(webView)
-            if (isHaikuModelLabel(selected)) {
+            if (isHaikuModelLabel(selected) && isDirectModeActive(webView)) {
                 return selected
             }
-            if (attempt == 0) {
-                delay(350L)
+            if (attempt < 2) {
+                delay(320L)
             }
         }
         return inspectReadiness(webView).selectedModel
     }
 
+    internal suspend fun isDirectModeActive(webView: WebView): Boolean {
+        val res = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    var modeBtn = findArenaModeTrigger();
+                    var modeTxt = modeBtn ? ((modeBtn.innerText || modeBtn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()) : '';
+                    if (modeTxt && modeTxt.indexOf('direct') === -1) return 'NOT_DIRECT:' + modeTxt;
+                    if (isBattleUiVisible()) return 'BATTLE_UI';
+                    var href = String((window.location && window.location.href) || '').toLowerCase();
+                    if (href.indexOf('mode=battle') !== -1 || href.indexOf('mode=side') !== -1) return 'WRONG_URL';
+                    return 'DIRECT';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+        }
+        return res == "DIRECT"
+    }
+
+    private suspend fun ensureDirectModeUi(webView: WebView): Boolean {
+        val switchStep = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    findAndClickSkipBattleButton();
+                    var href = String((window.location && window.location.href) || '').toLowerCase();
+                    var modeBtn = findArenaModeTrigger();
+                    var modeTxt = modeBtn ? ((modeBtn.innerText || modeBtn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()) : '';
+                    var directAlready = (!modeTxt || modeTxt.indexOf('direct') !== -1) &&
+                        !isBattleUiVisible() &&
+                        href.indexOf('mode=battle') === -1 &&
+                        href.indexOf('mode=side') === -1;
+                    if (directAlready && href.indexOf('mode=direct') !== -1) {
+                        return 'ALREADY_DIRECT';
+                    }
+                    if (clickDirectModeOption()) {
+                        return 'CLICKED_DIRECT';
+                    }
+                    if (modeBtn) {
+                        try { modeBtn.click(); return 'OPENED_MODE_MENU'; } catch (e) {}
+                    }
+                    return directAlready ? 'ALREADY_DIRECT' : 'NO_MODE_TRIGGER';
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+        }
+        if (switchStep == "ALREADY_DIRECT") return true
+        if (switchStep == "OPENED_MODE_MENU" || switchStep == "CLICKED_DIRECT") {
+            delay(260L)
+            if (switchStep == "OPENED_MODE_MENU") {
+                withContext(Dispatchers.Main) {
+                    evaluateJsSuspend(
+                        webView,
+                        """
+                        (function() {
+                            $QUERY_ALL_DEEP_JS
+                            return clickDirectModeOption() ? 'CLICKED_DIRECT' : 'NOT_FOUND';
+                        })();
+                        """.trimIndent()
+                    )
+                }
+                delay(240L)
+            }
+        }
+        return isDirectModeActive(webView)
+    }
+
     private suspend fun ensureDirectClaudeHaikuHighAttempt(webView: WebView): String {
+        // 1. Always ensure Direct Chat mode first (never Battle / Side-by-Side)
+        ensureDirectModeUi(webView)
+
         val initialCheck = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
                 """
                 (function() {
                     $QUERY_ALL_DEEP_JS
-                    // 1. Skip any active Random Battle prompt first
                     findAndClickSkipBattleButton();
-
-                    var href = String((window.location && window.location.href) || '');
-                    // 2. Switch to Direct Chat mode if Battle / Side-by-Side is currently active
-                    var modeBtn = findArenaModeTrigger();
-                    var modeTxt = modeBtn ? ((modeBtn.innerText || modeBtn.textContent || '').trim().toLowerCase()) : '';
-                    if (href.indexOf('mode=direct') === -1 || (modeTxt && modeTxt.indexOf('direct') === -1)) {
-                        if (modeBtn) {
-                            try { modeBtn.click(); } catch (e) {}
-                        }
-                        var modeItems = queryAllDeep(document, 'button, a, [role="tab"], [role="menuitem"], [role="option"]');
-                        for (var m = 0; m < modeItems.length; m++) {
-                            var mt = (modeItems[m].innerText || modeItems[m].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                            if (mt === 'direct chat' || mt === 'direct') {
-                                var mr = modeItems[m].getBoundingClientRect();
-                                if (mr.width > 20 && mr.height > 12) {
-                                    try { modeItems[m].click(); } catch (e) {}
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Try enabling standalone High reasoning toggle if one exists
                     enableHighReasoningToggle();
 
-                    // 4. If model sheet is already open, proceed straight to selection
                     if (isModelPickerOpen()) {
                         return 'PICKER_ALREADY_OPEN';
                     }
 
-                    // 5. Inspect currently selected model trigger (handles "Max", "claude-haiku-5.5-high", etc.)
                     var tr = findArenaModelTrigger();
                     if (!tr) return 'NO_TRIGGER';
                     var label = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim();
@@ -197,6 +245,7 @@ object ArenaWebBridge {
         }
 
         if (initialCheck.startsWith("ALREADY:")) {
+            ensureDirectModeUi(webView)
             return initialCheck.removePrefix("ALREADY:")
         }
         if (initialCheck != "OPENED_DROPDOWN" && initialCheck != "PICKER_ALREADY_OPEN") {
@@ -205,115 +254,98 @@ object ArenaWebBridge {
 
         delay(340L)
 
-        // Click "Deselect all" if present (so Max/Router or any 2nd comparison model is cleared!)
-        val deselected = withContext(Dispatchers.Main) {
+        // 2. Select claude-haiku-5.5-high FIRST (do NOT click "Deselect all", which flips Arena to Battle!)
+        val filteredHaiku = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
                 """
                 (function() {
                     $QUERY_ALL_DEEP_JS
-                    var btns = queryAllDeep(document, 'button, a, [role="button"], span');
-                    for (var i = 0; i < btns.length; i++) {
-                        var b = btns[i];
-                        var r = b.getBoundingClientRect();
-                        if (r.width < 24 || r.height < 12) continue;
-                        var txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                        if (txt === 'deselect all' || txt === 'clear all' || txt === 'clear selection') {
-                            try { b.click(); return 'DESELECTED'; } catch (e) {}
-                        }
-                    }
-                    return 'NONE';
+                    return setModelSearchInput('haiku');
                 })();
                 """.trimIndent()
             )?.trim('"').orEmpty()
         }
-        if (deselected == "DESELECTED") {
-            delay(200L)
-        }
+        if (filteredHaiku == "TYPED") delay(280L)
 
-        // Type 'haiku' in Search models input
-        val filtered = withContext(Dispatchers.Main) {
+        val pickedHaiku = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
                 """
                 (function() {
                     $QUERY_ALL_DEEP_JS
-                    var inputs = queryAllDeep(document, 'input[placeholder*="Search" i], input[placeholder*="model" i], input[type="search"], [role="listbox"] input, [role="dialog"] input');
-                    for (var i = 0; i < inputs.length; i++) {
-                        var inp = inputs[i];
-                        var r = inp.getBoundingClientRect();
-                        if (r.width > 30 && r.height > 12) {
-                            inp.focus();
-                            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                            if (setter) setter.call(inp, 'haiku'); else inp.value = 'haiku';
-                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                            inp.dispatchEvent(new Event('change', { bubbles: true }));
-                            return 'TYPED';
-                        }
-                    }
-                    return 'NO_FILTER';
+                    return selectBestHaikuOption();
                 })();
                 """.trimIndent()
             )?.trim('"').orEmpty()
         }
-        if (filtered == "TYPED") delay(280L)
+        delay(260L)
 
-        // Pick claude-haiku-5.5-high (strictly avoiding Max / Router / non-Haiku models)
-        val picked = withContext(Dispatchers.Main) {
+        // 3. Clear search filter, inspect if MAX (or non-Haiku model) is still selected, and unselect MAX by tapping directly on MAX
+        val clearResult = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
                 """
                 (function() {
                     $QUERY_ALL_DEEP_JS
-                    var opts = queryAllDeep(document, '[role="option"], [role="menuitem"], [role="button"], li, button, div[tabindex], div[class*="cursor-pointer"]');
-                    var best = null;
-                    var bestScore = -1;
-                    for (var i = 0; i < opts.length; i++) {
-                        var el = opts[i];
-                        var rect = el.getBoundingClientRect();
-                        if (rect.width < 24 || rect.height < 14) continue;
-                        var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                        if (!txt || txt.length > 110) continue;
-                        var low = txt.toLowerCase();
-                        if (low === 'deselect all' || low === 'search models' || low === 'top text models' ||
-                            low === 'direct' || low === 'direct chat' || low === 'battle') continue;
-                        if (/\bmax\b|\brouter\b|minimax|muse-ember/i.test(low)) continue;
-
-                        var score = 0;
-                        if (low.indexOf('claude-haiku-5.5-high') !== -1) {
-                            score = 500;
-                        } else if (low.indexOf('haiku') !== -1) {
-                            score = 200;
-                            if (low.indexOf('claude') !== -1) score += 40;
-                            if (low.indexOf('5.5') !== -1) score += 90;
-                            else if (low.indexOf('4.5') !== -1) score += 50;
-                            if (low.indexOf('high') !== -1) score += 110;
-                            if (low.indexOf('thinking') !== -1 || low.indexOf('reasoning') !== -1) score += 30;
-                            if (low.indexOf('low') !== -1 || low.indexOf('fast') !== -1) score -= 25;
-                        } else if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1 && low.indexOf('5.5') !== -1) {
-                            score = 65;
-                            if (low.indexOf('high') !== -1) score += 15;
-                        }
-                        if (score > bestScore) {
-                            bestScore = score;
-                            best = { el: el, label: txt };
-                        }
-                    }
-                    if (best && bestScore >= 60) {
-                        try { best.el.scrollIntoView({ block: 'center' }); } catch (e) {}
-                        try { best.el.click(); } catch (e) {}
-                        return best.label;
-                    }
-                    return '';
+                    return setModelSearchInput('');
                 })();
                 """.trimIndent()
             )?.trim('"').orEmpty()
         }
-        delay(240L)
+        if (clearResult == "TYPED") delay(220L)
 
-        // Close the model picker sheet if Arena kept it open (e.g., for 2-model comparison),
-        // and ensure High reasoning toggle if exposed.
-        val confirmedLabel = withContext(Dispatchers.Main) {
+        val unselectRes = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    return unselectNonHaikuByDirectTap();
+                })();
+                """.trimIndent()
+            )?.trim('"').orEmpty()
+        }
+        if (unselectRes.startsWith("TAPPED:")) {
+            delay(260L)
+            // If unselecting MAX happened while Haiku was not yet selected, pick Haiku again now
+            val recheckHaiku = withContext(Dispatchers.Main) {
+                evaluateJsSuspend(
+                    webView,
+                    """
+                    (function() {
+                        $QUERY_ALL_DEEP_JS
+                        var tr = findArenaModelTrigger();
+                        var low = tr ? ((tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()) : '';
+                        if (low.indexOf('haiku') !== -1) return 'HAS_HAIKU';
+                        if (isModelPickerOpen()) {
+                            setModelSearchInput('haiku');
+                            return 'NEED_PICK';
+                        }
+                        return 'NO_PICKER';
+                    })();
+                    """.trimIndent()
+                )?.trim('"').orEmpty()
+            }
+            if (recheckHaiku == "NEED_PICK") {
+                delay(240L)
+                withContext(Dispatchers.Main) {
+                    evaluateJsSuspend(
+                        webView,
+                        """
+                        (function() {
+                            $QUERY_ALL_DEEP_JS
+                            return selectBestHaikuOption();
+                        })();
+                        """.trimIndent()
+                    )
+                }
+                delay(240L)
+            }
+        }
+
+        // 4. Close the model picker sheet, keep reasoning High, and make sure Arena stayed in Direct mode (never Battle)
+        withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
                 """
@@ -340,6 +372,22 @@ object ArenaWebBridge {
                         }
                     }
                     enableHighReasoningToggle();
+                })();
+                """.trimIndent()
+            )
+        }
+        delay(200L)
+
+        // If unselecting MAX shifted chat mode into Battle/Side-by-Side, restore Direct Chat immediately
+        ensureDirectModeUi(webView)
+
+        val confirmedLabel = withContext(Dispatchers.Main) {
+            evaluateJsSuspend(
+                webView,
+                """
+                (function() {
+                    $QUERY_ALL_DEEP_JS
+                    enableHighReasoningToggle();
                     var tr = findArenaModelTrigger();
                     return tr ? (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim() : '';
                 })();
@@ -347,7 +395,7 @@ object ArenaWebBridge {
             )?.trim('"').orEmpty()
         }
 
-        return confirmedLabel.ifBlank { picked }
+        return confirmedLabel.ifBlank { pickedHaiku }
     }
 
     suspend fun ensureDirectClaudeSonnet55High(webView: WebView): String =
@@ -812,17 +860,174 @@ object ArenaWebBridge {
             return '';
         }
         function findArenaModeTrigger() {
-            var btns = queryAllDeep(document, 'button, [role="combobox"], [role="button"]');
+            var btns = queryAllDeep(document, 'button, [role="combobox"], [role="tab"], [role="button"]');
             for (var i = 0; i < btns.length; i++) {
                 var b = btns[i];
+                if (b.closest && b.closest('[role="menu"], [role="listbox"]')) continue;
                 var r = b.getBoundingClientRect();
-                if (r.width < 32 || r.height < 14 || r.top < window.innerHeight * 0.4) continue;
+                if (r.width < 28 || r.height < 12) continue;
                 var txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (txt === 'direct' || txt === 'direct chat' || txt === 'battle' || txt === 'side-by-side') {
+                if (txt === 'direct' || txt === 'direct chat' || txt === 'battle' || txt === 'random battle' || txt === 'side-by-side') {
                     return b;
                 }
             }
             return null;
+        }
+        function clickDirectModeOption() {
+            var modeItems = queryAllDeep(document, '[role="menu"] button, [role="menu"] [role="menuitem"], [role="listbox"] [role="option"], [role="dialog"] button, button, a, [role="tab"], [role="menuitem"], [role="option"]');
+            for (var m = 0; m < modeItems.length; m++) {
+                var el = modeItems[m];
+                var mt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (mt === 'direct chat' || mt === 'direct') {
+                    var mr = el.getBoundingClientRect();
+                    if (mr.width > 20 && mr.height > 12) {
+                        var isSelectedTab = el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true';
+                        if (isSelectedTab && el.getAttribute('role') === 'tab') return true;
+                        try { el.click(); return true; } catch (e) {}
+                    }
+                }
+            }
+            return false;
+        }
+        function isBattleUiVisible() {
+            var voteBtns = queryAllDeep(document, 'button, [role="button"]');
+            for (var v = 0; v < voteBtns.length; v++) {
+                var vr = voteBtns[v].getBoundingClientRect();
+                if (vr.width < 16 || vr.height < 12) continue;
+                var vt = (voteBtns[v].innerText || voteBtns[v].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (/^(left|right|model\s*[ab]|[ab])\s+is\s+better$|^both\s+are\s+bad$|^tie$/.test(vt)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        function setModelSearchInput(queryText) {
+            var inputs = queryAllDeep(document, 'input[placeholder*="Search" i], input[placeholder*="model" i], input[type="search"], [role="listbox"] input, [role="dialog"] input');
+            for (var i = 0; i < inputs.length; i++) {
+                var inp = inputs[i];
+                var r = inp.getBoundingClientRect();
+                if (r.width > 30 && r.height > 12) {
+                    inp.focus();
+                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                    if (setter) setter.call(inp, queryText); else inp.value = queryText;
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    return 'TYPED';
+                }
+            }
+            return 'NO_FILTER';
+        }
+        function isOptionSelected(el) {
+            if (!el) return false;
+            if (el.getAttribute('aria-selected') === 'true' ||
+                el.getAttribute('aria-checked') === 'true' ||
+                el.getAttribute('aria-pressed') === 'true' ||
+                el.getAttribute('data-selected') === 'true' ||
+                el.getAttribute('data-state') === 'checked' ||
+                el.getAttribute('data-state') === 'on') {
+                return true;
+            }
+            if (el.querySelector && el.querySelector('input[type="checkbox"]:checked, input[type="radio"]:checked, [aria-checked="true"], [data-state="checked"]')) {
+                return true;
+            }
+            var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+            return /\b(selected|active|checked)\b/.test(cls);
+        }
+        function selectBestHaikuOption() {
+            var opts = queryAllDeep(document, '[role="option"], [role="menuitem"], [role="button"], li, button, div[tabindex], div[class*="cursor-pointer"]');
+            var best = null;
+            var bestScore = -1;
+            for (var i = 0; i < opts.length; i++) {
+                var el = opts[i];
+                var rect = el.getBoundingClientRect();
+                if (rect.width < 24 || rect.height < 14) continue;
+                var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!txt || txt.length > 110) continue;
+                var low = txt.toLowerCase();
+                if (low === 'deselect all' || low === 'search models' || low === 'top text models' ||
+                    low === 'direct' || low === 'direct chat' || low === 'battle') continue;
+                if (/\bmax\b|\brouter\b|minimax|muse-ember/i.test(low)) continue;
+
+                var score = 0;
+                if (low.indexOf('claude-haiku-5.5-high') !== -1) {
+                    score = 500;
+                } else if (low.indexOf('haiku') !== -1) {
+                    score = 200;
+                    if (low.indexOf('claude') !== -1) score += 40;
+                    if (low.indexOf('5.5') !== -1) score += 90;
+                    else if (low.indexOf('4.5') !== -1) score += 50;
+                    if (low.indexOf('high') !== -1) score += 110;
+                    if (low.indexOf('thinking') !== -1 || low.indexOf('reasoning') !== -1) score += 30;
+                    if (low.indexOf('low') !== -1 || low.indexOf('fast') !== -1) score -= 25;
+                } else if (low.indexOf('claude') !== -1 && low.indexOf('sonnet') !== -1 && low.indexOf('5.5') !== -1) {
+                    score = 65;
+                    if (low.indexOf('high') !== -1) score += 15;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = { el: el, label: txt };
+                }
+            }
+            if (best && bestScore >= 60) {
+                if (isOptionSelected(best.el)) {
+                    return 'ALREADY:' + best.label;
+                }
+                try { best.el.scrollIntoView({ block: 'center' }); } catch (e) {}
+                try { best.el.click(); } catch (e) {}
+                return best.label;
+            }
+            return '';
+        }
+        function unselectNonHaikuByDirectTap() {
+            var tr = findArenaModelTrigger();
+            var trLow = tr ? ((tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase()) : '';
+            var triggerCleanHaiku = trLow.indexOf('haiku') !== -1 &&
+                trLow.indexOf('max') === -1 &&
+                trLow.indexOf('router') === -1 &&
+                trLow.indexOf('2 model') === -1 &&
+                trLow.indexOf('+1') === -1 &&
+                trLow.indexOf(',') === -1;
+            if (triggerCleanHaiku) {
+                return 'CLEAN';
+            }
+
+            // First check selected pills/chips/options explicitly matching "Max" (never "Deselect all")
+            var candidates = queryAllDeep(document, '[role="option"], [role="menuitem"], [role="button"], li, button, div[tabindex], div[class*="cursor-pointer"], span[class*="chip" i], div[class*="chip" i], div[class*="pill" i]');
+            var fallbackMaxEl = null;
+            for (var i = 0; i < candidates.length; i++) {
+                var el = candidates[i];
+                if (tr && el === tr) continue;
+                if (el.closest && el.closest('nav, header')) continue;
+                var rect = el.getBoundingClientRect();
+                if (rect.width < 20 || rect.height < 14) continue;
+                var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                var low = txt.toLowerCase();
+                if (!low || low.length > 90) continue;
+                if (low === 'deselect all' || low === 'clear all' || low === 'clear selection' ||
+                    low === 'direct' || low === 'direct chat' || low === 'battle' || low.indexOf('haiku') !== -1) {
+                    continue;
+                }
+                if (low.indexOf('minimax') !== -1) continue;
+
+                var isMaxItem = (low === 'max' || /^max(\s+[×x✕\-\•·]|\s|$)/i.test(low));
+                var isOtherNonHaikuSelected = isOptionSelected(el) && /\b(max|router|gpt|deepseek|mimo|qwen|kimi|gemini|llama|grok)\b/i.test(low);
+                if ((isMaxItem && isOptionSelected(el)) || isOtherNonHaikuSelected) {
+                    var rmBtn = el.querySelector ? el.querySelector('button[aria-label*="remove" i], button[aria-label*="unselect" i], button[aria-label*="clear" i], button') : null;
+                    var tapTarget = rmBtn || el;
+                    try { tapTarget.scrollIntoView({ block: 'center' }); } catch (e) {}
+                    try { tapTarget.click(); return 'TAPPED:' + txt; } catch (e) {}
+                }
+                if (isMaxItem && !fallbackMaxEl) {
+                    fallbackMaxEl = el;
+                }
+            }
+
+            // Fallback: if trigger explicitly reports MAX or 2 models active, tap the MAX row directly
+            if (fallbackMaxEl && (trLow.indexOf('max') !== -1 || trLow.indexOf('2 model') !== -1 || trLow.indexOf('+1') !== -1 || trLow.indexOf(',') !== -1)) {
+                try { fallbackMaxEl.scrollIntoView({ block: 'center' }); } catch (e) {}
+                try { fallbackMaxEl.click(); return 'TAPPED:max'; } catch (e) {}
+            }
+            return 'NONE';
         }
         function isModelPickerOpen() {
             var inputs = queryAllDeep(document, 'input[placeholder*="Search" i], input[placeholder*="model" i], input[type="search"]');
@@ -847,12 +1052,13 @@ object ArenaWebBridge {
             );
             for (var i = 0; i < triggers.length; i++) {
                 var tr = triggers[i];
+                if (tr.closest && tr.closest('[role="menu"], [role="listbox"], [role="dialog"]')) continue;
                 var rect = tr.getBoundingClientRect();
                 if (rect.width < 32 || rect.height < 16) continue;
                 var label = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim();
                 var low = label.toLowerCase();
                 if (!low) continue;
-                if (low === 'direct' || low === 'direct chat' || low === 'battle' || low === 'side-by-side' ||
+                if (low === 'direct' || low === 'direct chat' || low === 'battle' || low === 'random battle' || low === 'side-by-side' ||
                     low === 't' || low === 'deselect all' || low === 'skip' || low === 'send' ||
                     low === 'submit' || low === 'stop' || low === 'attach' || low === 'upload') continue;
                 if (low === 'max' ||
@@ -860,8 +1066,7 @@ object ArenaWebBridge {
                     low.indexOf('select a model') !== -1 ||
                     low.indexOf('choose a model') !== -1 ||
                     /\b(max|router|gpt|claude|haiku|sonnet|gemini|deepseek|mimo|llama|qwen|kimi|mistral|grok|o3|o4)\b/i.test(low)) {
-                    // Prefer bottom composer trigger or combobox/listbox trigger
-                    if (rect.top >= window.innerHeight * 0.4 ||
+                    if (rect.top >= window.innerHeight * 0.25 ||
                         tr.getAttribute('role') === 'combobox' ||
                         tr.getAttribute('aria-haspopup') === 'listbox' ||
                         tr.getAttribute('aria-haspopup') === 'dialog') {

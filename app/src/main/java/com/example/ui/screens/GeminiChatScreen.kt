@@ -33,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -673,6 +674,7 @@ fun GeminiChatScreen(
                             if (msg.role == ChatRole.USER) {
                                 UserMessageBubble(
                                     message = msg,
+                                    onCopy = onCopyText,
                                     onPreviewImage = { previewImagePayload = it }
                                 )
                             } else {
@@ -1813,13 +1815,15 @@ private fun GeminiWelcomeView(
 }
 
 @Composable
-private fun UserMessageBubble(
+internal fun UserMessageBubble(
     message: ChatMessage,
+    onCopy: (String) -> Unit,
     onPreviewImage: (PreviewImagePayload) -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Surface(
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
@@ -1901,10 +1905,31 @@ private fun UserMessageBubble(
                     )
                 }
 
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                if (message.text.isNotBlank()) {
+                    SelectionContainer {
+                        Text(
+                            text = message.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+
+        if (message.text.isNotBlank()) {
+            IconButton(
+                onClick = { onCopy(message.text) },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(34.dp)
+                    .testTag("copy_user_message_${message.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = stringResource(R.string.action_copy_prompt),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }

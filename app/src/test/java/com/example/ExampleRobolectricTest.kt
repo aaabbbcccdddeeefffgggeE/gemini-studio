@@ -10,9 +10,16 @@ import com.example.data.GeminiStreamEvent
 import com.example.data.StudioPreferences
 import com.example.data.TaskAgentProtocol
 import com.example.data.WebGroundingEngine
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.example.model.AttachmentUploadStatus
 import com.example.model.BrowserActionResponse
 import com.example.model.ChatAttachment
+import com.example.model.ChatAttachmentMeta
+import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.DomElementInfo
 import com.example.model.DomSnapshot
@@ -43,12 +50,15 @@ import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.TaskBrowserController
 import com.example.ui.webview.TaskPlaygroundPoolController
 import com.example.ui.webview.TaskRouteMode
+import com.example.ui.screens.UserMessageBubble
+import com.example.ui.theme.StudioDockTheme
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -57,6 +67,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ExampleRobolectricTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
 
     @Test
     fun `read app name from context`() {
@@ -1899,5 +1912,46 @@ class ExampleRobolectricTest {
         assertEquals("https://aistudio.google.com/prompts/new_chat?authuser=0", vm.uiState.value.currentUrl)
         vm.openUrl(StudioCatalog.sectionById("new_chat").url)
         assertEquals("https://aistudio.google.com/prompts/new_chat", vm.uiState.value.currentUrl)
+    }
+
+    @Test
+    fun `userMessageBubble allows copying previous user messages and hides button for blank text`() {
+        var copiedText: String? = null
+        val previousUserMsg = ChatMessage(
+            id = "user_msg_1",
+            role = ChatRole.USER,
+            text = "Объясни теорему Байеса простыми словами"
+        )
+        val attachmentOnlyMsg = ChatMessage(
+            id = "user_msg_blank",
+            role = ChatRole.USER,
+            text = "",
+            attachments = listOf(ChatAttachmentMeta(fileName = "notes.txt", mimeType = "text/plain"))
+        )
+
+        composeRule.setContent {
+            StudioDockTheme {
+                androidx.compose.foundation.layout.Column {
+                    UserMessageBubble(
+                        message = previousUserMsg,
+                        onCopy = { copiedText = it },
+                        onPreviewImage = {}
+                    )
+                    UserMessageBubble(
+                        message = attachmentOnlyMsg,
+                        onCopy = { copiedText = it },
+                        onPreviewImage = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("Объясни теорему Байеса простыми словами").assertIsDisplayed()
+        composeRule.onNodeWithTag("copy_user_message_user_msg_1")
+            .assertIsDisplayed()
+            .performClick()
+
+        assertEquals("Объясни теорему Байеса простыми словами", copiedText)
+        composeRule.onNodeWithTag("copy_user_message_user_msg_blank").assertDoesNotExist()
     }
 }
