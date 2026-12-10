@@ -2595,7 +2595,12 @@ ${snapshot.visibleText.take(2400)}
 
         val savedUrl = poolController.mainController.waitForSavedPlaygroundChatUrl(1_200L)
             .ifBlank { planSnap.chatUrl }
-            .ifBlank { PlaygroundWebBridge.NEW_CHAT_URL }
+            .ifBlank {
+                PlaygroundWebBridge.buildChatUrl(
+                    temporary = false,
+                    authUser = poolController.preferredGoogleAuthUser
+                )
+            }
         return OrchestratorPlanOutcome.Success(
             plan = TaskAgentProtocol.parseCommanderPlan(planSnap.answerText, planSnap.thoughtText),
             savedChatUrl = savedUrl

@@ -260,6 +260,7 @@ fun StudioWebViewPane(
     onPageError: (String?) -> Unit,
     onFindResults: (activeMatchOrdinal: Int, numberOfMatches: Int) -> Unit,
     onShowMessage: (String) -> Unit,
+    onNavigationUrlDetected: (String) -> Unit = {},
     keepAliveInBackground: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -268,6 +269,7 @@ fun StudioWebViewPane(
     val coroutineScope = rememberCoroutineScope()
     val latestModulesEnabled by rememberUpdatedState(agentModulesEnabled)
     val latestKeepAlive by rememberUpdatedState(keepAliveInBackground)
+    val latestOnNavigationUrlDetected by rememberUpdatedState(onNavigationUrlDetected)
 
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
     var webViewSessionKey by remember { mutableIntStateOf(0) }
@@ -841,11 +843,17 @@ fun StudioWebViewPane(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 CookieManager.getInstance().flush()
+                                PlaygroundWebBridge.extractGoogleAuthUser(url)?.let { rawAuth ->
+                                    if (PlaygroundWebBridge.isAiStudioUrl(url)) {
+                                        controller.bootedGoogleAuthUser = PlaygroundWebBridge.normalizeAuthUserValue(rawAuth)
+                                    }
+                                }
                                 view?.evaluateJavascript(DOWNLOAD_HOOK_JS, null)
                                 view?.evaluateJavascript(WORKSPACE_UX_JS, null)
                                 view?.evaluateJavascript(AI_AGENT_MODULES_JS, null)
                                 view?.evaluateJavascript(
-                                    "if (window.__setStudioAgentModulesEnabled) window.__setStudioAgentModulesEnabled($latestModulesEnabled);",
+                                    "if (window.__setStudioAgentModulesEnabled) window.__setStudioAgentModulesEnabled($latestModulesEnabled);" +
+                                        "window.__studioBootedAuthUser = ${JSONObject.quote(controller.bootedGoogleAuthUser)};",
                                     null
                                 )
                                 onPageFinished(
@@ -921,6 +929,9 @@ fun StudioWebViewPane(
                                 if (scheme == "http" || scheme == "https") {
                                     val host = uri.host?.lowercase().orEmpty()
                                     if (isInternalWorkspaceHost(host) || looksLikeDownloadRequest(uri)) {
+                                        if (isInternalWorkspaceHost(host)) {
+                                            latestOnNavigationUrlDetected(uri.toString())
+                                        }
                                         return false
                                     }
                                     openInExternalBrowser(ctx, uri)
@@ -948,10 +959,11 @@ fun StudioWebViewPane(
                         } else {
                             initialUrl
                         }
-                        val targetUrl = if (rawTargetUrl.contains("aistudio.google.com", ignoreCase = true)) {
-                            PlaygroundWebBridge.stripTemporaryChatParam(rawTargetUrl)
-                        } else {
-                            rawTargetUrl
+                        val targetUrl = controller.resolveOutgoingUrl(rawTargetUrl)
+                        if (PlaygroundWebBridge.isAiStudioUrl(targetUrl)) {
+                            controller.bootedGoogleAuthUser = PlaygroundWebBridge.extractGoogleAuthUser(targetUrl)
+                                ?.let(PlaygroundWebBridge::normalizeAuthUserValue)
+                                ?: PlaygroundWebBridge.normalizeAuthUserValue(controller.preferredGoogleAuthUser)
                         }
                         loadUrl(targetUrl)
                         webViewInstance = this

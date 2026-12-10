@@ -243,6 +243,7 @@ fun StudioApp(
                         onPageError = viewModel::onPageError,
                         onFindResults = viewModel::onFindResults,
                         onShowMessage = ::showMessage,
+                        onNavigationUrlDetected = viewModel::onNavigationUrlIntercepted,
                         keepAliveInBackground = keepAliveInBackground
                     )
                 }
@@ -278,6 +279,7 @@ fun StudioApp(
                     TaskPlaygroundPoolHost(
                         poolController = viewModel.taskPoolController,
                         engineProfile = uiState.preferences.taskEngineProfile,
+                        preferredGoogleAuthUser = uiState.preferences.preferredGoogleAuthUser,
                         keepAliveInBackground = keepAliveInBackground,
                         onSlotPageStarted = viewModel::onTaskPoolSlotStarted,
                         onSlotPageFinished = viewModel::onTaskPoolSlotFinished
@@ -528,6 +530,9 @@ fun StudioApp(
                                     StudioWorkspaceMode.ARENA_WEB
                                 } else {
                                     StudioWorkspaceMode.WEB_STUDIO
+                                }
+                                if (targetMode != StudioWorkspaceMode.ARENA_WEB) {
+                                    viewModel.clearGoogleAccountPreference()
                                 }
                                 val resetUrl = if (targetMode == StudioWorkspaceMode.ARENA_WEB) {
                                     StudioCatalog.ARENA_URL

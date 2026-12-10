@@ -51,6 +51,48 @@ class TaskPlaygroundPoolController {
     private val _poolState = MutableStateFlow(TaskPoolState())
     val poolState: StateFlow<TaskPoolState> = _poolState.asStateFlow()
 
+    @Volatile
+    var preferredGoogleAuthUser: String = ""
+        private set
+
+    fun setPreferredGoogleAuthUser(authUser: String) {
+        val normalized = PlaygroundWebBridge.normalizeAuthUserValue(authUser)
+        preferredGoogleAuthUser = normalized
+        mainController.preferredGoogleAuthUser = normalized
+        low1Controller.preferredGoogleAuthUser = normalized
+        low2Controller.preferredGoogleAuthUser = normalized
+        // Intentionally never touch arenaController when switching Google accounts
+    }
+
+    suspend fun syncAiStudioSlotsForAccount(
+        profile: TaskEngineProfile,
+        authUser: String
+    ) {
+        val normalized = PlaygroundWebBridge.normalizeAuthUserValue(authUser)
+        setPreferredGoogleAuthUser(normalized)
+        val aiStudioSlots = when (profile) {
+            TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> listOf(TaskPoolSlot.MAIN to false)
+            TaskEngineProfile.HYDROGEN_LIVE_THINKING -> listOf(
+                TaskPoolSlot.MAIN to false,
+                TaskPoolSlot.LOW_1 to true
+            )
+            TaskEngineProfile.HYDROGEN_HIGH_SOLO -> listOf(
+                TaskPoolSlot.MAIN to false,
+                TaskPoolSlot.LOW_1 to true,
+                TaskPoolSlot.LOW_2 to true
+            )
+        }
+        for ((slot, temp) in aiStudioSlots) {
+            val ctrl = controllerFor(slot)
+            if (!ctrl.hasAttachedWebView()) continue
+            if (_poolState.value.statusFor(slot) == PoolSlotStatus.BUSY) continue
+            if (ctrl.bootedGoogleAuthUser != normalized) {
+                _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
+                ctrl.openNewPlaygroundChat(temporary = temp)
+            }
+        }
+    }
+
     fun controllerFor(slot: TaskPoolSlot): StudioWebViewController = when (slot) {
         TaskPoolSlot.MAIN -> mainController
         TaskPoolSlot.LOW_1 -> low1Controller
@@ -185,13 +227,14 @@ class TaskPlaygroundPoolController {
         var readiness = controller.inspectPlaygroundReadiness()
         val targetWrongTemp = temporary && !readiness.url.contains("temporary=true", ignoreCase = true)
         val dirtyNonTemp = !temporary && readiness.url.contains("temporary=true", ignoreCase = true)
+        val staleAccount = controller.bootedGoogleAuthUser != preferredGoogleAuthUser
         val hasStaleTurns = readiness.turnCount > 0
-        if (readiness.status == PlaygroundStatus.WRONG_PAGE || targetWrongTemp || dirtyNonTemp || hasStaleTurns) {
+        if (readiness.status == PlaygroundStatus.WRONG_PAGE || targetWrongTemp || dirtyNonTemp || staleAccount || hasStaleTurns) {
             _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
             controller.openNewPlaygroundChat(temporary = temporary)
             delay(400L)
         }
-        if (readiness.status != PlaygroundStatus.READY || targetWrongTemp || dirtyNonTemp || hasStaleTurns) {
+        if (readiness.status != PlaygroundStatus.READY || targetWrongTemp || dirtyNonTemp || staleAccount || hasStaleTurns) {
             _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
             readiness = controller.awaitPlaygroundReady(timeoutMs)
         }
@@ -203,7 +246,8 @@ class TaskPlaygroundPoolController {
         var readiness = mainController.inspectPlaygroundReadiness()
         val needsFreshChat = readiness.status == PlaygroundStatus.WRONG_PAGE ||
             readiness.turnCount > 0 ||
-            readiness.url.contains("temporary=true", ignoreCase = true)
+            readiness.url.contains("temporary=true", ignoreCase = true) ||
+            mainController.bootedGoogleAuthUser != preferredGoogleAuthUser
         if (needsFreshChat) {
             mainController.openNewPlaygroundChat(temporary = false)
             delay(400L)
@@ -227,10 +271,11 @@ class TaskPlaygroundPoolController {
         var readiness = mainController.inspectPlaygroundReadiness()
         val hasInMemoryChat = readiness.status == PlaygroundStatus.READY &&
             !readiness.url.contains("temporary=true", ignoreCase = true) &&
+            mainController.bootedGoogleAuthUser == preferredGoogleAuthUser &&
             readiness.turnCount > 0
         if (!hasInMemoryChat) {
             val savedUrl = plannerChatUrl
-                ?.takeIf { it.startsWith("http") && !it.contains("temporary=true") && !it.endsWith("/new_chat") }
+                ?.takeIf { it.startsWith("http") && !it.contains("temporary=true") && !it.contains("/new_chat") }
             if (savedUrl != null) {
                 mainController.openPlaygroundUrl(savedUrl)
             } else {
@@ -336,7 +381,9 @@ class TaskPlaygroundPoolController {
             _poolState.update { it.withSlotStatus(TaskPoolSlot.LOW_1, mapped) }
             if (readiness.status == PlaygroundStatus.LOGIN_REQUIRED) return null
             if (readiness.status == PlaygroundStatus.READY) {
-                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) || readiness.turnCount > 0
+                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) ||
+                    readiness.turnCount > 0 ||
+                    low1Controller.bootedGoogleAuthUser != preferredGoogleAuthUser
                 if (wrongMode) {
                     _poolState.update { it.withSlotStatus(TaskPoolSlot.LOW_1, PoolSlotStatus.LOADING) }
                     low1Controller.openNewPlaygroundChat(temporary = true)
@@ -371,7 +418,9 @@ class TaskPlaygroundPoolController {
             val status = mapReadinessToSlotStatus(readiness.status)
             _poolState.update { it.withSlotStatus(slot, status) }
             if (readiness.status == PlaygroundStatus.READY) {
-                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) || readiness.turnCount > 0
+                val wrongMode = !readiness.url.contains("temporary=true", ignoreCase = true) ||
+                    readiness.turnCount > 0 ||
+                    controller.bootedGoogleAuthUser != preferredGoogleAuthUser
                 if (wrongMode) {
                     _poolState.update { it.withSlotStatus(slot, PoolSlotStatus.LOADING) }
                     controller.openNewPlaygroundChat(temporary = true)
@@ -484,11 +533,14 @@ class TaskPlaygroundPoolController {
 fun TaskPlaygroundPoolHost(
     poolController: TaskPlaygroundPoolController,
     engineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
+    preferredGoogleAuthUser: String = "",
     keepAliveInBackground: Boolean = false,
     onSlotPageStarted: (TaskPoolSlot, String?) -> Unit,
     onSlotPageFinished: (TaskPoolSlot) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val mainInitialUrl = PlaygroundWebBridge.buildChatUrl(temporary = false, authUser = preferredGoogleAuthUser)
+    val tempInitialUrl = PlaygroundWebBridge.buildChatUrl(temporary = true, authUser = preferredGoogleAuthUser)
     // Hidden behind main UI with full layout bounds so Angular/React DOM/getBoundingClientRect checks always succeed
     Box(
         modifier = modifier
@@ -499,7 +551,7 @@ fun TaskPlaygroundPoolHost(
             TaskEngineProfile.HYDROGEN_ARENA_HAIKU -> {
                 PoolSlotWebView(
                     slot = TaskPoolSlot.MAIN,
-                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    initialUrl = mainInitialUrl,
                     controller = poolController.mainController,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
@@ -517,7 +569,7 @@ fun TaskPlaygroundPoolHost(
             TaskEngineProfile.HYDROGEN_LIVE_THINKING -> {
                 PoolSlotWebView(
                     slot = TaskPoolSlot.MAIN,
-                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    initialUrl = mainInitialUrl,
                     controller = poolController.mainController,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
@@ -525,7 +577,7 @@ fun TaskPlaygroundPoolHost(
                 )
                 PoolSlotWebView(
                     slot = TaskPoolSlot.LOW_1,
-                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    initialUrl = tempInitialUrl,
                     controller = poolController.low1Controller,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
@@ -535,7 +587,7 @@ fun TaskPlaygroundPoolHost(
             TaskEngineProfile.HYDROGEN_HIGH_SOLO -> {
                 PoolSlotWebView(
                     slot = TaskPoolSlot.MAIN,
-                    initialUrl = PlaygroundWebBridge.NEW_CHAT_URL,
+                    initialUrl = mainInitialUrl,
                     controller = poolController.mainController,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.MAIN, url) },
@@ -543,7 +595,7 @@ fun TaskPlaygroundPoolHost(
                 )
                 PoolSlotWebView(
                     slot = TaskPoolSlot.LOW_1,
-                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    initialUrl = tempInitialUrl,
                     controller = poolController.low1Controller,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_1, url) },
@@ -551,7 +603,7 @@ fun TaskPlaygroundPoolHost(
                 )
                 PoolSlotWebView(
                     slot = TaskPoolSlot.LOW_2,
-                    initialUrl = PlaygroundWebBridge.TEMP_CHAT_URL,
+                    initialUrl = tempInitialUrl,
                     controller = poolController.low2Controller,
                     keepAliveInBackground = keepAliveInBackground,
                     onPageStarted = { url -> onSlotPageStarted(TaskPoolSlot.LOW_2, url) },
@@ -668,6 +720,11 @@ private fun PoolSlotWebView(
                     }
 
                     controller.attach(this, desktopMode = false, textZoomPercent = 100)
+                    if (slot != TaskPoolSlot.ARENA) {
+                        controller.bootedGoogleAuthUser = PlaygroundWebBridge.extractGoogleAuthUser(initialUrl)
+                            ?.let(PlaygroundWebBridge::normalizeAuthUserValue)
+                            ?: ""
+                    }
                     loadUrl(initialUrl)
                     webViewInstance = this
                 }

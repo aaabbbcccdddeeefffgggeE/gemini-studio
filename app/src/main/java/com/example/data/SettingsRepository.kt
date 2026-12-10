@@ -44,7 +44,9 @@ data class StudioPreferences(
     val structuredOutputSchemaJson: String = StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
     val showTaskModeExperimental: Boolean = true,
     val taskEngineProfile: TaskEngineProfile = TaskEngineProfile.HYDROGEN_ARENA_HAIKU,
-    val keepTabsAliveScreenOff: Boolean = false
+    val keepTabsAliveScreenOff: Boolean = false,
+    val preferredGoogleAuthUser: String = "",
+    val primaryGoogleAccountEmail: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -73,6 +75,8 @@ class SettingsRepository(private val context: Context) {
         val SHOW_TASK_MODE_EXPERIMENTAL = booleanPreferencesKey("show_task_mode_experimental")
         val TASK_ENGINE_PROFILE = stringPreferencesKey("task_engine_profile")
         val KEEP_TABS_ALIVE_SCREEN_OFF = booleanPreferencesKey("keep_tabs_alive_screen_off")
+        val PREFERRED_GOOGLE_AUTH_USER = stringPreferencesKey("preferred_google_auth_user")
+        val PRIMARY_GOOGLE_ACCOUNT_EMAIL = stringPreferencesKey("primary_google_account_email")
     }
 
     val preferencesFlow: Flow<StudioPreferences> = context.studioDataStore.data.map { prefs ->
@@ -109,7 +113,9 @@ class SettingsRepository(private val context: Context) {
                 ?: StudioCatalog.DEFAULT_STRUCTURED_SCHEMA_JSON,
             showTaskModeExperimental = prefs[Keys.SHOW_TASK_MODE_EXPERIMENTAL] ?: true,
             taskEngineProfile = TaskEngineProfile.fromId(prefs[Keys.TASK_ENGINE_PROFILE]),
-            keepTabsAliveScreenOff = prefs[Keys.KEEP_TABS_ALIVE_SCREEN_OFF] ?: false
+            keepTabsAliveScreenOff = prefs[Keys.KEEP_TABS_ALIVE_SCREEN_OFF] ?: false,
+            preferredGoogleAuthUser = prefs[Keys.PREFERRED_GOOGLE_AUTH_USER] ?: "",
+            primaryGoogleAccountEmail = prefs[Keys.PRIMARY_GOOGLE_ACCOUNT_EMAIL] ?: ""
         )
     }
 
@@ -203,5 +209,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepTabsAliveScreenOff(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.KEEP_TABS_ALIVE_SCREEN_OFF] = enabled }
+    }
+
+    suspend fun setPreferredGoogleAuthUser(authUser: String) {
+        context.studioDataStore.edit { it[Keys.PREFERRED_GOOGLE_AUTH_USER] = authUser.trim() }
+    }
+
+    suspend fun setPrimaryGoogleAccountEmail(email: String) {
+        context.studioDataStore.edit { it[Keys.PRIMARY_GOOGLE_ACCOUNT_EMAIL] = email.trim().lowercase() }
     }
 }

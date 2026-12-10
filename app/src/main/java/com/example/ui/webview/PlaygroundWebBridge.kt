@@ -25,7 +25,8 @@ enum class PlaygroundStatus {
 data class PlaygroundReadiness(
     val status: PlaygroundStatus,
     val url: String = "",
-    val turnCount: Int = 0
+    val turnCount: Int = 0,
+    val accountEmail: String = ""
 )
 
 data class PlaygroundToolsStatus(
@@ -124,18 +125,207 @@ object PlaygroundWebBridge {
         return latestUrl
     }
 
-    suspend fun openNewChat(webView: WebView, temporary: Boolean = false) {
+    fun isAiStudioUrl(url: String?): Boolean {
+        val host = extractHost(url) ?: return false
+        return host == "aistudio.google.com" ||
+            host.endsWith(".aistudio.google.com") ||
+            host == "makersuite.google.com"
+    }
+
+    private fun isGoogleAccountOrStudioHost(url: String?): Boolean {
+        if (isAiStudioUrl(url)) return true
+        val host = extractHost(url) ?: return false
+        return host == "accounts.google.com" ||
+            host.endsWith(".accounts.google.com") ||
+            host == "myaccount.google.com" ||
+            host == "accounts.youtube.com"
+    }
+
+    private fun extractHost(url: String?): String? {
+        val trimmed = url?.trim().orEmpty()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        val viaUri = runCatching { java.net.URI(trimmed).host?.lowercase() }.getOrNull()
+        if (!viaUri.isNullOrBlank()) return viaUri
+        return Regex("^https?://([^/:?#]+)", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.getOrNull(1)?.lowercase()
+    }
+
+    fun normalizeAuthUserValue(raw: String?): String {
+        val clean = raw?.trim().orEmpty()
+        return if (clean.isBlank() || clean == "0") "" else clean
+    }
+
+    fun extractGoogleAuthUser(url: String?): String? {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isBlank() || !isGoogleAccountOrStudioHost(trimmed)) return null
+        return extractGoogleAuthUserInternal(trimmed, depth = 0)
+    }
+
+    private fun extractGoogleAuthUserInternal(url: String, depth: Int): String? {
+        if (depth > 2) return null
+        val host = extractHost(url).orEmpty()
+        val beforeHash = url.substringBefore("#")
+        val hashPart = url.substringAfter("#", "")
+        val query = beforeHash.substringAfter("?", "")
+        val path = beforeHash.substringBefore("?")
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringAfter("/", "")
+            .let { "/$it" }
+
+        val nestedUrls = mutableListOf<String>()
+        var accountChooserEmail: String? = null
+        if (query.isNotBlank()) {
+            for (param in query.split("&")) {
+                if (param.isBlank()) continue
+                val key = param.substringBefore("=")
+                val rawVal = param.substringAfter("=", "")
+                val decodedVal = runCatching {
+                    java.net.URLDecoder.decode(rawVal, "UTF-8")
+                }.getOrDefault(rawVal).trim()
+                when {
+                    key.equals("authuser", ignoreCase = true) -> {
+                        if (decodedVal.isNotBlank()) return decodedVal
+                    }
+                    key.equals("continue", ignoreCase = true) ||
+                        key.equals("followup", ignoreCase = true) -> {
+                        if (decodedVal.startsWith("http://", ignoreCase = true) ||
+                            decodedVal.startsWith("https://", ignoreCase = true)
+                        ) {
+                            nestedUrls += decodedVal
+                        }
+                    }
+                    key.equals("Email", ignoreCase = true) &&
+                        host.contains("accounts.google.com") &&
+                        (path.contains("AccountChooser", ignoreCase = true) ||
+                            path.contains("CheckCookie", ignoreCase = true)) &&
+                        decodedVal.contains("@") -> {
+                        accountChooserEmail = decodedVal
+                    }
+                }
+            }
+        }
+
+        val pathSlot = Regex("^/u/(\\d+)(?:/|\$)").find(path)?.groupValues?.getOrNull(1)
+        if (!pathSlot.isNullOrBlank()) return pathSlot
+
+        if (hashPart.contains("authuser=", ignoreCase = true)) {
+            val hashQuery = hashPart.substringAfter("?", hashPart)
+            for (param in hashQuery.split("&")) {
+                if (param.substringBefore("=").equals("authuser", ignoreCase = true)) {
+                    val v = runCatching {
+                        java.net.URLDecoder.decode(param.substringAfter("=", ""), "UTF-8")
+                    }.getOrDefault(param.substringAfter("=", "")).trim()
+                    if (v.isNotBlank()) return v
+                }
+            }
+        }
+
+        for (nested in nestedUrls) {
+            if (isGoogleAccountOrStudioHost(nested)) {
+                val found = extractGoogleAuthUserInternal(nested, depth + 1)
+                if (!found.isNullOrBlank()) return found
+            }
+        }
+        return accountChooserEmail
+    }
+
+    fun applyGoogleAuthUser(url: String, authUser: String?): String {
+        val trimmed = url.trim()
+        val normalized = normalizeAuthUserValue(authUser)
+        if (normalized.isEmpty() || !isAiStudioUrl(trimmed)) return trimmed
+
+        val hashPart = trimmed.substringAfter("#", "")
+        val hasHash = trimmed.contains("#")
+        val beforeHash = trimmed.substringBefore("#")
+        val base = beforeHash.substringBefore("?")
+        val query = beforeHash.substringAfter("?", "")
+        val encodedAuth = java.net.URLEncoder.encode(normalized, "UTF-8")
+
+        val pathPart = base
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringAfter("/", "")
+            .let { "/$it" }
+        val existingPathSlot = Regex("^/u/(\\d+)(?:/|\$)").find(pathPart)?.groupValues?.getOrNull(1)
+        if (!existingPathSlot.isNullOrBlank() && existingPathSlot != "0") {
+            return trimmed
+        }
+
+        val params = if (query.isBlank()) mutableListOf() else query.split("&").filter { it.isNotBlank() }.toMutableList()
+        val existingIdx = params.indexOfFirst { it.substringBefore("=").equals("authuser", ignoreCase = true) }
+        if (existingIdx >= 0) {
+            val existingVal = params[existingIdx].substringAfter("=", "").trim()
+            if (existingVal.isBlank() || existingVal == "0") {
+                params[existingIdx] = "authuser=$encodedAuth"
+            } else {
+                return trimmed
+            }
+        } else {
+            params.add("authuser=$encodedAuth")
+        }
+        val rebuilt = if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
+        return if (hasHash && hashPart.isNotEmpty()) "$rebuilt#$hashPart" else rebuilt
+    }
+
+    fun buildChatUrl(temporary: Boolean = false, authUser: String? = null): String {
+        val base = if (temporary) TEMP_CHAT_URL else NEW_CHAT_URL
+        return applyGoogleAuthUser(base, authUser)
+    }
+
+    fun matchesSectionUrl(currentUrl: String?, sectionUrl: String): Boolean {
+        val cleanCur = normalizeComparableSectionUrl(currentUrl.orEmpty())
+        val cleanSec = normalizeComparableSectionUrl(sectionUrl)
+        if (cleanCur.isBlank() || cleanSec.isBlank()) return false
+        return cleanCur.startsWith(cleanSec, ignoreCase = true)
+    }
+
+    private fun normalizeComparableSectionUrl(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return ""
+        val beforeHash = trimmed.substringBefore("#")
+        val base = beforeHash.substringBefore("?").trimEnd('/')
+        return base.replace(Regex("^(https?://[^/]+)/u/\\d+(/|$)", RegexOption.IGNORE_CASE), "$1$2")
+    }
+
+    suspend fun openNewChat(
+        webView: WebView,
+        temporary: Boolean = false,
+        authUser: String? = null
+    ) {
+        val expectedAuth = normalizeAuthUserValue(authUser)
+        val targetUrl = buildChatUrl(temporary = temporary, authUser = expectedAuth)
         withContext(Dispatchers.Main) {
             if (temporary) {
-                webView.loadUrl(TEMP_CHAT_URL)
+                webView.loadUrl(targetUrl)
             } else {
+                val expectedJson = JSONObject.quote(expectedAuth)
                 val clicked = evaluateJsSuspend(
                     webView,
                     """
                     (function() {
                         var h = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
                         if (h.indexOf('aistudio.google.com') === -1) return 'NAV';
-                        if (window.location.href && window.location.href.indexOf('temporary=true') !== -1) return 'NAV';
+                        var href = window.location.href ? String(window.location.href) : '';
+                        if (href.indexOf('temporary=true') !== -1) return 'NAV';
+                        var expectedAuth = $expectedJson;
+                        if (expectedAuth) {
+                            var hasExactAuth = false;
+                            try {
+                                var u = new URL(href);
+                                var qAuth = (u.searchParams.get('authuser') || '').trim();
+                                var uMatch = u.pathname.match(/^\/u\/(\d+)(?:\/|$)/);
+                                var pAuth = uMatch ? uMatch[1] : '';
+                                hasExactAuth = (qAuth === expectedAuth) || (pAuth === expectedAuth);
+                            } catch (e) {}
+                            if (!hasExactAuth && window.__studioBootedAuthUser !== expectedAuth) return 'NAV';
+                        } else if (href.indexOf('authuser=') !== -1 && href.indexOf('authuser=0') === -1) {
+                            return 'NAV';
+                        }
                         var btn = document.querySelector('a[href*="/prompts/new_chat"]:not([href*="temporary"]), button[aria-label*="New prompt" i], button[aria-label*="New chat" i], a[aria-label*="Create new prompt" i]');
                         if (btn) { btn.click(); return 'CLICKED'; }
                         return 'NAV';
@@ -143,7 +333,7 @@ object PlaygroundWebBridge {
                     """.trimIndent()
                 )?.trim('"')
                 if (clicked != "CLICKED") {
-                    webView.loadUrl(NEW_CHAT_URL)
+                    webView.loadUrl(targetUrl)
                 }
             }
         }
@@ -185,9 +375,12 @@ object PlaygroundWebBridge {
                 (function() {
                     var h = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
                     if (h.indexOf('aistudio.google.com') === -1) return 'SKIP';
-                    if (window.location && window.location.search && window.location.search.toLowerCase().indexOf('temporary=true') !== -1) {
-                        var cleanUrl = window.location.pathname;
-                        try { window.history.replaceState(null, '', cleanUrl); } catch (e) {}
+                    if (window.location && window.location.search && window.location.search.toLowerCase().indexOf('temporary=') !== -1) {
+                        try {
+                            var cleanParsed = new URL(window.location.href);
+                            cleanParsed.searchParams.delete('temporary');
+                            window.history.replaceState(null, '', cleanParsed.pathname + cleanParsed.search + cleanParsed.hash);
+                        } catch (e) {}
                     }
                     $QUERY_ALL_DEEP_JS
                     var tempBtns = queryAllDeep(
@@ -1248,7 +1441,8 @@ object PlaygroundWebBridge {
             PlaygroundReadiness(
                 status = status,
                 url = obj.optString("url"),
-                turnCount = obj.optInt("turnCount", 0)
+                turnCount = obj.optInt("turnCount", 0),
+                accountEmail = obj.optString("accountEmail")
             )
         }.getOrDefault(PlaygroundReadiness(status = PlaygroundStatus.LOADING))
     }
@@ -2016,23 +2210,48 @@ object PlaygroundWebBridge {
         (function() {
             var currentUrl = (window.location && window.location.href) ? String(window.location.href) : '';
             var host = (window.location && window.location.hostname) ? window.location.hostname.toLowerCase() : '';
+            var pathname = (window.location && window.location.pathname) ? window.location.pathname.toLowerCase() : '';
             if (host.indexOf('accounts.google.com') !== -1) {
-                return JSON.stringify({ status: 'LOGIN_REQUIRED', url: currentUrl, turnCount: 0 });
+                return JSON.stringify({ status: 'LOGIN_REQUIRED', url: currentUrl, turnCount: 0, accountEmail: '' });
             }
             if (host.indexOf('aistudio.google.com') === -1) {
-                return JSON.stringify({ status: 'WRONG_PAGE', url: currentUrl, turnCount: 0 });
+                return JSON.stringify({ status: 'WRONG_PAGE', url: currentUrl, turnCount: 0, accountEmail: '' });
             }
             $QUERY_ALL_DEEP_JS
             $FIND_PROMPT_INPUT_JS
+            var accountEmail = '';
+            try {
+                var accEls = queryAllDeep(
+                    document,
+                    'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], ' +
+                    'a[aria-label*="Аккаунт Google" i], button[aria-label*="Аккаунт Google" i], ' +
+                    'header a[aria-label*="@"], header button[aria-label*="@"], [class*="gb_" i][aria-label*="@"]'
+                );
+                for (var ae = 0; ae < accEls.length; ae++) {
+                    var el = accEls[ae];
+                    if (el.closest && el.closest('main, ms-chat-turn, ms-prompt-input-wrapper')) continue;
+                    var lbl = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-email') || '');
+                    var match = lbl.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/);
+                    if (match && match[1]) {
+                        accountEmail = match[1].toLowerCase();
+                        break;
+                    }
+                }
+            } catch (e) {}
             var turns = queryAllDeep(document, 'ms-chat-turn').length;
             if (findPromptInput()) {
-                return JSON.stringify({ status: 'READY', url: currentUrl, turnCount: turns });
+                return JSON.stringify({ status: 'READY', url: currentUrl, turnCount: turns, accountEmail: accountEmail });
             }
             var signInEl = document.querySelector('a[href*="ServiceLogin"], a[href*="accounts.google.com"]');
             if (signInEl) {
-                return JSON.stringify({ status: 'LOGIN_REQUIRED', url: currentUrl, turnCount: turns });
+                return JSON.stringify({ status: 'LOGIN_REQUIRED', url: currentUrl, turnCount: turns, accountEmail: accountEmail });
             }
-            return JSON.stringify({ status: 'LOADING', url: currentUrl, turnCount: turns });
+            var strippedPath = pathname.replace(/^\/u\/\d+/, '');
+            if (document.readyState === 'complete' &&
+                /^\/(apikey|library|usage|apps|live|settings)(\/|$)/.test(strippedPath)) {
+                return JSON.stringify({ status: 'WRONG_PAGE', url: currentUrl, turnCount: turns, accountEmail: accountEmail });
+            }
+            return JSON.stringify({ status: 'LOADING', url: currentUrl, turnCount: turns, accountEmail: accountEmail });
         })();
     """.trimIndent()
 }

@@ -10,6 +10,12 @@ class StudioWebViewController {
     private var webViewRef: WeakReference<WebView>? = null
     private var defaultMobileUserAgent: String? = null
 
+    @Volatile
+    var preferredGoogleAuthUser: String = ""
+
+    @Volatile
+    var bootedGoogleAuthUser: String = ""
+
     fun attach(webView: WebView, desktopMode: Boolean, textZoomPercent: Int) {
         webViewRef = WeakReference(webView)
         if (defaultMobileUserAgent == null) {
@@ -21,11 +27,18 @@ class StudioWebViewController {
         setTextZoom(textZoomPercent)
     }
 
+    fun resolveOutgoingUrl(url: String): String {
+        if (!PlaygroundWebBridge.isAiStudioUrl(url)) return url
+        val stripped = PlaygroundWebBridge.stripTemporaryChatParam(url)
+        return PlaygroundWebBridge.applyGoogleAuthUser(stripped, preferredGoogleAuthUser)
+    }
+
     fun loadUrl(url: String) {
-        val safeUrl = if (url.contains("aistudio.google.com", ignoreCase = true)) {
-            PlaygroundWebBridge.stripTemporaryChatParam(url)
-        } else {
-            url
+        val safeUrl = resolveOutgoingUrl(url)
+        if (PlaygroundWebBridge.isAiStudioUrl(safeUrl)) {
+            bootedGoogleAuthUser = PlaygroundWebBridge.extractGoogleAuthUser(safeUrl)
+                ?.let(PlaygroundWebBridge::normalizeAuthUserValue)
+                ?: PlaygroundWebBridge.normalizeAuthUserValue(preferredGoogleAuthUser)
         }
         webViewRef?.get()?.loadUrl(safeUrl)
     }
@@ -181,12 +194,29 @@ class StudioWebViewController {
 
     suspend fun openNewPlaygroundChat(temporary: Boolean = false) {
         val webView = webViewRef?.get() ?: return
-        PlaygroundWebBridge.openNewChat(webView, temporary = temporary)
+        val expected = PlaygroundWebBridge.normalizeAuthUserValue(preferredGoogleAuthUser)
+        if (bootedGoogleAuthUser != expected) {
+            val targetUrl = PlaygroundWebBridge.buildChatUrl(temporary = temporary, authUser = expected)
+            bootedGoogleAuthUser = expected
+            PlaygroundWebBridge.openUrl(webView, targetUrl)
+            return
+        }
+        bootedGoogleAuthUser = expected
+        PlaygroundWebBridge.openNewChat(webView, temporary = temporary, authUser = expected)
     }
 
     suspend fun openPlaygroundUrl(url: String) {
         val webView = webViewRef?.get() ?: return
-        PlaygroundWebBridge.openUrl(webView, url)
+        val resolved = if (PlaygroundWebBridge.isAiStudioUrl(url)) {
+            PlaygroundWebBridge.applyGoogleAuthUser(url, preferredGoogleAuthUser).also {
+                bootedGoogleAuthUser = PlaygroundWebBridge.extractGoogleAuthUser(it)
+                    ?.let(PlaygroundWebBridge::normalizeAuthUserValue)
+                    ?: PlaygroundWebBridge.normalizeAuthUserValue(preferredGoogleAuthUser)
+            }
+        } else {
+            url
+        }
+        PlaygroundWebBridge.openUrl(webView, resolved)
     }
 
     suspend fun sendPromptToPlayground(

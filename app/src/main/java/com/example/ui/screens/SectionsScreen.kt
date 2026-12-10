@@ -61,6 +61,7 @@ import com.example.model.SectionKind
 import com.example.model.StudioCatalog
 import com.example.model.StudioSection
 import com.example.model.VisitedPage
+import com.example.ui.webview.PlaygroundWebBridge
 
 @Composable
 fun SectionsScreen(
@@ -100,7 +101,7 @@ fun SectionsScreen(
             }
 
             items(visibleSections, key = { it.id }) { section ->
-                val isActive = currentUrl.startsWith(section.url, ignoreCase = true)
+                val isActive = PlaygroundWebBridge.matchesSectionUrl(currentUrl, section.url)
                 SectionCard(
                     section = section,
                     isActive = isActive,

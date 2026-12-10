@@ -160,8 +160,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             val initialPrefs = resolveColdLaunchPreferences(rawPrefs)
             val savedSessions = chatHistoryRepository.loadSessions()
-            val startUrl = PlaygroundWebBridge.stripTemporaryChatParam(
-                StudioCatalog.sectionById(initialPrefs.startSectionId).url
+            val initialAuthUser = PlaygroundWebBridge.normalizeAuthUserValue(initialPrefs.preferredGoogleAuthUser)
+            webViewController.preferredGoogleAuthUser = initialAuthUser
+            taskPoolController.setPreferredGoogleAuthUser(initialAuthUser)
+            val startUrl = PlaygroundWebBridge.applyGoogleAuthUser(
+                PlaygroundWebBridge.stripTemporaryChatParam(
+                    StudioCatalog.sectionById(initialPrefs.startSectionId).url
+                ),
+                initialAuthUser
             )
             val profile = initialPrefs.taskEngineProfile
             val (initCmdThinking, initExecThinking) = resolveTaskThinkingLevels(
@@ -194,6 +200,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             syncBackgroundKeepAliveService()
             settingsRepository.preferencesFlow.collect { prefs ->
                 val curProfile = prefs.taskEngineProfile
+                val normalizedAuth = PlaygroundWebBridge.normalizeAuthUserValue(prefs.preferredGoogleAuthUser)
+                webViewController.preferredGoogleAuthUser = normalizedAuth
+                taskPoolController.setPreferredGoogleAuthUser(normalizedAuth)
                 val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
                     requested = prefs.thinkingLevel,
                     usePlayground = prefs.usePlaygroundBridge,
@@ -271,11 +280,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val normalizedTarget = targetUrl?.let(::normalizeUrl)?.let { raw ->
             if (mode == StudioWorkspaceMode.WEB_STUDIO) {
-                PlaygroundWebBridge.stripTemporaryChatParam(raw)
+                observeGoogleAccountFromUrl(raw)
+                val auth = _uiState.value.preferences.preferredGoogleAuthUser
+                PlaygroundWebBridge.applyGoogleAuthUser(
+                    PlaygroundWebBridge.stripTemporaryChatParam(raw),
+                    auth
+                )
             } else {
                 raw
             }
         }
+        val currentPreferredAuth = PlaygroundWebBridge.normalizeAuthUserValue(
+            _uiState.value.preferences.preferredGoogleAuthUser
+        )
         var urlToLoad: String? = null
         var resolvedCurrentUrl = _uiState.value.currentUrl
         _uiState.update { state ->
@@ -284,12 +301,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 mode == StudioWorkspaceMode.ARENA_WEB &&
                     !isArenaHostUrl(state.currentUrl) -> StudioCatalog.ARENA_URL
                 mode == StudioWorkspaceMode.WEB_STUDIO &&
-                    isArenaHostUrl(state.currentUrl) -> PlaygroundWebBridge.stripTemporaryChatParam(
-                        StudioCatalog.sectionById(state.preferences.startSectionId).url
+                    isArenaHostUrl(state.currentUrl) -> PlaygroundWebBridge.applyGoogleAuthUser(
+                        PlaygroundWebBridge.stripTemporaryChatParam(
+                            StudioCatalog.sectionById(state.preferences.startSectionId).url
+                        ),
+                        currentPreferredAuth
                     )
                 mode == StudioWorkspaceMode.WEB_STUDIO ->
-                    PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl)
-                else -> PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl)
+                    PlaygroundWebBridge.applyGoogleAuthUser(
+                        PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl),
+                        currentPreferredAuth
+                    )
+                mode == StudioWorkspaceMode.ARENA_WEB -> state.currentUrl
+                else -> PlaygroundWebBridge.applyGoogleAuthUser(
+                    PlaygroundWebBridge.stripTemporaryChatParam(state.currentUrl),
+                    currentPreferredAuth
+                )
             }
             resolvedCurrentUrl = resolvedUrl
             if (mode.isWebWorkspace && (normalizedTarget != null || resolvedUrl != state.currentUrl)) {
@@ -312,7 +339,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         urlToLoad?.let { webViewController.loadUrl(it) }
         if (mode == StudioWorkspaceMode.GEMINI_APP && _uiState.value.preferences.usePlaygroundBridge) {
-            refreshPlaygroundReadiness()
+            val needReloadForAccount = webViewController.hasAttachedWebView() &&
+                webViewController.bootedGoogleAuthUser != currentPreferredAuth
+            if (needReloadForAccount) {
+                viewModelScope.launch {
+                    webViewController.openNewPlaygroundChat(temporary = false)
+                    delay(450L)
+                    refreshPlaygroundReadiness()
+                }
+            } else {
+                refreshPlaygroundReadiness()
+            }
+            if (_uiState.value.preferences.taskModeEnabled || _uiState.value.taskAgentState.hasActiveBrowserSession) {
+                viewModelScope.launch {
+                    taskPoolController.syncAiStudioSlotsForAccount(
+                        profile = _uiState.value.preferences.taskEngineProfile,
+                        authUser = currentPreferredAuth
+                    )
+                }
+            }
         }
         if (mode == StudioWorkspaceMode.GEMINI_APP || mode == StudioWorkspaceMode.WEB_STUDIO) {
             scheduleTemporaryChatDisableSweep()
@@ -338,8 +383,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             StudioWorkspaceMode.WEB_STUDIO
         }
+        if (targetMode == StudioWorkspaceMode.WEB_STUDIO) {
+            observeGoogleAccountFromUrl(rawNormalized)
+        }
+        val currentPreferredAuth = _uiState.value.preferences.preferredGoogleAuthUser
         val normalized = if (targetMode == StudioWorkspaceMode.WEB_STUDIO) {
-            PlaygroundWebBridge.stripTemporaryChatParam(rawNormalized)
+            PlaygroundWebBridge.applyGoogleAuthUser(
+                PlaygroundWebBridge.stripTemporaryChatParam(rawNormalized),
+                currentPreferredAuth
+            )
         } else {
             rawNormalized
         }
@@ -688,7 +740,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
+                val expectedAuth = PlaygroundWebBridge.normalizeAuthUserValue(
+                    _uiState.value.preferences.preferredGoogleAuthUser
+                )
+                if (webViewController.bootedGoogleAuthUser != expectedAuth) {
+                    webViewController.openNewPlaygroundChat(temporary = false)
+                    delay(700L)
+                }
                 var readiness = webViewController.inspectPlaygroundReadiness()
+                observeGoogleAccountFromReadiness(readiness)
                 if (readiness.status == PlaygroundStatus.WRONG_PAGE) {
                     webViewController.openNewPlaygroundChat(temporary = false)
                     delay(700L)
@@ -1939,6 +1999,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 if (cur.activeWorkspaceMode == StudioWorkspaceMode.ARENA_WEB) return@launch
 
                 val readiness = webViewController.inspectPlaygroundReadiness()
+                observeGoogleAccountFromReadiness(readiness)
                 val mappedStatus = when {
                     readiness.status == PlaygroundStatus.WRONG_PAGE &&
                         (readiness.url.isBlank() || readiness.url == "about:blank") -> PlaygroundStatus.LOADING
@@ -2058,8 +2119,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                // 1. Wait briefly for background Playground WebView to finish loading
+                // 1. Ensure Playground WebView matches active Google account and wait briefly for load
+                val expectedAuth = PlaygroundWebBridge.normalizeAuthUserValue(
+                    _uiState.value.preferences.preferredGoogleAuthUser
+                )
+                if (webViewController.hasAttachedWebView() &&
+                    webViewController.bootedGoogleAuthUser != expectedAuth
+                ) {
+                    webViewController.openNewPlaygroundChat(temporary = false)
+                    delay(800L)
+                }
                 var readiness = webViewController.inspectPlaygroundReadiness()
+                observeGoogleAccountFromReadiness(readiness)
                 if (readiness.status == PlaygroundStatus.WRONG_PAGE) {
                     webViewController.openNewPlaygroundChat(temporary = false)
                     delay(800L)
@@ -2966,7 +3037,96 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(promptDraft = content) }
     }
 
+    fun onNavigationUrlIntercepted(url: String) {
+        observeGoogleAccountFromUrl(url)
+    }
+
+    fun clearGoogleAccountPreference() {
+        updatePreferredGoogleAuthUser("")
+        _uiState.update {
+            it.copy(preferences = it.preferences.copy(primaryGoogleAccountEmail = ""))
+        }
+        viewModelScope.launch {
+            settingsRepository.setPrimaryGoogleAccountEmail("")
+        }
+    }
+
+    internal fun observeGoogleAccountFromUrl(url: String?) {
+        if (url.isNullOrBlank()) return
+        if (isArenaHostUrl(url)) return
+        val extracted = PlaygroundWebBridge.extractGoogleAuthUser(url) ?: return
+        applyDetectedGoogleAuthUser(extracted)
+    }
+
+    private fun observeGoogleAccountFromReadiness(readiness: com.example.ui.webview.PlaygroundReadiness) {
+        observeGoogleAccountFromUrl(readiness.url)
+        val detectedEmail = readiness.accountEmail.trim()
+        if (detectedEmail.isBlank()) return
+        val prefs = _uiState.value.preferences
+        val currentPreferred = PlaygroundWebBridge.normalizeAuthUserValue(prefs.preferredGoogleAuthUser)
+        val normalizedUrlAuth = PlaygroundWebBridge.normalizeAuthUserValue(
+            PlaygroundWebBridge.extractGoogleAuthUser(readiness.url)
+        )
+        val primaryEmail = prefs.primaryGoogleAccountEmail.trim()
+
+        if (primaryEmail.isBlank()) {
+            if (currentPreferred.isBlank() && normalizedUrlAuth.isBlank()) {
+                _uiState.update { it.copy(preferences = it.preferences.copy(primaryGoogleAccountEmail = detectedEmail)) }
+                viewModelScope.launch { settingsRepository.setPrimaryGoogleAccountEmail(detectedEmail) }
+            }
+            return
+        }
+
+        if (detectedEmail.equals(primaryEmail, ignoreCase = true)) {
+            if (currentPreferred.isNotBlank() &&
+                normalizedUrlAuth.isBlank() &&
+                webViewController.bootedGoogleAuthUser == currentPreferred &&
+                readiness.status == PlaygroundStatus.READY
+            ) {
+                updatePreferredGoogleAuthUser("")
+            }
+        } else if (currentPreferred.isBlank()) {
+            updatePreferredGoogleAuthUser(detectedEmail)
+        }
+    }
+
+    private fun applyDetectedGoogleAuthUser(rawAuth: String?) {
+        if (rawAuth == null) return
+        val primaryEmail = _uiState.value.preferences.primaryGoogleAccountEmail.trim()
+        val normalized = if (primaryEmail.isNotBlank() && rawAuth.trim().equals(primaryEmail, ignoreCase = true)) {
+            ""
+        } else {
+            PlaygroundWebBridge.normalizeAuthUserValue(rawAuth)
+        }
+        updatePreferredGoogleAuthUser(normalized)
+    }
+
+    private fun updatePreferredGoogleAuthUser(nextAuthRaw: String) {
+        val normalized = PlaygroundWebBridge.normalizeAuthUserValue(nextAuthRaw)
+        val current = PlaygroundWebBridge.normalizeAuthUserValue(_uiState.value.preferences.preferredGoogleAuthUser)
+        webViewController.preferredGoogleAuthUser = normalized
+        taskPoolController.setPreferredGoogleAuthUser(normalized)
+        if (normalized == current) return
+
+        _uiState.update {
+            it.copy(preferences = it.preferences.copy(preferredGoogleAuthUser = normalized))
+        }
+        viewModelScope.launch {
+            settingsRepository.setPreferredGoogleAuthUser(normalized)
+            val stateSnap = _uiState.value
+            if (stateSnap.preferences.usePlaygroundBridge &&
+                (stateSnap.preferences.taskModeEnabled || stateSnap.taskAgentState.hasActiveBrowserSession)
+            ) {
+                taskPoolController.syncAiStudioSlotsForAccount(
+                    profile = stateSnap.preferences.taskEngineProfile,
+                    authUser = normalized
+                )
+            }
+        }
+    }
+
     fun onPageStarted(url: String?, canBack: Boolean, canForward: Boolean) {
+        observeGoogleAccountFromUrl(url)
         _uiState.update {
             val isLoginUrl = url?.contains("accounts.google.com", ignoreCase = true) == true
             val isAlreadyOnAiStudio = it.playgroundStatus == PlaygroundStatus.READY &&
@@ -3010,6 +3170,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun onHistoryUpdated(url: String?, canBack: Boolean, canForward: Boolean) {
         val prevUrl = _uiState.value.currentUrl
         val nextUrl = url?.takeIf { it.startsWith("http") } ?: prevUrl
+        observeGoogleAccountFromUrl(nextUrl)
         _uiState.update { state ->
             state.copy(
                 currentUrl = nextUrl,
@@ -3037,6 +3198,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onPageFinished(url: String?, title: String?, canBack: Boolean, canForward: Boolean) {
         val safeUrl = url ?: _uiState.value.currentUrl
+        observeGoogleAccountFromUrl(safeUrl)
         val safeTitle = title?.takeIf { it.isNotBlank() } ?: _uiState.value.pageTitle
         _uiState.update { state ->
             val updatedHistory = if (safeUrl.startsWith("http")) {

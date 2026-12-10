@@ -1801,6 +1801,103 @@ class ExampleRobolectricTest {
         assertTrue(ArenaWebBridge.isWrongResponderModel("mimo-v2.8-pro"))
         assertFalse(ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high"))
     }
+
+    @Test
+    fun `google authuser helpers extract, apply, preserve across sections, and never touch arena or external domains`() {
+        assertEquals("1", PlaygroundWebBridge.extractGoogleAuthUser("https://aistudio.google.com/prompts/new_chat?authuser=1"))
+        assertEquals("2", PlaygroundWebBridge.extractGoogleAuthUser("https://aistudio.google.com/u/2/library"))
+        assertEquals(
+            "1",
+            PlaygroundWebBridge.extractGoogleAuthUser(
+                "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Faistudio.google.com%2F%3Fauthuser%3D1"
+            )
+        )
+        assertEquals(
+            "second@gmail.com",
+            PlaygroundWebBridge.extractGoogleAuthUser(
+                "https://accounts.google.com/AccountChooser?Email=second%40gmail.com&continue=https%3A%2F%2Faistudio.google.com%2F"
+            )
+        )
+        assertEquals("0", PlaygroundWebBridge.extractGoogleAuthUser("https://aistudio.google.com/prompts/new_chat?authuser=0"))
+        assertNull(PlaygroundWebBridge.extractGoogleAuthUser("https://arena.ai/?mode=direct&authuser=1"))
+        assertNull(PlaygroundWebBridge.extractGoogleAuthUser("https://ai.google.dev/gemini-api/docs?authuser=1"))
+
+        assertEquals(
+            "https://aistudio.google.com/prompts/new_chat?authuser=1",
+            PlaygroundWebBridge.applyGoogleAuthUser("https://aistudio.google.com/prompts/new_chat", "1")
+        )
+        assertEquals(
+            "https://aistudio.google.com/prompts/new_chat?temporary=true&authuser=1",
+            PlaygroundWebBridge.buildChatUrl(temporary = true, authUser = "1")
+        )
+        assertEquals(
+            "https://aistudio.google.com/prompts/new_chat?authuser=1",
+            PlaygroundWebBridge.stripTemporaryChatParam("https://aistudio.google.com/prompts/new_chat?temporary=true&authuser=1")
+        )
+        // Arena and third-party URLs must NEVER receive Google authuser parameters
+        assertEquals(
+            "https://arena.ai/?mode=direct",
+            PlaygroundWebBridge.applyGoogleAuthUser("https://arena.ai/?mode=direct", "1")
+        )
+        assertEquals(
+            "https://ai.google.dev/gemini-api/docs",
+            PlaygroundWebBridge.applyGoogleAuthUser("https://ai.google.dev/gemini-api/docs", "1")
+        )
+
+        // Sections screen must recognize active section even with authuser or /u/1/
+        assertTrue(
+            PlaygroundWebBridge.matchesSectionUrl(
+                "https://aistudio.google.com/prompts/new_chat?authuser=1",
+                "https://aistudio.google.com/prompts/new_chat"
+            )
+        )
+        assertTrue(
+            PlaygroundWebBridge.matchesSectionUrl(
+                "https://aistudio.google.com/u/1/apikey?authuser=1",
+                "https://aistudio.google.com/apikey"
+            )
+        )
+    }
+
+    @Test
+    fun `studioViewModel preserves non-primary account on Sections and Gemini while keeping arena untouched`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        // User switches to secondary Google account (#1) in Web Studio
+        vm.onNavigationUrlIntercepted("https://aistudio.google.com/prompts/new_chat?authuser=1")
+        assertEquals("1", vm.uiState.value.preferences.preferredGoogleAuthUser)
+        assertEquals("1", vm.webViewController.preferredGoogleAuthUser)
+        assertEquals("1", vm.taskPoolController.preferredGoogleAuthUser)
+        assertEquals("", vm.taskPoolController.arenaController.preferredGoogleAuthUser)
+
+        // Even if Angular SPA strips ?authuser=1 from subsequent page history URLs, preference stays "1"
+        vm.onPageFinished("https://aistudio.google.com/library", "Library", canBack = true, canForward = false)
+        assertEquals("1", vm.uiState.value.preferences.preferredGoogleAuthUser)
+
+        // Tapping "Чат" in Sections (which passes bare base URL without authuser) preserves ?authuser=1
+        vm.openUrl(StudioCatalog.sectionById("new_chat").url)
+        assertEquals(StudioWorkspaceMode.WEB_STUDIO, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("https://aistudio.google.com/prompts/new_chat?authuser=1", vm.uiState.value.currentUrl)
+
+        // Switching to Gemini App keeps secondary account active for Playground and AI Studio pool slots
+        vm.switchWorkspaceMode(StudioWorkspaceMode.GEMINI_APP)
+        assertEquals(StudioWorkspaceMode.GEMINI_APP, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("1", vm.webViewController.preferredGoogleAuthUser)
+        assertEquals("1", vm.taskPoolController.preferredGoogleAuthUser)
+        assertEquals("", vm.taskPoolController.arenaController.preferredGoogleAuthUser)
+
+        // Switching to Arena never appends authuser and never clears AI Studio's secondary account
+        vm.switchWorkspaceMode(StudioWorkspaceMode.ARENA_WEB)
+        assertEquals(StudioWorkspaceMode.ARENA_WEB, vm.uiState.value.activeWorkspaceMode)
+        assertEquals("https://arena.ai/", vm.uiState.value.currentUrl)
+        assertEquals("1", vm.uiState.value.preferences.preferredGoogleAuthUser)
+
+        // Explicit switch back to primary account (?authuser=0) resets preference back to ""
+        vm.openUrl("https://aistudio.google.com/prompts/new_chat?authuser=0")
+        assertEquals("", vm.uiState.value.preferences.preferredGoogleAuthUser)
+        assertEquals("https://aistudio.google.com/prompts/new_chat?authuser=0", vm.uiState.value.currentUrl)
+        vm.openUrl(StudioCatalog.sectionById("new_chat").url)
+        assertEquals("https://aistudio.google.com/prompts/new_chat", vm.uiState.value.currentUrl)
+    }
 }
-
-
