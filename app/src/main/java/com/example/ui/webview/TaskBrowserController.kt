@@ -3,6 +3,10 @@ package com.example.ui.webview
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.Base64
 import android.view.MotionEvent
@@ -12,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.data.TaskAgentProtocol
 import com.example.model.BrowserActionResponse
+import com.example.model.DomDiff
 import com.example.model.DomElementInfo
 import com.example.model.DomSnapshot
 import kotlinx.coroutines.CoroutineScope
@@ -28,8 +33,15 @@ import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Collections
 import kotlin.coroutines.resume
+
+data class ActionExecutionOutcome(
+    val message: String,
+    val succeeded: Boolean,
+    val navigated: Boolean = false
+)
 
 class TaskBrowserController {
 
@@ -60,6 +72,7 @@ class TaskBrowserController {
     private var vpnWatchdogJob: Job? = null
     private var manualPinnedMode: TaskRouteMode? = null
     private val directHosts = Collections.synchronizedSet(mutableSetOf<String>())
+    private var lastExtractedSnapshot: DomSnapshot? = null
 
     fun attach(webView: WebView, desktopMode: Boolean = false) {
         appContext = webView.context.applicationContext
@@ -477,24 +490,10 @@ class TaskBrowserController {
     }
 
     suspend fun captureScreenshotBase64(maxWidthPx: Int = 720, quality: Int = 76): String? {
-        val scaledBitmap = withContext(Dispatchers.Main) {
-            val wv = webViewRef?.get() ?: return@withContext null
-            val w = wv.width
-            val h = wv.height
-            if (w <= 8 || h <= 8) return@withContext null
-            runCatching {
-                val scale = (maxWidthPx.toFloat() / w.toFloat()).coerceAtMost(1f)
-                val targetW = (w * scale).toInt().coerceAtLeast(1)
-                val targetH = (h * scale).toInt().coerceAtLeast(1)
-                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
-                val canvas = Canvas(bmp)
-                if (scale < 0.999f) {
-                    canvas.scale(scale, scale)
-                }
-                wv.draw(canvas)
-                bmp
-            }.getOrNull()
-        } ?: return null
+        val scaledBitmap = captureScaledWebViewBitmap(
+            maxWidthPx = maxWidthPx,
+            config = Bitmap.Config.RGB_565
+        ) ?: return null
 
         return withContext(Dispatchers.Default) {
             try {
@@ -509,6 +508,74 @@ class TaskBrowserController {
                 }
             }
         }
+    }
+
+    /**
+     * Renders Set-of-Mark (SoM) numbered bounding boxes matching each DomElementInfo.id
+     * directly onto the captured WebView bitmap. Used on-demand (planning, review,
+     * escalation, or after a failed click) to keep regular executor steps text-only.
+     */
+    suspend fun captureSomAnnotatedScreenshotBase64(
+        elements: List<DomElementInfo>,
+        maxWidthPx: Int = 720,
+        quality: Int = 78
+    ): String? {
+        val bitmap = captureScaledWebViewBitmap(
+            maxWidthPx = maxWidthPx,
+            config = Bitmap.Config.ARGB_8888
+        ) ?: return null
+
+        return withContext(Dispatchers.Default) {
+            try {
+                if (elements.isNotEmpty()) {
+                    drawSomOverlaysOnBitmap(bitmap, elements)
+                }
+                val out = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
+        }
+    }
+
+    private suspend fun captureScaledWebViewBitmap(
+        maxWidthPx: Int,
+        config: Bitmap.Config
+    ): Bitmap? = withContext(Dispatchers.Main) {
+        val wv = webViewRef?.get() ?: return@withContext null
+        val w = wv.width
+        val h = wv.height
+        if (w <= 8 || h <= 8) return@withContext null
+        runCatching {
+            val scale = (maxWidthPx.toFloat() / w.toFloat()).coerceAtMost(1f)
+            val targetW = (w * scale).toInt().coerceAtLeast(1)
+            val targetH = (h * scale).toInt().coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(targetW, targetH, config)
+            val canvas = Canvas(bmp)
+            if (scale < 0.999f) {
+                canvas.scale(scale, scale)
+            }
+            wv.draw(canvas)
+            bmp
+        }.getOrNull()
+    }
+
+    suspend fun extractDomDiffSnapshot(
+        previous: DomSnapshot? = lastExtractedSnapshot
+    ): Pair<DomSnapshot, DomDiff> {
+        val current = extractDomSnapshot()
+        val diff = computeDomDiff(previous, current)
+        lastExtractedSnapshot = current
+        return current to diff
+    }
+
+    fun resetDomDiffBaseline() {
+        lastExtractedSnapshot = null
     }
 
     suspend fun extractDomSnapshot(): DomSnapshot = withContext(Dispatchers.Main) {
@@ -538,6 +605,10 @@ class TaskBrowserController {
                         el.setAttribute('data-task-el-id', String(idx));
                         var cx = Math.round(((rect.left + rect.right) / 2 / vw) * 1000);
                         var cy = Math.round(((rect.top + rect.bottom) / 2 / vh) * 1000);
+                        var left = Math.max(0, Math.min(1000, Math.round((rect.left / vw) * 1000)));
+                        var top = Math.max(0, Math.min(1000, Math.round((rect.top / vh) * 1000)));
+                        var right = Math.max(left, Math.min(1000, Math.round((rect.right / vw) * 1000)));
+                        var bottom = Math.max(top, Math.min(1000, Math.round((rect.bottom / vh) * 1000)));
                         var label = (
                             el.getAttribute('aria-label') ||
                             el.getAttribute('placeholder') ||
@@ -557,7 +628,11 @@ class TaskBrowserController {
                             value: val,
                             href: href,
                             cx: Math.max(0, Math.min(1000, cx)),
-                            cy: Math.max(0, Math.min(1000, cy))
+                            cy: Math.max(0, Math.min(1000, cy)),
+                            left: left,
+                            top: top,
+                            right: right,
+                            bottom: bottom
                         });
                         idx++;
                     }
@@ -592,7 +667,8 @@ class TaskBrowserController {
             url = fallbackUrl,
             title = wv.title.orEmpty(),
             isBlockedOrError = isChromeError,
-            diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null
+            diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null,
+            stateHash = computeStateHash(fallbackUrl, emptyList())
         )
         parseDomSnapshotJson(
             raw = raw,
@@ -602,13 +678,20 @@ class TaskBrowserController {
         )
     }
 
-    suspend fun executeAction(action: BrowserActionResponse, snapshot: DomSnapshot): String {
+    suspend fun executeAction(action: BrowserActionResponse, snapshot: DomSnapshot): String =
+        executeActionWithOutcome(action, snapshot).message
+
+    suspend fun executeActionWithOutcome(
+        action: BrowserActionResponse,
+        snapshot: DomSnapshot
+    ): ActionExecutionOutcome {
         resumeDirectRouteIfNeeded()
-        return when (action.action) {
+        val beforeUrl = currentWebViewUrl().ifBlank { snapshot.url }
+        val outcome = when (action.action) {
             "navigate" -> {
-                val rawUrl = action.url ?: return "Не указан URL для перехода"
+                val rawUrl = action.url ?: return ActionExecutionOutcome("Не указан URL для перехода", succeeded = false)
                 if (!TaskAgentProtocol.isValidNavigationUrl(rawUrl)) {
-                    return "Небезопасный или некорректный URL: ${rawUrl.take(60)}"
+                    return ActionExecutionOutcome("Небезопасный или некорректный URL: ${rawUrl.take(60)}", succeeded = false)
                 }
                 val normalized = normalizeUrl(rawUrl)
                 prepareNavigationAttempt(normalized, forceFreshMode = true) { resolvedAttemptId ->
@@ -625,11 +708,12 @@ class TaskBrowserController {
                 }
                 waitForPageSettle(6500L)
                 val usedDirect = routeState.value.mode == TaskRouteMode.DIRECT
-                if (usedDirect) {
+                val msg = if (usedDirect) {
                     "Перешёл на $normalized (без VPN)"
                 } else {
                     "Перешёл на $normalized"
                 }
+                ActionExecutionOutcome(msg, succeeded = true, navigated = true)
             }
 
             "click" -> {
@@ -662,21 +746,32 @@ class TaskBrowserController {
                 val targetEl = targetId?.let { id -> snapshot.elements.firstOrNull { it.id == id } }
                 val normX = action.x ?: targetEl?.cx
                 val normY = action.y ?: targetEl?.cy
+                var tapPerformed = false
                 if (jsStatus != "CLICKED") {
-                    if (normX != null && normY != null) {
+                    if (normX != null && normY != null && webViewRef?.get() != null) {
                         performCoordinateTap(normX, normY)
-                    } else if (jsStatus == "NOT_FOUND") {
-                        return "Элемент [$targetId] не найден на экране"
+                        tapPerformed = true
+                    } else if (jsStatus == "NOT_FOUND" || jsStatus == "NO_WEBVIEW" || jsStatus == "ERROR") {
+                        return ActionExecutionOutcome("Элемент [$targetId] не найден на экране", succeeded = false)
+                    } else {
+                        return ActionExecutionOutcome("Не указан целевой элемент или координаты для клика", succeeded = false)
                     }
                 }
                 waitForPageSettle(3000L)
+                val afterUrl = currentWebViewUrl().ifBlank { snapshot.url }
+                val navigated = afterUrl.isNotBlank() && !urlsMatchIgnoringSlash(beforeUrl, afterUrl)
                 val label = targetEl?.label?.takeIf { it.isNotBlank() }
                 val coordSuffix = if (normX != null && normY != null) " (x=$normX, y=$normY)" else ""
-                when {
+                val msg = when {
                     label != null && targetId != null -> "Нажал [$targetId] «$label»$coordSuffix"
                     targetId != null -> "Нажал элемент [$targetId]$coordSuffix"
                     else -> "Выполнен клик$coordSuffix"
                 }
+                ActionExecutionOutcome(
+                    message = msg,
+                    succeeded = jsStatus == "CLICKED" || tapPerformed,
+                    navigated = navigated
+                )
             }
 
             "type" -> {
@@ -738,14 +833,26 @@ class TaskBrowserController {
                 if (shouldSubmit) {
                     waitForPageSettle(4500L)
                 } else {
-                    delay(500L)
+                    delay(450L)
                 }
+                val afterUrl = currentWebViewUrl().ifBlank { snapshot.url }
+                val navigated = afterUrl.isNotBlank() && !urlsMatchIgnoringSlash(beforeUrl, afterUrl)
                 if (status == "TYPED") {
-                    "Ввёл текст (${text.take(28)})${if (shouldSubmit) " + Enter" else ""}"
+                    ActionExecutionOutcome(
+                        message = "Ввёл текст (${text.take(28)})${if (shouldSubmit) " + Enter" else ""}",
+                        succeeded = true,
+                        navigated = navigated
+                    )
                 } else {
-                    "Поле ввода не найдено ($status)"
+                    ActionExecutionOutcome(
+                        message = "Поле ввода не найдено ($status)",
+                        succeeded = false,
+                        navigated = navigated
+                    )
                 }
             }
+
+            "wait_for" -> executeSemanticWaitFor(action, beforeUrl)
 
             "scroll" -> {
                 val dir = action.direction.lowercase()
@@ -755,7 +862,7 @@ class TaskBrowserController {
                             webViewRef?.get()?.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
                         }
                         delay(650L)
-                        "Прокрутил в начало страницы"
+                        ActionExecutionOutcome("Прокрутил в начало страницы", succeeded = true)
                     }
                     "bottom" -> {
                         withContext(Dispatchers.Main) {
@@ -765,7 +872,7 @@ class TaskBrowserController {
                             )
                         }
                         delay(650L)
-                        "Прокрутил в конец страницы"
+                        ActionExecutionOutcome("Прокрутил в конец страницы", succeeded = true)
                     }
                     else -> {
                         val isUp = dir == "up"
@@ -777,8 +884,8 @@ class TaskBrowserController {
                                 null
                             )
                         }
-                        delay(750L)
-                        if (isUp) "Прокрутил вверх" else "Прокрутил вниз"
+                        delay(700L)
+                        ActionExecutionOutcome(if (isUp) "Прокрутил вверх" else "Прокрутил вниз", succeeded = true)
                     }
                 }
             }
@@ -788,7 +895,7 @@ class TaskBrowserController {
                     webViewRef?.get()?.evaluateJavascript("window.scrollTo({top: 0, behavior: 'smooth'});", null)
                 }
                 delay(650L)
-                "Прокрутил в начало страницы"
+                ActionExecutionOutcome("Прокрутил в начало страницы", succeeded = true)
             }
 
             "scroll_bottom" -> {
@@ -799,7 +906,7 @@ class TaskBrowserController {
                     )
                 }
                 delay(650L)
-                "Прокрутил в конец страницы"
+                ActionExecutionOutcome("Прокрутил в конец страницы", succeeded = true)
             }
 
             "press_key" -> {
@@ -859,13 +966,19 @@ class TaskBrowserController {
                 } else {
                     delay(450L)
                 }
-                if (status == "PRESSED") "Нажал клавишу $normalizedKey" else "Не удалось нажать $normalizedKey"
+                val afterUrl = currentWebViewUrl().ifBlank { snapshot.url }
+                val navigated = afterUrl.isNotBlank() && !urlsMatchIgnoringSlash(beforeUrl, afterUrl)
+                if (status == "PRESSED") {
+                    ActionExecutionOutcome("Нажал клавишу $normalizedKey", succeeded = true, navigated = navigated)
+                } else {
+                    ActionExecutionOutcome("Не удалось нажать $normalizedKey", succeeded = false, navigated = navigated)
+                }
             }
 
             "refresh" -> {
                 reload()
                 waitForPageSettle(5500L)
-                "Обновил текущую страницу"
+                ActionExecutionOutcome("Обновил текущую страницу", succeeded = true)
             }
 
             "switch_route" -> {
@@ -878,11 +991,12 @@ class TaskBrowserController {
                 }
                 switchRouteTo(targetMode, snapshot.url)
                 waitForPageSettle(6500L)
-                if (targetMode == TaskRouteMode.DIRECT) {
+                val msg = if (targetMode == TaskRouteMode.DIRECT) {
                     "Переключил браузер на прямое подключение (без VPN) и обновил"
                 } else {
                     "Переключил браузер на маршрут через VPN и обновил"
                 }
+                ActionExecutionOutcome(msg, succeeded = true)
             }
 
             "back" -> {
@@ -898,9 +1012,9 @@ class TaskBrowserController {
                 }
                 if (wentBack) {
                     waitForPageSettle(4000L)
-                    "Вернулся назад"
+                    ActionExecutionOutcome("Вернулся назад", succeeded = true, navigated = true)
                 } else {
-                    "Нет предыдущей страницы"
+                    ActionExecutionOutcome("Нет предыдущей страницы", succeeded = false)
                 }
             }
 
@@ -908,13 +1022,158 @@ class TaskBrowserController {
                 val limit = if (action.action == "timer") 120 else 10
                 val secs = action.seconds.coerceIn(1, limit)
                 delay(secs * 1000L)
-                "Подождал $secs сек."
+                ActionExecutionOutcome("Подождал $secs сек.", succeeded = true)
             }
 
-            else -> "Пропустил неизвестное действие (${action.action})"
-        }.also {
-            triggerLivePreviewCapture(force = true)
+            else -> ActionExecutionOutcome("Пропустил неизвестное действие (${action.action})", succeeded = false)
         }
+        triggerLivePreviewCapture(force = true)
+        return outcome
+    }
+
+    private suspend fun executeSemanticWaitFor(
+        action: BrowserActionResponse,
+        beforeUrl: String
+    ): ActionExecutionOutcome {
+        val textTarget = action.text?.trim()?.takeIf { it.isNotBlank() }
+        val selectorTarget = action.selector?.trim()?.takeIf { it.isNotBlank() }
+        val urlContainsTarget = action.urlContains?.trim()?.takeIf { it.isNotBlank() }
+        val effectiveIdleMs = when {
+            action.domIdleMs != null && action.domIdleMs > 0 -> action.domIdleMs.coerceIn(150, 8_000)
+            textTarget == null && selectorTarget == null && urlContainsTarget == null -> 500
+            else -> null
+        }
+        val hardTimeoutMs = (action.timeoutMs ?: (action.seconds * 1000).takeIf { it > 0 } ?: 10_000)
+            .coerceIn(800, 15_000)
+            .toLong()
+
+        val textJson = JSONObject.quote(textTarget ?: "")
+        val selectorJson = JSONObject.quote(selectorTarget ?: "")
+        val urlJson = JSONObject.quote(urlContainsTarget ?: "")
+        val idleMsVal = effectiveIdleMs ?: -1
+
+        // Install a lightweight MutationObserver if waiting for DOM idle or dynamic page changes
+        withContext(Dispatchers.Main) {
+            val wv = webViewRef?.get() ?: return@withContext
+            val initObserverJs = """
+                (function() {
+                    try {
+                        if (window.__taskDomWait && window.__taskDomWait.observer) {
+                            try { window.__taskDomWait.observer.disconnect(); } catch(e) {}
+                        }
+                        var root = document.documentElement || document.body;
+                        var st = { lastMut: Date.now(), observer: null };
+                        if (root && typeof MutationObserver !== 'undefined') {
+                            var obs = new MutationObserver(function() { st.lastMut = Date.now(); });
+                            obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
+                            st.observer = obs;
+                        }
+                        window.__taskDomWait = st;
+                    } catch(e) {}
+                })();
+            """.trimIndent()
+            wv.evaluateJavascript(initObserverJs, null)
+        }
+
+        val deadline = System.currentTimeMillis() + hardTimeoutMs
+        var matched = false
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                val status = withContext(Dispatchers.Main) {
+                    val wv = webViewRef?.get() ?: return@withContext "NO_WEBVIEW"
+                    val checkJs = """
+                        (function() {
+                            try {
+                                var urlTarget = $urlJson;
+                                var selTarget = $selectorJson;
+                                var txtTarget = $textJson;
+                                var idleTarget = $idleMsVal;
+
+                                if (urlTarget) {
+                                    var href = String((window.location && window.location.href) || '').toLowerCase();
+                                    if (href.indexOf(urlTarget.toLowerCase()) === -1) return 'WAITING';
+                                }
+                                if (selTarget) {
+                                    var el = null;
+                                    try { el = document.querySelector(selTarget); } catch(e) { return 'BAD_SELECTOR'; }
+                                    if (!el) return 'WAITING';
+                                    var st = window.getComputedStyle(el);
+                                    if (st && (st.display === 'none' || st.visibility === 'hidden')) return 'WAITING';
+                                    var r = el.getBoundingClientRect();
+                                    if (r.width <= 0 && r.height <= 0) return 'WAITING';
+                                }
+                                if (txtTarget) {
+                                    var bodyTxt = ((document.body && (document.body.innerText || document.body.textContent)) || '').toLowerCase();
+                                    if (bodyTxt.indexOf(txtTarget.toLowerCase()) === -1) return 'WAITING';
+                                }
+                                if (idleTarget > 0) {
+                                    var lastMut = (window.__taskDomWait && window.__taskDomWait.lastMut) || 0;
+                                    if (!lastMut) {
+                                        var root = document.documentElement || document.body;
+                                        var stObj = { lastMut: Date.now(), observer: null };
+                                        if (root && typeof MutationObserver !== 'undefined') {
+                                            var obs = new MutationObserver(function() { stObj.lastMut = Date.now(); });
+                                            obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
+                                            stObj.observer = obs;
+                                        }
+                                        window.__taskDomWait = stObj;
+                                        return 'WAITING';
+                                    }
+                                    if ((Date.now() - lastMut) < idleTarget) return 'WAITING';
+                                }
+                                return 'MATCHED';
+                            } catch(e) {
+                                return 'WAITING';
+                            }
+                        })();
+                    """.trimIndent()
+                    evaluateJsSuspend(wv, checkJs)?.trim('"') ?: "WAITING"
+                }
+                if (status == "MATCHED") {
+                    matched = true
+                    break
+                }
+                if (status == "BAD_SELECTOR" || status == "NO_WEBVIEW") {
+                    break
+                }
+                delay(160L)
+            }
+        } finally {
+            withContext(Dispatchers.Main) {
+                webViewRef?.get()?.evaluateJavascript(
+                    "try { if (window.__taskDomWait && window.__taskDomWait.observer) window.__taskDomWait.observer.disconnect(); delete window.__taskDomWait; } catch(e) {}",
+                    null
+                )
+            }
+        }
+
+        val afterUrl = currentWebViewUrl().ifBlank { beforeUrl }
+        val navigated = afterUrl.isNotBlank() && !urlsMatchIgnoringSlash(beforeUrl, afterUrl)
+        val descParts = buildList {
+            if (textTarget != null) add("текст «${textTarget.take(24)}»")
+            if (selectorTarget != null) add("селектор «${selectorTarget.take(24)}»")
+            if (urlContainsTarget != null) add("URL «${urlContainsTarget.take(24)}»")
+            if (effectiveIdleMs != null) add("тишина DOM ${effectiveIdleMs}мс")
+        }.joinToString(", ")
+
+        return if (matched) {
+            ActionExecutionOutcome(
+                message = "Дождался ($descParts)",
+                succeeded = true,
+                navigated = navigated
+            )
+        } else {
+            ActionExecutionOutcome(
+                message = "Таймаут wait_for (${hardTimeoutMs}мс): $descParts",
+                succeeded = false,
+                navigated = navigated
+            )
+        }
+    }
+
+    private suspend fun currentWebViewUrl(): String = withContext(Dispatchers.Main) {
+        val raw = webViewRef?.get()?.url.orEmpty()
+        if (isErrorUrl(raw)) "" else raw
     }
 
     private suspend fun performCoordinateTap(normX: Int, normY: Int) {
@@ -994,6 +1253,8 @@ class TaskBrowserController {
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
+                    val cx = item.optInt("cx", 500)
+                    val cy = item.optInt("cy", 500)
                     els += DomElementInfo(
                         id = item.optInt("id", i),
                         tag = item.optString("tag"),
@@ -1002,8 +1263,12 @@ class TaskBrowserController {
                         label = item.optString("label"),
                         value = item.optString("value"),
                         href = item.optString("href"),
-                        cx = item.optInt("cx", 500),
-                        cy = item.optInt("cy", 500)
+                        cx = cx,
+                        cy = cy,
+                        left = item.optInt("left", (cx - 25).coerceIn(0, 1000)),
+                        top = item.optInt("top", (cy - 18).coerceIn(0, 1000)),
+                        right = item.optInt("right", (cx + 25).coerceIn(0, 1000)),
+                        bottom = item.optInt("bottom", (cy + 18).coerceIn(0, 1000))
                     )
                 }
             }
@@ -1030,14 +1295,16 @@ class TaskBrowserController {
                 visibleText = visibleText,
                 elements = els,
                 isBlockedOrError = diagnostic != null,
-                diagnosticHint = diagnostic
+                diagnosticHint = diagnostic,
+                stateHash = computeStateHash(resolvedUrl, els)
             )
         }.getOrDefault(
             DomSnapshot(
                 url = fallbackUrl,
                 title = fallbackTitle,
                 isBlockedOrError = isChromeError,
-                diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null
+                diagnosticHint = if (isChromeError) "Страница не загрузилась (chrome-error)" else null,
+                stateHash = computeStateHash(fallbackUrl, emptyList())
             )
         )
     }
@@ -1141,6 +1408,156 @@ class TaskBrowserController {
                 val host = uri.host ?: return null
                 "${uri.scheme}://$host/"
             }.getOrNull()
+        }
+
+        fun computeStateHash(url: String, elements: List<DomElementInfo>): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val normalizedUrl = url.trim().trimEnd('/')
+            digest.update(normalizedUrl.toByteArray(Charsets.UTF_8))
+            digest.update('\n'.code.toByte())
+            elements.forEach { el ->
+                val line = "${el.id}|${el.tag}|${el.role}|${el.type}|${el.label}|${el.value}|${el.href}|${el.cx / 4}|${el.cy / 4}\n"
+                digest.update(line.toByteArray(Charsets.UTF_8))
+            }
+            return digest.digest().take(8).joinToString("") { "%02x".format(it) }
+        }
+
+        fun computeDomDiff(previous: DomSnapshot?, current: DomSnapshot): DomDiff {
+            val resolvedHash = current.stateHash.ifBlank { computeStateHash(current.url, current.elements) }
+            val sameUrl = previous != null &&
+                current.url.isNotBlank() &&
+                urlsMatchIgnoringSlash(previous.url, current.url)
+            if (!sameUrl || previous == null) {
+                return DomDiff(
+                    url = current.url,
+                    title = current.title,
+                    stateHash = resolvedHash,
+                    isFullSnapshot = true,
+                    scrollY = current.scrollY,
+                    scrollHeight = current.scrollHeight,
+                    scrollPercent = current.scrollPercent,
+                    viewportWidth = current.viewportWidth,
+                    viewportHeight = current.viewportHeight,
+                    addedOrChangedElements = current.elements,
+                    removedElementIds = emptyList(),
+                    visibleText = current.visibleText,
+                    textChanged = true,
+                    isBlockedOrError = current.isBlockedOrError,
+                    diagnosticHint = current.diagnosticHint
+                )
+            }
+
+            val prevById = previous.elements.associateBy { it.id }
+            val curIds = current.elements.map { it.id }.toSet()
+            val addedOrChanged = current.elements.filter { el ->
+                val prev = prevById[el.id]
+                prev == null ||
+                    prev.tag != el.tag ||
+                    prev.label != el.label ||
+                    prev.value != el.value ||
+                    prev.href != el.href ||
+                    kotlin.math.abs(prev.cx - el.cx) > 12 ||
+                    kotlin.math.abs(prev.cy - el.cy) > 12
+            }
+            val removedIds = previous.elements
+                .map { it.id }
+                .filter { it !in curIds }
+            val textChanged = previous.visibleText.trim() != current.visibleText.trim()
+
+            return DomDiff(
+                url = current.url,
+                title = current.title,
+                stateHash = resolvedHash,
+                isFullSnapshot = false,
+                scrollY = current.scrollY,
+                scrollHeight = current.scrollHeight,
+                scrollPercent = current.scrollPercent,
+                viewportWidth = current.viewportWidth,
+                viewportHeight = current.viewportHeight,
+                addedOrChangedElements = addedOrChanged,
+                removedElementIds = removedIds,
+                visibleText = if (textChanged) current.visibleText else "",
+                textChanged = textChanged,
+                isBlockedOrError = current.isBlockedOrError,
+                diagnosticHint = current.diagnosticHint
+            )
+        }
+
+        internal fun drawSomOverlaysOnBitmap(
+            bitmap: Bitmap,
+            elements: List<DomElementInfo>
+        ) {
+            val canvas = Canvas(bitmap)
+            val w = bitmap.width.toFloat().coerceAtLeast(1f)
+            val h = bitmap.height.toFloat().coerceAtLeast(1f)
+            val strokeW = (w / 260f).coerceIn(2f, 4f)
+            val textSizePx = (w / 42f).coerceIn(14f, 24f)
+
+            val palette = intArrayOf(
+                Color.rgb(0, 210, 255),   // Cyan
+                Color.rgb(255, 179, 0),   // Amber
+                Color.rgb(255, 64, 129),  // Pink
+                Color.rgb(105, 240, 174), // Mint
+                Color.rgb(179, 136, 255)  // Violet
+            )
+
+            val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW
+            }
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = textSizePx
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            }
+            val metrics = badgeTextPaint.fontMetrics
+            val badgeH = (metrics.descent - metrics.ascent) + 6f
+
+            elements.take(45).forEachIndexed { idx, el ->
+                val color = palette[idx % palette.size]
+                boxPaint.color = color
+                badgeBgPaint.color = Color.argb(230, 18, 22, 30)
+
+                val hasBounds = el.right > el.left && el.bottom > el.top
+                val leftPx: Float
+                val topPx: Float
+                val rightPx: Float
+                val bottomPx: Float
+                if (hasBounds) {
+                    leftPx = (el.left.coerceIn(0, 1000) / 1000f) * w
+                    topPx = (el.top.coerceIn(0, 1000) / 1000f) * h
+                    rightPx = (el.right.coerceIn(0, 1000) / 1000f) * w
+                    bottomPx = (el.bottom.coerceIn(0, 1000) / 1000f) * h
+                } else {
+                    val cxPx = (el.cx.coerceIn(0, 1000) / 1000f) * w
+                    val cyPx = (el.cy.coerceIn(0, 1000) / 1000f) * h
+                    val half = (w / 34f).coerceIn(14f, 28f)
+                    leftPx = (cxPx - half).coerceAtLeast(1f)
+                    topPx = (cyPx - half).coerceAtLeast(1f)
+                    rightPx = (cxPx + half).coerceAtMost(w - 1f)
+                    bottomPx = (cyPx + half).coerceAtMost(h - 1f)
+                }
+
+                canvas.drawRect(leftPx, topPx, rightPx, bottomPx, boxPaint)
+
+                val label = "${el.id}"
+                val textW = badgeTextPaint.measureText(label)
+                val badgeW = textW + 10f
+                val badgeLeft = leftPx.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
+                val badgeTop = if (topPx >= badgeH) topPx - badgeH else topPx.coerceAtMost((h - badgeH).coerceAtLeast(0f))
+                val badgeRect = RectF(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
+                canvas.drawRoundRect(badgeRect, 4f, 4f, badgeBgPaint)
+                canvas.drawRoundRect(badgeRect, 4f, 4f, boxPaint)
+                canvas.drawText(
+                    label,
+                    badgeLeft + 5f,
+                    badgeTop - metrics.ascent + 2f,
+                    badgeTextPaint
+                )
+            }
         }
     }
 }

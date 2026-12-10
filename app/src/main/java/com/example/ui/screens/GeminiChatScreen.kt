@@ -753,61 +753,81 @@ fun GeminiChatScreen(
                 }
             }
 
-            // Chat / Task pill switcher tucked behind experimental settings by default
+            // Official Gemini-style segmented Chat / Task mode switcher
             if (showTaskModeExperimental) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
-                        onClick = { if (taskModeEnabled) onToggleTaskMode(false) },
                         shape = CircleShape,
-                        color = if (!taskModeEnabled) {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        } else {
-                            Color.Transparent
-                        },
-                        modifier = Modifier.testTag("gemini_mode_chat_tab")
-                    ) {
-                        Text(
-                            text = stringResource(R.string.task_chat_label),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (!taskModeEnabled) FontWeight.Medium else FontWeight.Normal
-                            ),
-                            color = if (!taskModeEnabled) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
                         )
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Surface(
-                        onClick = { if (!taskModeEnabled) onToggleTaskMode(true) },
-                        shape = CircleShape,
-                        color = if (taskModeEnabled) {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        } else {
-                            Color.Transparent
-                        },
-                        modifier = Modifier.testTag("gemini_mode_task_tab")
                     ) {
-                        Text(
-                            text = stringResource(R.string.task_mode_label),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (taskModeEnabled) FontWeight.Medium else FontWeight.Normal
-                            ),
-                            color = if (taskModeEnabled) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Surface(
+                                onClick = { if (taskModeEnabled) onToggleTaskMode(false) },
+                                shape = CircleShape,
+                                color = if (!taskModeEnabled) {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                } else {
+                                    Color.Transparent
+                                },
+                                modifier = Modifier.testTag("gemini_mode_chat_tab")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.task_chat_label),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (!taskModeEnabled) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = if (!taskModeEnabled) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                                )
+                            }
+                            Surface(
+                                onClick = { if (!taskModeEnabled) onToggleTaskMode(true) },
+                                shape = CircleShape,
+                                color = if (taskModeEnabled) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                                } else {
+                                    Color.Transparent
+                                },
+                                modifier = Modifier.testTag("gemini_mode_task_tab")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    GeminiTwoStarsIcon(size = 14.dp)
+                                    Text(
+                                        text = stringResource(R.string.task_mode_label),
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = if (taskModeEnabled) FontWeight.SemiBold else FontWeight.Normal
+                                        ),
+                                        color = if (taskModeEnabled) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     if (taskModeEnabled) {
@@ -816,7 +836,11 @@ fun GeminiChatScreen(
                             Surface(
                                 onClick = { showTaskProfileMenu = true },
                                 shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                ),
                                 modifier = Modifier.testTag("gemini_task_profile_chip")
                             ) {
                                 Row(
@@ -827,14 +851,14 @@ fun GeminiChatScreen(
                                     Text(
                                         text = taskEngineProfile.badge,
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        color = MaterialTheme.colorScheme.primary,
                                         maxLines = 1
                                     )
                                     Icon(
                                         imageVector = Icons.Rounded.KeyboardArrowDown,
                                         contentDescription = stringResource(R.string.task_engine_profile_title),
                                         modifier = Modifier.size(14.dp),
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }

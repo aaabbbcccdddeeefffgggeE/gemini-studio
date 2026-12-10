@@ -28,10 +28,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PauseCircle
@@ -313,139 +317,190 @@ fun TaskAgentLiveCard(
     }
 
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = when {
-                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f)
-                taskState.isPaused -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.24f)
+                taskState.isPaused -> MaterialTheme.colorScheme.surfaceContainerHigh
+                else -> MaterialTheme.colorScheme.surfaceContainerLow
             }
         ),
         border = BorderStroke(
             width = 1.dp,
             color = when {
-                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.error
-                taskState.isPaused -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.outlineVariant
+                taskState.isAwaitingConfirmation -> MaterialTheme.colorScheme.error.copy(alpha = 0.75f)
+                taskState.isPaused -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
             }
         ),
         modifier = modifier
             .fillMaxWidth()
             .testTag("task_agent_live_card")
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = if (taskState.isCardMinimized) 10.dp else 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Header row: status spinner/icon, title, Main thinking badge & minimize/dismiss
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleMinimized),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (taskState.isRunning) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                )
+            }
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = if (taskState.isCardMinimized) 10.dp else 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Header row: Gemini two-star / status emblem, phase & goal, checkpoint/profile badge & minimize/dismiss
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onToggleMinimized),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    when {
-                        taskState.isRunning -> CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp
-                        )
-                        taskState.phase == TaskAgentPhase.COMPLETED -> Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        else -> Icon(
-                            imageVector = Icons.Rounded.TravelExplore,
-                            contentDescription = null,
-                            tint = if (taskState.isAwaitingConfirmation) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = phaseTitle,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (taskState.goal.isNotBlank()) {
-                            Text(
-                                text = taskState.goal,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!taskState.isCardMinimized) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer
-                        ) {
-                            Text(
-                                text = taskState.engineProfile.badge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = onToggleMinimized,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("task_card_minimize_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            imageVector = if (taskState.isCardMinimized) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = stringResource(
-                                if (taskState.isCardMinimized) R.string.task_card_expand_cd else R.string.task_card_minimize_cd
+                        when {
+                            taskState.isRunning -> Box(
+                                modifier = Modifier.size(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                GeminiTwoStarsIcon(size = 22.dp)
+                            }
+                            taskState.phase == TaskAgentPhase.COMPLETED -> Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp)
                             )
-                        )
+                            taskState.isAwaitingConfirmation || taskState.phase == TaskAgentPhase.ERROR -> Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            taskState.isPaused -> Icon(
+                                imageVector = Icons.Rounded.PauseCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            else -> Icon(
+                                imageVector = Icons.Rounded.TravelExplore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = phaseTitle,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (taskState.hasResumableCheckpoint && taskState.isPaused) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                                        modifier = Modifier.testTag("task_checkpoint_badge")
+                                    ) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.task_checkpoint_badge,
+                                                taskState.stepCount.coerceAtLeast(1)
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            val subtitleText = when {
+                                taskState.isCardMinimized && taskState.liveActivityText.isNotBlank() && taskState.isRunning ->
+                                    taskState.liveActivityText
+                                taskState.goal.isNotBlank() -> taskState.goal
+                                else -> ""
+                            }
+                            if (subtitleText.isNotBlank()) {
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
-                    if (!taskState.isRunning && !taskState.needsUserAttention) {
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!taskState.isCardMinimized) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Text(
+                                    text = taskState.engineProfile.badge,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                         IconButton(
-                            onClick = onDismissCompleted,
+                            onClick = onToggleMinimized,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("task_card_dismiss_button")
+                                .testTag("task_card_minimize_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.action_close),
-                                modifier = Modifier.size(18.dp)
+                                imageVector = if (taskState.isCardMinimized) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = stringResource(
+                                    if (taskState.isCardMinimized) R.string.task_card_expand_cd else R.string.task_card_minimize_cd
+                                )
                             )
+                        }
+                        if (!taskState.isRunning && !taskState.needsUserAttention) {
+                            IconButton(
+                                onClick = onDismissCompleted,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("task_card_dismiss_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.action_close),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            AnimatedVisibility(visible = !taskState.isCardMinimized) {
-                val bodyScrollState = rememberScrollState()
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp)
-                            .verticalScroll(bodyScrollState)
-                            .testTag("task_card_scrollable_body"),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                AnimatedVisibility(visible = !taskState.isCardMinimized) {
+                    val bodyScrollState = rememberScrollState()
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 330.dp)
+                                .verticalScroll(bodyScrollState)
+                                .testTag("task_card_scrollable_body"),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                         // Live model activity indicator (what the model is doing right now)
                     val activityText = taskState.liveActivityText.trim()
                     if (activityText.isNotBlank() && (taskState.isRunning || taskState.rateLimitCooldownSeconds != null)) {
@@ -640,92 +695,171 @@ fun TaskAgentLiveCard(
                         }
                     }
 
-                    // Live Site Preview card (tappable to expand full TaskBrowser)
-                    if (previewBitmap != null || (taskState.currentUrl.isNotBlank() && taskState.currentUrl != "about:blank")) {
+                    // Extracted Facts panel from TaskScratchpad (live Gemini-style gathered key findings)
+                    val extractedFacts = taskState.scratchpad.extractedFacts
+                    if (extractedFacts.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("task_scratchpad_facts_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.BookmarkAdded,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.task_facts_header),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                extractedFacts.takeLast(4).forEach { fact ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Text(
+                                            text = "${fact.key}:",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = fact.value,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Site Preview card with Gemini browser chrome strip (tappable to expand full TaskBrowser)
+                    if (previewBitmap != null || (taskState.currentUrl.isNotBlank() && taskState.currentUrl != "about:blank")) {
+                        val previewHost = remember(taskState.currentUrl) {
+                            taskState.currentUrl
+                                .removePrefix("https://")
+                                .removePrefix("http://")
+                                .removePrefix("www.")
+                                .substringBefore('/')
+                                .ifBlank { taskState.pageTitle.ifBlank { "Browser" } }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable(onClick = onOpenBrowser)
                                 .testTag("task_card_live_preview")
                         ) {
-                            if (previewBitmap != null) {
-                                Box(
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(140.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.75f))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Image(
-                                        bitmap = previewBitmap!!,
-                                        contentDescription = stringResource(R.string.task_live_preview_cd),
-                                        alignment = Alignment.TopCenter,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .align(Alignment.BottomCenter)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(
-                                                Color.Transparent,
-                                                MaterialTheme.colorScheme.scrim.copy(alpha = 0.78f)
-                                            )
-                                        )
-                                    )
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = taskState.currentUrl,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Language,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = taskState.pageTitle.takeIf { it.isNotBlank() } ?: previewHost,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        contentDescription = stringResource(R.string.task_preview_tap_to_open),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = stringResource(R.string.task_preview_tap_to_open),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                        color = Color.White
-                                    )
+                                }
+                                if (previewBitmap != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(132.dp)
+                                    ) {
+                                        Image(
+                                            bitmap = previewBitmap!!,
+                                            contentDescription = stringResource(R.string.task_live_preview_cd),
+                                            alignment = Alignment.TopCenter,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .align(Alignment.BottomCenter)
+                                                .background(
+                                                    Brush.verticalGradient(
+                                                        colors = listOf(
+                                                            Color.Transparent,
+                                                            MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f)
+                                                        )
+                                                    )
+                                                )
+                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = previewHost,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = stringResource(R.string.task_preview_tap_to_open),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = taskState.currentUrl,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.task_preview_tap_to_open),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
                     }
-                }
-            }
 
                     val pending = taskState.pendingConfirmation
                     if (taskState.isAwaitingConfirmation && pending != null) {
@@ -969,6 +1103,7 @@ fun TaskAgentLiveCard(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

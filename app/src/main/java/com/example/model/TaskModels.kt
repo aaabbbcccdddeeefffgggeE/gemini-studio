@@ -171,6 +171,101 @@ data class PendingCriticalAction(
     val snapshot: DomSnapshot
 )
 
+data class TaskFactEntry(
+    val key: String,
+    val value: String
+)
+
+data class TaskActionRecord(
+    val stepNumber: Int,
+    val action: String,
+    val target: String = "",
+    val outcome: String = "",
+    val stateChanged: Boolean = true
+)
+
+data class TaskScratchpad(
+    val visitedUrls: List<String> = emptyList(),
+    val extractedFacts: List<TaskFactEntry> = emptyList(),
+    val failedTargets: List<String> = emptyList(),
+    val lastActions: List<TaskActionRecord> = emptyList()
+) {
+    fun recordVisitedUrl(url: String): TaskScratchpad {
+        val clean = url.trim().take(240)
+        if (clean.isBlank() || clean == "about:blank" || clean.startsWith("chrome-error://")) return this
+        val next = (visitedUrls.filterNot { it == clean } + clean).takeLast(MAX_VISITED_URLS)
+        return copy(visitedUrls = next)
+    }
+
+    fun recordFact(key: String, value: String): TaskScratchpad {
+        val cleanKey = key.trim().take(60)
+        val cleanVal = value.trim().take(240)
+        if (cleanKey.isBlank() || cleanVal.isBlank()) return this
+        val filtered = extractedFacts.filterNot { it.key.equals(cleanKey, ignoreCase = true) }
+        return copy(extractedFacts = (filtered + TaskFactEntry(cleanKey, cleanVal)).takeLast(MAX_FACTS))
+    }
+
+    fun recordFacts(facts: Map<String, String>): TaskScratchpad {
+        var cur = this
+        facts.forEach { (k, v) -> cur = cur.recordFact(k, v) }
+        return cur
+    }
+
+    fun recordFailedTarget(targetSignature: String): TaskScratchpad {
+        val clean = targetSignature.trim().take(120)
+        if (clean.isBlank()) return this
+        val next = (failedTargets.filterNot { it == clean } + clean).takeLast(MAX_FAILED_TARGETS)
+        return copy(failedTargets = next)
+    }
+
+    fun recordAction(record: TaskActionRecord): TaskScratchpad {
+        val next = (lastActions + record).takeLast(MAX_LAST_ACTIONS)
+        return copy(lastActions = next)
+    }
+
+    fun isEmpty(): Boolean =
+        visitedUrls.isEmpty() && extractedFacts.isEmpty() && failedTargets.isEmpty() && lastActions.isEmpty()
+
+    fun toPromptSummary(): String = buildString {
+        if (visitedUrls.isNotEmpty()) {
+            appendLine("Посещённые URL: ${visitedUrls.takeLast(8).joinToString(" -> ")}")
+        }
+        if (extractedFacts.isNotEmpty()) {
+            appendLine("Собранные факты:")
+            extractedFacts.forEach { fact ->
+                appendLine("- ${fact.key}: ${fact.value}")
+            }
+        }
+        if (failedTargets.isNotEmpty()) {
+            appendLine("Неудачные цели (НЕ повторяй эти клики/ввод): ${failedTargets.joinToString("; ")}")
+        }
+        if (lastActions.isNotEmpty()) {
+            appendLine("Последние действия (до 5):")
+            lastActions.takeLast(5).forEach { act ->
+                val stateLabel = if (act.stateChanged) "изменил экран" else "БЕЗ ИЗМЕНЕНИЙ"
+                val targetPart = if (act.target.isNotBlank()) " (${act.target})" else ""
+                appendLine("- Шаг #${act.stepNumber}: ${act.action}$targetPart -> ${act.outcome.take(90)} [$stateLabel]")
+            }
+        }
+    }.trim()
+
+    companion object {
+        const val MAX_VISITED_URLS = 20
+        const val MAX_FACTS = 25
+        const val MAX_FAILED_TARGETS = 20
+        const val MAX_LAST_ACTIONS = 5
+
+        fun buildTargetSignature(url: String, elementId: Int?, x: Int?, y: Int?): String? {
+            val hostOrUrl = url.trim().substringAfter("://").substringBefore('?').take(60)
+            return when {
+                elementId != null -> "el[$elementId]@$hostOrUrl"
+                x != null && y != null -> "xy(${x},${y})@$hostOrUrl"
+                else -> null
+            }
+        }
+    }
+}
+
 data class TaskAgentState(
     val phase: TaskAgentPhase = TaskAgentPhase.IDLE,
     val goal: String = "",
@@ -205,7 +300,12 @@ data class TaskAgentState(
     val pendingConfirmation: PendingCriticalAction? = null,
     val timerRemainingSeconds: Int? = null,
     val timerTotalSeconds: Int? = null,
-    val timerLabel: String? = null
+    val timerLabel: String? = null,
+    val scratchpad: TaskScratchpad = TaskScratchpad(),
+    val lastDomHash: String? = null,
+    val consecutiveUnchangedSteps: Int = 0,
+    val lastClickFailed: Boolean = false,
+    val hasResumableCheckpoint: Boolean = false
 ) {
     val isRunning: Boolean
         get() = phase == TaskAgentPhase.PLANNING ||
@@ -232,8 +332,23 @@ data class DomElementInfo(
     val value: String,
     val href: String,
     val cx: Int,
-    val cy: Int
-)
+    val cy: Int,
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0
+) {
+    fun toPromptLine(): String = buildList {
+        add("[$id]")
+        add("<$tag>")
+        if (type.isNotBlank()) add("type=$type")
+        if (role.isNotBlank() && role != tag) add("role=$role")
+        if (label.isNotBlank()) add("\"$label\"")
+        if (value.isNotBlank()) add("val=\"$value\"")
+        if (href.isNotBlank()) add("href=\"$href\"")
+        add("pos=($cx,$cy)")
+    }.joinToString(" ")
+}
 
 data class DomSnapshot(
     val url: String = "",
@@ -245,34 +360,94 @@ data class DomSnapshot(
     val visibleText: String = "",
     val elements: List<DomElementInfo> = emptyList(),
     val isBlockedOrError: Boolean = false,
-    val diagnosticHint: String? = null
+    val diagnosticHint: String? = null,
+    val stateHash: String = ""
 ) {
+    val scrollPercent: Int
+        get() {
+            val maxScroll = (scrollHeight - viewportHeight).coerceAtLeast(0)
+            return if (maxScroll == 0) 0 else ((scrollY * 100f) / maxScroll).toInt().coerceIn(0, 100)
+        }
+
     fun toPromptSummary(): String = buildString {
         appendLine("URL: $url")
         if (title.isNotBlank()) appendLine("Заголовок: $title")
         if (isBlockedOrError && !diagnosticHint.isNullOrBlank()) {
             appendLine("Диагностика страницы: $diagnosticHint")
         }
-        appendLine("Прокрутка: $scrollY / $scrollHeight (экран ${viewportWidth}x${viewportHeight})")
+        appendLine("Прокрутка: $scrollY / $scrollHeight (${scrollPercent}%, экран ${viewportWidth}x${viewportHeight})")
         if (elements.isNotEmpty()) {
             appendLine("Интерактивные элементы:")
             elements.take(45).forEach { el ->
-                val parts = buildList {
-                    add("[${el.id}]")
-                    add("<${el.tag}>")
-                    if (el.type.isNotBlank()) add("type=${el.type}")
-                    if (el.role.isNotBlank() && el.role != el.tag) add("role=${el.role}")
-                    if (el.label.isNotBlank()) add("\"${el.label}\"")
-                    if (el.value.isNotBlank()) add("val=\"${el.value}\"")
-                    if (el.href.isNotBlank()) add("href=\"${el.href}\"")
-                    add("pos=(${el.cx},${el.cy})")
-                }
-                appendLine(parts.joinToString(" "))
+                appendLine(el.toPromptLine())
             }
         }
         if (visibleText.isNotBlank()) {
             appendLine("Видимый текст страницы:")
             appendLine(visibleText.take(2200))
+        }
+    }
+}
+
+data class DomDiff(
+    val url: String = "",
+    val title: String = "",
+    val stateHash: String = "",
+    val isFullSnapshot: Boolean = true,
+    val scrollY: Int = 0,
+    val scrollHeight: Int = 0,
+    val scrollPercent: Int = 0,
+    val viewportWidth: Int = 0,
+    val viewportHeight: Int = 0,
+    val addedOrChangedElements: List<DomElementInfo> = emptyList(),
+    val removedElementIds: List<Int> = emptyList(),
+    val visibleText: String = "",
+    val textChanged: Boolean = true,
+    val isBlockedOrError: Boolean = false,
+    val diagnosticHint: String? = null
+) {
+    fun toPromptSummary(): String = buildString {
+        if (isFullSnapshot) {
+            appendLine("URL: $url")
+            if (title.isNotBlank()) appendLine("Заголовок: $title")
+            if (isBlockedOrError && !diagnosticHint.isNullOrBlank()) {
+                appendLine("Диагностика страницы: $diagnosticHint")
+            }
+            appendLine("Прокрутка: $scrollY / $scrollHeight (${scrollPercent}%, экран ${viewportWidth}x${viewportHeight})")
+            if (addedOrChangedElements.isNotEmpty()) {
+                appendLine("Интерактивные элементы:")
+                addedOrChangedElements.take(45).forEach { el ->
+                    appendLine(el.toPromptLine())
+                }
+            }
+            if (visibleText.isNotBlank()) {
+                appendLine("Видимый текст страницы:")
+                appendLine(visibleText.take(2200))
+            }
+        } else {
+            appendLine("URL (без перехода): $url")
+            if (title.isNotBlank()) appendLine("Заголовок: $title")
+            if (isBlockedOrError && !diagnosticHint.isNullOrBlank()) {
+                appendLine("Диагностика страницы: $diagnosticHint")
+            }
+            appendLine("DOM Diff | Прокрутка: $scrollPercent% ($scrollY/$scrollHeight) | Экран: ${viewportWidth}x${viewportHeight}")
+            if (addedOrChangedElements.isNotEmpty()) {
+                appendLine("Новые/обновлённые элементы (${addedOrChangedElements.size}):")
+                addedOrChangedElements.take(35).forEach { el ->
+                    appendLine(el.toPromptLine())
+                }
+            } else {
+                appendLine("Интерактивные элементы: без изменений")
+            }
+            if (removedElementIds.isNotEmpty()) {
+                appendLine("Исчезли элементы: ${removedElementIds.take(20).joinToString(",") { "[$it]" }}")
+            }
+            if (textChanged && visibleText.isNotBlank()) {
+                appendLine("Обновлённый текст страницы:")
+                appendLine(visibleText.take(1800))
+            } else if (!textChanged) {
+                appendLine("Видимый текст страницы не изменился.")
+            }
         }
     }
 }
@@ -286,7 +461,8 @@ data class CommanderPlanResponse(
     val startUrl: String?,
     val needsHumanFirst: Boolean = false,
     val humanReason: String? = null,
-    val thoughtText: String = ""
+    val thoughtText: String = "",
+    val extractedFacts: Map<String, String> = emptyMap()
 )
 
 data class BrowserActionResponse(
@@ -305,7 +481,12 @@ data class BrowserActionResponse(
     val confirmationTitle: String? = null,
     val confirmationDetails: String? = null,
     val askVerify: Boolean = false,
-    val batchActions: List<BrowserActionResponse> = emptyList()
+    val batchActions: List<BrowserActionResponse> = emptyList(),
+    val selector: String? = null,
+    val urlContains: String? = null,
+    val domIdleMs: Int? = null,
+    val timeoutMs: Int? = null,
+    val extractedFacts: Map<String, String> = emptyMap()
 )
 
 data class CommanderReviewResponse(
@@ -313,5 +494,7 @@ data class CommanderReviewResponse(
     val nextSubgoal: String? = null,
     val reason: String? = null,
     val finalAnswer: String? = null,
-    val thoughtText: String = ""
+    val thoughtText: String = "",
+    val selfPlan: List<String> = emptyList(),
+    val extractedFacts: Map<String, String> = emptyMap()
 )

@@ -295,6 +295,8 @@
     <string name="task_confirm_execute">Подтвердить</string>
     <string name="task_confirm_manual">Оплачу сам</string>
     <string name="task_confirm_cancel">Отмена</string>
+    <string name="task_checkpoint_badge">Сохранён · шаг %1$d</string>
+    <string name="task_facts_header">Найденные данные</string>
     <string name="gemini_settings_dialog_title">Настройки</string>
     <string name="action_open_task_browser_settings">Открыть браузер и Cookies (Задача)</string>
 

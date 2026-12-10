@@ -3,8 +3,10 @@ package com.example.data
 import com.example.model.BrowserActionResponse
 import com.example.model.CommanderPlanResponse
 import com.example.model.CommanderReviewResponse
+import com.example.model.DomDiff
 import com.example.model.DomSnapshot
 import com.example.model.PendingCriticalAction
+import com.example.model.TaskScratchpad
 import com.example.model.TaskStepLog
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,12 +27,16 @@ object TaskAgentProtocol {
 3. ПАКЕТНОЕ ПОРУЧЕНИЕ ЗАДАЧ (ТОЛЬКО КОГДА ЗНАЕШЬ СТРУКТУРУ СТРАНИЦЫ±):
    - Если ты хорошо понимаешь примерное устройство целевого сайта (например, Google, YouTube, Wikipedia, GitHub, стандартные формы поиска/логина), можешь поручить в `subgoal` / `nextSubgoal` сразу цепочку из 2–4 понятных подзадач (например: «1) Открой youtube.com, 2) Введи запрос в поиск и нажми Enter, 3) Открой первый подходящий ролик»).
    - Если сайт незнакомый или его разметка заранее непредсказуема — НЕ гадай наперёд: дай 1 аккуратный этап (открыть ссылку / изучить экран), а потом по скриншоту и DOM выдай следующий этап.
-4. ПРОВЕРКА РАБОТЫ ИСПОЛНИТЕЛЯ:
-   - После каждого отчёта (`done`), эскалации (`escalate_to_main`) или запроса проверки (`askVerify=true`) от исполнителя внимательно сверяй результат со скриншотом, URL и текстом страницы.
+4. ПАМЯТЬ ЗАДАЧИ (TaskScratchpad) И СМЕНЫ ПЛАНА:
+   - В контекст передаётся блок «Память задачи»: посещённые URL, собранные факты (`extractedFacts`), неудачные цели (`failedTargets`) и последние действия.
+   - Никогда не поручай повторять уже провалившиеся клики/цели из `failedTargets` — при эскалации предложи другой способ/элемент и при необходимости обнови `selfPlan`.
+   - Можешь возвращать массив `extractedFacts` (`[{"key":"...","value":"..."}]`), чтобы ключевые найденные факты сохранялись между страницами.
+5. ПРОВЕРКА РАБОТЫ ИСПОЛНИТЕЛЯ:
+   - После каждого отчёта (`done`), эскалации (`escalate_to_main`) или запроса проверки (`askVerify=true`) от исполнителя внимательно сверяй результат со скриншотом (в т.ч. с разметкой Set-of-Mark `[id]`), URL и текстом страницы.
    - Если исполнитель выполнил всё правильно — завершай (`status="complete"`), если нужно доработать/проверить дальше — давай новый `nextSubgoal` (`status="continue"`), если нужен ручной вход/капча — `status="need_human"`.
-5. Не выдумывай содержимое сайтов, цены и детали из браузера — опирайся на реальные снимки и текст страницы.
-6. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплату или оформление заказа без явного подтверждения пользователя (`confirm_action` или `need_human`).
-7. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
+6. Не выдумывай содержимое сайтов, цены и детали из браузера — опирайся на реальные снимки, память задачи и текст страницы.
+7. БЕЗОПАСНОСТЬ ОПЛАТЫ И ЗАКАЗОВ: никогда не разрешай оплату или оформление заказа без явного подтверждения пользователя (`confirm_action` или `need_human`).
+8. Отвечай строго одним валидным JSON-объектом по запрошенной схеме без markdown-обёрток и лишнего текста.
     """
 
     const val EXECUTOR_SYSTEM_INSTRUCTION: String = """
@@ -38,49 +44,57 @@ object TaskAgentProtocol {
 Ты управляешь встроенным WebView браузером (который продолжает работать даже в фоне и на YouTube), чтобы выполнить текущее задание от главного оркестратора (4 Hydrogen High).
 
 На каждом шаге ты получаешь:
-- Скриншот или текстовое/DOM-описание текущего экрана сайта
-- Список интерактивных элементов [id] с координатами pos=(cx, cy) в диапазоне 0..1000
-- Текущий URL, диагностику страницы, видимый текст, указания оркестратора и историю прошлых шагов
+- Компактный DOM Diff (на том же URL только изменённые элементы и % прокрутки) или полный DOM-снимок при переходе на новый URL
+- Список интерактивных элементов [id] с координатами pos=(cx, cy) в диапазоне 0..1000 (при наличии скриншота Set-of-Mark на экране нарисованы рамки с такими же [id])
+- Память задачи (TaskScratchpad): посещённые URL, собранные факты, неудачные цели (`failedTargets`) и последние 5 действий
+- Текущее указание оркестратора и историю прошлых шагов
 
 Доступные действия (action):
 1. "navigate" — перейти по полному адресу "url" (https://...).
 2. "click" — нажать на элемент по "elementId" и/или координатам "x","y" (0..1000).
 3. "type" — ввести "text" в поле "elementId" (или "x","y"; для отправки укажи "submit": true).
-4. "scroll" — прокрутить страницу ("direction": "down", "up", "top" или "bottom").
-5. "scroll_top" / "scroll_bottom" — мгновенно прокрутить в самый верх или низ.
-6. "press_key" — нажать клавишу ("text": "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace").
-7. "refresh" — перезагрузить текущую страницу.
-8. "back" — вернуться назад в истории браузера.
-9. "wait" — короткая пауза ("seconds": 1..10).
-10. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120), если нужно подождать загрузки/ролика/очереди. Укажи причину в "reason".
-11. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN).
-12. "escalate_to_main" — ПЕРЕДАТЬ НА ПРОВЕРКУ/ПОМОЩЬ ГЛАВНОМУ ОРКЕСТРАТОРУ (4 Hydrogen High), если зашёл в тупик, структура страницы не совпала или нужна проверка/подсказка. Укажи причину в "reason".
-13. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальной оплатой, покупкой или оформлением заказа ("elementId"/"x"/"y", "confirmationTitle", "confirmationDetails").
-14. "need_human" — попросить пользователя войти вручную (логин, 2FA, капча). Укажи "reason".
-15. "done" — задание выполнено или данные собраны; передай подробный отчёт в "result" (оркестратор проверит результат!).
+4. "wait_for" — умное ожидание события DOM вместо слепой паузы! Укажи хотя бы одно условие: "text" (появление текста на странице), "selector" (появление CSS-селектора), "urlContains" (подстрока в URL) или "domIdleMs" (стабилизация DOM в мс, например 600), а также при желании "timeoutMs" (1000..15000).
+5. "scroll" — прокрутить страницу ("direction": "down", "up", "top" или "bottom").
+6. "scroll_top" / "scroll_bottom" — мгновенно прокрутить в самый верх или низ.
+7. "press_key" — нажать клавишу ("text": "Enter" | "Escape" | "Tab" | "ArrowDown" | "ArrowUp" | "Backspace").
+8. "refresh" — перезагрузить текущую страницу.
+9. "back" — вернуться назад в истории браузера.
+10. "wait" — короткая фиксированная пауза ("seconds": 1..10), только если `wait_for` не подходит.
+11. "timer" — ТАЙМЕР ОЖИДАНИЯ с автоматическим продолжением ("seconds": 1..120), если нужно подождать загрузки/ролика/очереди. Укажи причину в "reason".
+12. "switch_route" — переключить сетевой маршрут браузера ("direction": "direct" — без VPN, или "vpn" — через VPN).
+13. "escalate_to_main" — ПЕРЕДАТЬ НА ПРОВЕРКУ/ПОМОЩЬ ГЛАВНОМУ ОРКЕСТРАТОРУ (4 Hydrogen High), если зашёл в тупик, клики не меняют страницу или структура не совпала. Укажи причину в "reason".
+14. "confirm_action" — ОБЯЗАТЕЛЬНО перед финальной оплатой, покупкой или оформлением заказа ("elementId"/"x"/"y", "confirmationTitle", "confirmationDetails").
+15. "need_human" — попросить пользователя войти вручную (логин, 2FA, капча). Укажи "reason".
+16. "done" — задание выполнено или данные собраны; передай подробный отчёт в "result" (оркестратор проверит результат!).
 
-Пакетное выполнение и запрос проверки:
-- Если на текущей странице точно видны все нужные элементы (например, ввести текст -> нажать кнопку -> подождать), можешь вернуть массив `"actions": [ ... ]` (до 4 последовательных действий) вместо одного шага.
-- Если после этого действия или пакета действий нужно, чтобы главный оркестратор (`4 Hydrogen High`) проверил, что именно получилось на странице — поставь `"askVerify": true` (и при желании опиши что проверить в `"result"`/`"reason"`).
+Пакетное выполнение (до 3 шагов) и сохранение фактов:
+- Если на текущей странице точно видны все нужные элементы (например, `type` -> `click` -> `wait_for`), можешь вернуть массив `"actions": [ ... ]` (строго до 3 последовательных действий). При сбое или переходе на другой URL пакет остановится автоматически.
+- Если нашёл важные факты (цена, дата, имя, ссылка, статус), добавь их в `"extractedFacts": [{"key": "...", "value": "..."}]`, чтобы не потерять при переходе на другую страницу.
+- Если после действия нужна проверка оркестратором (`4 Hydrogen High`) — поставь `"askVerify": true`.
 
 Правила:
-- Если открыта стартовая заглушка (about:blank / google.com), а нужен конкретный сайт или YouTube — сначала сделай "navigate".
+- НИКОГДА не выбирай элемент/координаты из списка `failedTargets` (Неудачные цели). Попробуй другой элемент, прокрутку или вызови `"escalate_to_main"`.
+- Если открыта стартовая заглушка (about:blank), а нужен конкретный сайт или YouTube — сначала сделай "navigate".
 - Перед оплатой / оформлением заказа («Оплатить», «Купить», «Pay», «Checkout») — ВСЕГДА используй "confirm_action", никогда обычный "click".
-- Не повторяй одно и то же безрезультатное действие 3 раза: попробуй другой способ или вызови "escalate_to_main".
 - Отвечай строго одним валидным JSON-объектом по схеме без ```json и лишнего текста.
     """
 
     fun buildCommanderPlanPrompt(
         userGoal: String,
         currentBrowserUrl: String,
-        currentBrowserTitle: String
-    ): String = """
+        currentBrowserTitle: String,
+        scratchpad: TaskScratchpad = TaskScratchpad()
+    ): String {
+        val scratchpadBlock = scratchpad.toPromptSummary().takeIf { it.isNotBlank() }?.let {
+            "\nПамять задачи:\n$it\n"
+        }.orEmpty()
+        return """
 Запрос / задача пользователя:
 $userGoal
 
 Текущее состояние браузера (если потребуется):
 URL: $currentBrowserUrl
-Заголовок: ${currentBrowserTitle.ifBlank { "новая вкладка" }}
+Заголовок: ${currentBrowserTitle.ifBlank { "новая вкладка" }}$scratchpadBlock
 
 Сначала составь короткий внутренний план (selfPlan, 1–3 пункта) и реши, действительно ли нужен браузер:
 - Если это простой вопрос, случайный выбор (например, «орёл или решка»), вычисление, перевод, совет или текст, не требующий открытия сайтов — поставь "needsBrowser": false и сразу дай полноценный ответ в "directAnswer".
@@ -95,9 +109,11 @@ URL: $currentBrowserUrl
   "subgoal": "Первая конкретная подзадача или цепочка подзадач (если структура сайта известна±)",
   "startUrl": "https://... (только если needsBrowser == true; иначе null)",
   "needsHumanFirst": false,
-  "humanReason": ""
+  "humanReason": "",
+  "extractedFacts": []
 }
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     fun buildExecutorStepPrompt(
         userGoal: String,
@@ -105,7 +121,9 @@ URL: $currentBrowserUrl
         snapshot: DomSnapshot,
         recentLogs: List<TaskStepLog>,
         stepNumber: Int,
-        orchestratorHint: String? = null
+        orchestratorHint: String? = null,
+        domDiff: DomDiff? = null,
+        scratchpad: TaskScratchpad = TaskScratchpad()
     ): String {
         val historyText = if (recentLogs.isEmpty()) {
             "Пока не было шагов."
@@ -117,31 +135,40 @@ URL: $currentBrowserUrl
         val hintSection = orchestratorHint?.takeIf { it.isNotBlank() }?.let {
             "\nКорректировка от главного оркестратора (4 Hydrogen High): $it\n"
         }.orEmpty()
+        val scratchpadSection = scratchpad.toPromptSummary().takeIf { it.isNotBlank() }?.let {
+            "\nПамять задачи (TaskScratchpad):\n$it\n"
+        }.orEmpty()
+        val browserStateText = domDiff?.toPromptSummary() ?: snapshot.toPromptSummary()
         return """
 Главная цель пользователя: $userGoal
 Текущее задание от 4 Hydrogen High: $subgoal
-Текущий шаг браузера: #$stepNumber$hintSection
+Текущий шаг браузера: #$stepNumber$hintSection$scratchpadSection
 
 Последние шаги:
 $historyText
 
 Текущее состояние браузера:
-${snapshot.toPromptSummary()}
+$browserStateText
 
-Верни ровно ОДИН JSON-объект. Если делаешь одно действие — заполни поля верхнего уровня. Если уверенно видишь несколько последовательных элементов прямо сейчас на этой странице — можешь перечислить их в "actions": [...] (до 4 штук). Если хочешь, чтобы 4 Hydrogen High сразу проверил итог после выполнения — добавь "askVerify": true:
+Верни ровно ОДИН JSON-объект. Для одного действия заполни верхний уровень; для короткой связки (например type -> click -> wait_for) можешь указать `"actions": [...]` (до 3 действий). Полезные найденные факты запиши в `"extractedFacts": [{"key":"...","value":"..."}]`. Если нужна проверка 4 Hydrogen High — ставь `"askVerify": true`:
 {
   "thought": "Что вижу на странице и какое действие выбираю",
-  "action": "navigate | click | type | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | escalate_to_main | confirm_action | need_human | done",
+  "action": "navigate | click | type | wait_for | scroll | scroll_top | scroll_bottom | press_key | refresh | back | wait | timer | switch_route | escalate_to_main | confirm_action | need_human | done",
   "elementId": 0,
   "x": 500,
   "y": 500,
   "text": "",
   "submit": false,
   "url": "",
+  "selector": "",
+  "urlContains": "",
+  "domIdleMs": 600,
+  "timeoutMs": 8000,
   "direction": "down",
   "seconds": 2,
   "askVerify": false,
   "actions": [],
+  "extractedFacts": [],
   "confirmationTitle": "",
   "confirmationDetails": "",
   "reason": "",
@@ -156,35 +183,43 @@ ${snapshot.toPromptSummary()}
         escalationReason: String,
         snapshot: DomSnapshot,
         recentLogs: List<TaskStepLog>,
-        stepNumber: Int
+        stepNumber: Int,
+        scratchpad: TaskScratchpad = TaskScratchpad(),
+        domDiff: DomDiff? = null
     ): String {
         val trace = recentLogs.takeLast(10).joinToString("\n") {
             "#${it.stepNumber} [${it.actor}]: ${it.summary}"
         }
+        val scratchpadSection = scratchpad.toPromptSummary().takeIf { it.isNotBlank() }?.let {
+            "\nПамять задачи (TaskScratchpad):\n$it\n"
+        }.orEmpty()
+        val browserSection = domDiff?.toPromptSummary() ?: snapshot.toPromptSummary()
         return """
 [ПРОВЕРКА / ЭСКАЛАЦИЯ К ГЛАВНОМУ ОРКЕСТРАТОРУ (4 Hydrogen High)]
 Исполнитель в браузере на шаге #$stepNumber просит твою проверку выполненного или помощь.
 
 Главная задача пользователя: $userGoal
 Текущее задание было: $currentSubgoal
-Сообщение / причина от исполнителя: $escalationReason
+Сообщение / причина от исполнителя: $escalationReason$scratchpadSection
 
 Текущая страница в браузере:
 URL: ${snapshot.url}
 Заголовок: ${snapshot.title}
 ${if (snapshot.isBlockedOrError && !snapshot.diagnosticHint.isNullOrBlank()) "Диагностика: ${snapshot.diagnosticHint}\n" else ""}Элементы и текст на странице:
-${snapshot.toPromptSummary()}
+$browserSection
 
 Последние шаги:
 $trace
 
 Проверь состояние страницы и выбери решение в JSON:
-- Если можно продолжить (следующий шаг или серия шагов, если знаешь структуру страницы±) -> status="continue" и чёткая директива в "nextSubgoal".
+- Если можно продолжить (следующий шаг или серия шагов, если знаешь структуру страницы±) -> status="continue" и чёткая директива в "nextSubgoal" (при необходимости скорректируй "selfPlan").
 - Если сайт требует ручного входа/капчи -> status="need_human" и причина в "reason".
 - Если задание выполнено правильно или данных уже достаточно -> status="complete" и честный ответ пользователю в "finalAnswer".
 {
   "status": "complete | continue | need_human",
   "nextSubgoal": "Конкретная новая директива/подзадачи для исполнителя, если status == continue",
+  "selfPlan": [],
+  "extractedFacts": [],
   "reason": "Почему требуется пользователь, если status == need_human",
   "finalAnswer": "Финальный ответ пользователю, если status == complete"
 }
@@ -197,15 +232,19 @@ $trace
         executorSummary: String,
         snapshot: DomSnapshot,
         recentLogs: List<TaskStepLog>,
-        stepNumber: Int
+        stepNumber: Int,
+        scratchpad: TaskScratchpad = TaskScratchpad()
     ): String {
         val trace = recentLogs.takeLast(10).joinToString("\n") {
             "#${it.stepNumber} [${it.actor}]: ${it.summary}"
         }
+        val scratchpadSection = scratchpad.toPromptSummary().takeIf { it.isNotBlank() }?.let {
+            "\nПамять задачи (TaskScratchpad):\n$it\n"
+        }.orEmpty()
         return """
 Главная задача пользователя: $userGoal
 Текущее задание было: $currentSubgoal
-Отчёт исполнителя (выполнено шагов: $stepNumber): $executorSummary
+Отчёт исполнителя (выполнено шагов: $stepNumber): $executorSummary$scratchpadSection
 
 Текущая страница в браузере:
 URL: ${snapshot.url}
@@ -221,6 +260,8 @@ $trace
 {
   "status": "complete | continue | need_human",
   "nextSubgoal": "Следующий конкретный этап/пакет подзадач для исполнителя, если status == continue",
+  "selfPlan": [],
+  "extractedFacts": [],
   "reason": "Почему нужен ручной вход пользователя, если status == need_human",
   "finalAnswer": "Подробный, хорошо отформатированный итоговый ответ пользователю на русском языке с найденными данными и ссылками, если status == complete"
 }
@@ -238,7 +279,17 @@ $trace
     "subgoal": { "type": "STRING" },
     "startUrl": { "type": "STRING", "nullable": true },
     "needsHumanFirst": { "type": "BOOLEAN" },
-    "humanReason": { "type": "STRING", "nullable": true }
+    "humanReason": { "type": "STRING", "nullable": true },
+    "extractedFacts": {
+      "type": "ARRAY",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "key": { "type": "STRING" },
+          "value": { "type": "STRING" }
+        }
+      }
+    }
   },
   "required": ["selfPlan", "needsBrowser", "planSummary", "subgoal", "needsHumanFirst"]
 }
@@ -249,13 +300,17 @@ $trace
   "type": "OBJECT",
   "properties": {
     "thought": { "type": "STRING" },
-    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
+    "action": { "type": "STRING", "enum": ["navigate", "click", "type", "wait_for", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
     "elementId": { "type": "INTEGER", "nullable": true },
     "x": { "type": "INTEGER", "nullable": true },
     "y": { "type": "INTEGER", "nullable": true },
     "text": { "type": "STRING", "nullable": true },
     "submit": { "type": "BOOLEAN" },
     "url": { "type": "STRING", "nullable": true },
+    "selector": { "type": "STRING", "nullable": true },
+    "urlContains": { "type": "STRING", "nullable": true },
+    "domIdleMs": { "type": "INTEGER", "nullable": true },
+    "timeoutMs": { "type": "INTEGER", "nullable": true },
     "direction": { "type": "STRING", "nullable": true },
     "seconds": { "type": "INTEGER", "nullable": true },
     "askVerify": { "type": "BOOLEAN" },
@@ -265,17 +320,31 @@ $trace
         "type": "OBJECT",
         "properties": {
           "thought": { "type": "STRING" },
-          "action": { "type": "STRING", "enum": ["navigate", "click", "type", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
+          "action": { "type": "STRING", "enum": ["navigate", "click", "type", "wait_for", "scroll", "scroll_top", "scroll_bottom", "press_key", "refresh", "back", "wait", "timer", "switch_route", "escalate_to_main", "confirm_action", "need_human", "done"] },
           "elementId": { "type": "INTEGER", "nullable": true },
           "x": { "type": "INTEGER", "nullable": true },
           "y": { "type": "INTEGER", "nullable": true },
           "text": { "type": "STRING", "nullable": true },
           "submit": { "type": "BOOLEAN" },
           "url": { "type": "STRING", "nullable": true },
+          "selector": { "type": "STRING", "nullable": true },
+          "urlContains": { "type": "STRING", "nullable": true },
+          "domIdleMs": { "type": "INTEGER", "nullable": true },
+          "timeoutMs": { "type": "INTEGER", "nullable": true },
           "direction": { "type": "STRING", "nullable": true },
           "seconds": { "type": "INTEGER", "nullable": true },
           "reason": { "type": "STRING", "nullable": true },
           "result": { "type": "STRING", "nullable": true }
+        }
+      }
+    },
+    "extractedFacts": {
+      "type": "ARRAY",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "key": { "type": "STRING" },
+          "value": { "type": "STRING" }
         }
       }
     },
@@ -294,6 +363,17 @@ $trace
   "properties": {
     "status": { "type": "STRING", "enum": ["complete", "continue", "need_human"] },
     "nextSubgoal": { "type": "STRING", "nullable": true },
+    "selfPlan": { "type": "ARRAY", "items": { "type": "STRING" } },
+    "extractedFacts": {
+      "type": "ARRAY",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "key": { "type": "STRING" },
+          "value": { "type": "STRING" }
+        }
+      }
+    },
     "reason": { "type": "STRING", "nullable": true },
     "finalAnswer": { "type": "STRING", "nullable": true }
   },
@@ -433,23 +513,56 @@ $trace
         return regex.find(raw)?.groupValues?.getOrNull(1)?.lowercase()?.toBooleanStrictOrNull()
     }
 
+    private fun parseExtractedFacts(obj: JSONObject): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val arr = obj.optJSONArray("extractedFacts")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val key = item.optString("key").trim()
+                val value = item.optString("value").trim()
+                if (key.isNotBlank() && key != "null" && value.isNotBlank() && value != "null") {
+                    out[key] = value
+                }
+            }
+            return out
+        }
+        val mapObj = obj.optJSONObject("extractedFacts")
+        if (mapObj != null) {
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next().trim()
+                val value = mapObj.optString(key).trim()
+                if (key.isNotBlank() && value.isNotBlank() && value != "null") {
+                    out[key] = value
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseSelfPlanList(obj: JSONObject): List<String> {
+        val rawSelfPlan = mutableListOf<String>()
+        val planArr = obj.optJSONArray("selfPlan")
+        if (planArr != null) {
+            for (i in 0 until planArr.length()) {
+                val line = planArr.optString(i).trim()
+                if (line.isNotBlank() && line != "null") rawSelfPlan += line
+            }
+        } else {
+            obj.optString("selfPlan").takeIf { it.isNotBlank() && it != "null" }?.let { single ->
+                single.lines().map { it.trim().trimStart('-', '*', '•', ' ') }.filter { it.isNotBlank() }
+                    .forEach { rawSelfPlan += it }
+            }
+        }
+        return rawSelfPlan.take(4)
+    }
+
     fun parseCommanderPlan(rawText: String, thoughtText: String = ""): CommanderPlanResponse {
         val cleaned = extractJsonObjectString(rawText)
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
         if (obj != null) {
-            val rawSelfPlan = mutableListOf<String>()
-            val planArr = obj.optJSONArray("selfPlan")
-            if (planArr != null) {
-                for (i in 0 until planArr.length()) {
-                    val line = planArr.optString(i).trim()
-                    if (line.isNotBlank() && line != "null") rawSelfPlan += line
-                }
-            } else {
-                obj.optString("selfPlan").takeIf { it.isNotBlank() && it != "null" }?.let { single ->
-                    single.lines().map { it.trim().trimStart('-', '*', '•', ' ') }.filter { it.isNotBlank() }
-                        .forEach { rawSelfPlan += it }
-                }
-            }
+            val rawSelfPlan = parseSelfPlanList(obj)
             val needsBrowser = obj.optBoolean("needsBrowser", true)
             val directAnswer = obj.optString("directAnswer").trim()
                 .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) && !looksLikeRawJson(it) }
@@ -460,7 +573,7 @@ $trace
             }
             return CommanderPlanResponse(
                 planSummary = resolvedSummary,
-                selfPlan = rawSelfPlan.take(4),
+                selfPlan = rawSelfPlan,
                 needsBrowser = needsBrowser,
                 directAnswer = directAnswer,
                 subgoal = obj.optString("subgoal").ifBlank {
@@ -469,7 +582,8 @@ $trace
                 startUrl = if (needsBrowser) rawStartUrl else null,
                 needsHumanFirst = obj.optBoolean("needsHumanFirst", false),
                 humanReason = obj.optString("humanReason").takeIf { it.isNotBlank() && it != "null" },
-                thoughtText = thoughtText
+                thoughtText = thoughtText,
+                extractedFacts = parseExtractedFacts(obj)
             )
         }
 
@@ -522,6 +636,8 @@ $trace
         val x = if (obj.has("x") && !obj.isNull("x")) obj.optInt("x", -1).takeIf { it in 0..1000 } else null
         val y = if (obj.has("y") && !obj.isNull("y")) obj.optInt("y", -1).takeIf { it in 0..1000 } else null
         val rawSec = if (obj.has("seconds") && !obj.isNull("seconds")) obj.optInt("seconds", -1).takeIf { it > 0 } else null
+        val domIdleMs = if (obj.has("domIdleMs") && !obj.isNull("domIdleMs")) obj.optInt("domIdleMs", -1).takeIf { it > 0 } else null
+        val timeoutMs = if (obj.has("timeoutMs") && !obj.isNull("timeoutMs")) obj.optInt("timeoutMs", -1).takeIf { it > 0 } else null
         val askVerify = obj.optBoolean("askVerify", defaultAskVerify)
 
         return BrowserActionResponse(
@@ -539,7 +655,12 @@ $trace
             result = obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
             confirmationTitle = obj.optString("confirmationTitle").takeIf { it.isNotBlank() && it != "null" },
             confirmationDetails = obj.optString("confirmationDetails").takeIf { it.isNotBlank() && it != "null" },
-            askVerify = askVerify
+            askVerify = askVerify,
+            selector = obj.optString("selector").trim().takeIf { it.isNotBlank() && it != "null" },
+            urlContains = obj.optString("urlContains").trim().takeIf { it.isNotBlank() && it != "null" },
+            domIdleMs = domIdleMs,
+            timeoutMs = timeoutMs,
+            extractedFacts = parseExtractedFacts(obj)
         )
     }
 
@@ -548,10 +669,11 @@ $trace
         val obj = runCatching { JSONObject(cleaned) }.getOrNull()
         if (obj != null) {
             val topAskVerify = obj.optBoolean("askVerify", false)
+            val topFacts = parseExtractedFacts(obj)
             val batchArr = obj.optJSONArray("actions")
             val parsedBatch = if (batchArr != null && batchArr.length() > 0) {
                 buildList {
-                    for (i in 0 until minOf(batchArr.length(), 4)) {
+                    for (i in 0 until minOf(batchArr.length(), 3)) {
                         val item = batchArr.optJSONObject(i) ?: continue
                         val parsedItem = parseActionJsonObject(item, obj.optString("thought").ifBlank { fallbackThought }, topAskVerify)
                         if (parsedItem.action.isNotBlank()) add(parsedItem)
@@ -563,12 +685,17 @@ $trace
 
             val primary = if (parsedBatch.isNotEmpty()) {
                 val first = parsedBatch.first()
+                val mergedFacts = linkedMapOf<String, String>().apply {
+                    putAll(topFacts)
+                    parsedBatch.forEach { putAll(it.extractedFacts) }
+                }
                 first.copy(
                     thought = obj.optString("thought").ifBlank { first.thought.ifBlank { fallbackThought } },
                     askVerify = topAskVerify || first.askVerify,
                     reason = first.reason ?: obj.optString("reason").takeIf { it.isNotBlank() && it != "null" },
                     result = first.result ?: obj.optString("result").takeIf { it.isNotBlank() && it != "null" },
-                    batchActions = parsedBatch
+                    batchActions = parsedBatch,
+                    extractedFacts = mergedFacts
                 )
             } else {
                 parseActionJsonObject(obj, fallbackThought, topAskVerify)
@@ -595,7 +722,11 @@ $trace
                 result = extractStringFieldFallback(rawText, "result"),
                 confirmationTitle = extractStringFieldFallback(rawText, "confirmationTitle"),
                 confirmationDetails = extractStringFieldFallback(rawText, "confirmationDetails"),
-                askVerify = extractBoolFieldFallback(rawText, "askVerify") ?: false
+                askVerify = extractBoolFieldFallback(rawText, "askVerify") ?: false,
+                selector = extractStringFieldFallback(rawText, "selector"),
+                urlContains = extractStringFieldFallback(rawText, "urlContains"),
+                domIdleMs = extractIntFieldFallback(rawText, "domIdleMs")?.takeIf { it > 0 },
+                timeoutMs = extractIntFieldFallback(rawText, "timeoutMs")?.takeIf { it > 0 }
             )
         }
 
@@ -641,7 +772,9 @@ $trace
                 nextSubgoal = nextSubgoal,
                 reason = reason,
                 finalAnswer = finalAnswer,
-                thoughtText = thoughtText
+                thoughtText = thoughtText,
+                selfPlan = parseSelfPlanList(obj),
+                extractedFacts = parseExtractedFacts(obj)
             )
         }
 

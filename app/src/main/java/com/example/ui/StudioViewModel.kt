@@ -13,6 +13,7 @@ import com.example.data.SettingsRepository
 import com.example.data.StudioPreferences
 import com.example.data.TaskAgentProtocol
 import com.example.data.TaskAgentRunner
+import com.example.data.TaskCheckpointStore
 import com.example.data.WebGroundingEngine
 import com.example.model.AppThemeMode
 import com.example.model.AttachmentUploadStatus
@@ -99,6 +100,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private val settingsRepository = SettingsRepository(application.applicationContext)
     private val chatHistoryRepository = ChatHistoryRepository(application.applicationContext)
+    private val taskCheckpointStore = TaskCheckpointStore(application.applicationContext)
     val webViewController = StudioWebViewController()
     val taskBrowserController = TaskBrowserController()
     val taskPoolController = TaskPlaygroundPoolController()
@@ -160,6 +162,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             val initialPrefs = resolveColdLaunchPreferences(rawPrefs)
             val savedSessions = chatHistoryRepository.loadSessions()
+            val savedCheckpoint = taskCheckpointStore.load()
             val initialAuthUser = PlaygroundWebBridge.normalizeAuthUserValue(initialPrefs.preferredGoogleAuthUser)
             webViewController.preferredGoogleAuthUser = initialAuthUser
             taskPoolController.setPreferredGoogleAuthUser(initialAuthUser)
@@ -177,6 +180,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
 
             _uiState.update {
+                val restoredTaskState = savedCheckpoint
+                    ?.takeIf { cp -> cp.goal.isNotBlank() && cp.isPaused }
+                    ?.copy(
+                        engineProfile = profile,
+                        commanderModelId = resolveCommanderModelId(profile),
+                        commanderThinking = initCmdThinking,
+                        executorModelId = resolveExecutorModelId(profile),
+                        executorThinking = initExecThinking,
+                        hasResumableCheckpoint = true,
+                        poolState = taskPoolController.poolState.value
+                    )
+                    ?: it.taskAgentState.copy(
+                        engineProfile = profile,
+                        commanderModelId = resolveCommanderModelId(profile),
+                        commanderThinking = initCmdThinking,
+                        executorModelId = resolveExecutorModelId(profile),
+                        executorThinking = initExecThinking,
+                        hasActiveBrowserSession = false,
+                        poolState = taskPoolController.poolState.value
+                    )
                 it.copy(
                     preferences = initialPrefs,
                     activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
@@ -185,15 +208,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     initialUrl = startUrl,
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
-                    taskAgentState = it.taskAgentState.copy(
-                        engineProfile = profile,
-                        commanderModelId = resolveCommanderModelId(profile),
-                        commanderThinking = initCmdThinking,
-                        executorModelId = resolveExecutorModelId(profile),
-                        executorThinking = initExecThinking,
-                        hasActiveBrowserSession = false,
-                        poolState = taskPoolController.poolState.value
-                    ),
+                    taskAgentState = restoredTaskState,
                     isInitialized = true
                 )
             }
@@ -913,6 +928,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        clearTaskCheckpoint()
         syncBackgroundKeepAliveService()
     }
 
@@ -959,6 +975,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        clearTaskCheckpoint()
         viewModelScope.launch {
             settingsRepository.setSelectedModelId(target.modelId)
         }
@@ -1486,6 +1503,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = current.copy(
                     phase = TaskAgentPhase.IDLE,
                     isCardMinimized = false,
+                    hasResumableCheckpoint = false,
                     pendingConfirmation = null,
                     timerRemainingSeconds = null,
                     timerTotalSeconds = null,
@@ -1493,6 +1511,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        clearTaskCheckpoint()
     }
 
     fun openTaskBrowser() {
@@ -1539,6 +1558,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             taskPoolController.stopAllGeneration()
         }
+        var pausedToSave: TaskAgentState? = null
         _uiState.update { state ->
             val current = state.taskAgentState
             if (!current.isRunning && current.phase != TaskAgentPhase.PAUSED_FOR_HUMAN) {
@@ -1556,27 +1576,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 url = current.currentUrl,
                 isPauseOrError = true
             )
+            val pausedState = current.copy(
+                phase = TaskAgentPhase.PAUSED_BY_USER,
+                isBrowserVisible = true,
+                hasResumableCheckpoint = true,
+                pauseReason = "Пауза: войдите на сайт или примите куки, затем нажмите «Продолжить».",
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null,
+                stepLogs = nextLogs
+            )
+            pausedToSave = pausedState
             state.copy(
                 isStreaming = false,
                 statusNotice = null,
-                taskAgentState = current.copy(
-                    phase = TaskAgentPhase.PAUSED_BY_USER,
-                    isBrowserVisible = true,
-                    pauseReason = "Пауза: войдите на сайт или примите куки, затем нажмите «Продолжить».",
-                    timerRemainingSeconds = null,
-                    timerTotalSeconds = null,
-                    timerLabel = null,
-                    stepLogs = nextLogs
-                )
+                taskAgentState = pausedState
             )
         }
+        pausedToSave?.let(::saveTaskCheckpoint)
     }
 
     fun resumeTaskAgent() {
         val stateSnapshot = _uiState.value
         val currentTask = stateSnapshot.taskAgentState
         if (!currentTask.isPaused || currentTask.goal.isBlank()) return
-        val targetMsgId = currentTask.targetMessageId ?: return
+
+        var updatedMessages = stateSnapshot.chatMessages
+        val existingMsgId = currentTask.targetMessageId
+            ?.takeIf { targetId -> updatedMessages.any { it.id == targetId } }
+        val targetMsgId = existingMsgId ?: UUID.randomUUID().toString().also { freshId ->
+            updatedMessages = updatedMessages + ChatMessage(
+                id = UUID.randomUUID().toString(),
+                role = ChatRole.USER,
+                text = currentTask.goal
+            ) + ChatMessage(
+                id = freshId,
+                role = ChatRole.MODEL,
+                text = "",
+                isStreaming = true
+            )
+        }
 
         taskBrowserController.flushCookies()
         taskBrowserController.resumeDirectRouteIfNeeded()
@@ -1599,7 +1638,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             executorModelId = resolveExecutorModelId(profile),
             executorThinking = execThinking,
             softStepBudget = expandedBudget,
+            targetMessageId = targetMsgId,
             isBrowserVisible = false,
+            hasResumableCheckpoint = false,
             pauseReason = null,
             liveActivityText = "Продолжаю выполнение задачи…",
             stepLogs = currentTask.stepLogs + TaskStepLog(
@@ -1611,6 +1652,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
         _uiState.update {
             it.copy(
+                chatMessages = updatedMessages,
                 isStreaming = true,
                 statusNotice = null,
                 taskAgentState = resumedState
@@ -1642,6 +1684,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             executorModelId = resolveExecutorModelId(profile),
             executorThinking = execThinking,
             isBrowserVisible = false,
+            hasResumableCheckpoint = false,
             pauseReason = null,
             liveActivityText = "Выполняю подтверждённое действие…",
             pendingConfirmation = null,
@@ -1673,6 +1716,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!currentTask.isAwaitingConfirmation) return
         val cancelledState = currentTask.copy(
             phase = TaskAgentPhase.PAUSED_BY_USER,
+            hasResumableCheckpoint = true,
             pauseReason = "Действие отменено пользователем. Откройте браузер или нажмите «Продолжить» / Стоп.",
             liveActivityText = "Ожидает решения пользователя",
             pendingConfirmation = null,
@@ -1691,6 +1735,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = cancelledState
             )
         }
+        saveTaskCheckpoint(cancelledState)
         syncBackgroundKeepAliveService()
     }
 
@@ -1722,6 +1767,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 taskAgentState = currentTask.copy(
                     phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
                     isBrowserVisible = false,
+                    hasResumableCheckpoint = false,
                     pauseReason = null,
                     liveActivityText = "",
                     rateLimitCooldownSeconds = null,
@@ -1732,6 +1778,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        clearTaskCheckpoint()
         syncBackgroundKeepAliveService()
         persistActiveSession()
     }
@@ -1859,6 +1906,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     taskAgentState = finalState.copy(
                         isBrowserVisible = false,
                         isCardMinimized = true,
+                        hasResumableCheckpoint = false,
                         pendingConfirmation = null,
                         rateLimitCooldownSeconds = null,
                         timerRemainingSeconds = null,
@@ -1867,6 +1915,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
+            clearTaskCheckpoint()
             syncBackgroundKeepAliveService()
             persistActiveSession()
         }
@@ -1889,6 +1938,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     isStreaming = false,
                     statusNotice = null,
                     taskAgentState = finalState.copy(
+                        hasResumableCheckpoint = false,
                         rateLimitCooldownSeconds = null,
                         timerRemainingSeconds = null,
                         timerTotalSeconds = null,
@@ -1896,8 +1946,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
+            clearTaskCheckpoint()
             syncBackgroundKeepAliveService()
             persistActiveSession()
+        }
+
+        val onCheckpoint: (TaskAgentState) -> Unit = { checkpointState ->
+            saveTaskCheckpoint(checkpointState)
         }
 
         activeTaskJob = viewModelScope.launch {
@@ -1907,12 +1962,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     isResuming = isResuming,
                     approvedPendingAction = approvedPendingAction,
                     attachments = attachments,
+                    fallbackApiKey = apiKey,
                     poolController = taskPoolController,
                     poolResetScope = viewModelScope,
                     browserController = taskBrowserController,
                     onStateChange = onTaskStateChange,
                     onThoughtDelta = onTaskThoughtDelta,
                     onStatusNotice = onTaskStatusNotice,
+                    onCheckpoint = onCheckpoint,
                     onCompleted = onTaskCompleted,
                     onError = onTaskError
                 )
@@ -1926,10 +1983,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     onStateChange = onTaskStateChange,
                     onThoughtDelta = onTaskThoughtDelta,
                     onStatusNotice = onTaskStatusNotice,
+                    onCheckpoint = onCheckpoint,
                     onCompleted = onTaskCompleted,
                     onError = onTaskError
                 )
             }
+        }
+    }
+
+    private fun saveTaskCheckpoint(state: TaskAgentState) {
+        viewModelScope.launch {
+            taskCheckpointStore.save(state)
+        }
+    }
+
+    private fun clearTaskCheckpoint() {
+        viewModelScope.launch {
+            taskCheckpointStore.clear()
         }
     }
 
