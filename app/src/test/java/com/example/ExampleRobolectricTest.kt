@@ -1762,10 +1762,10 @@ class ExampleRobolectricTest {
     @Test
     fun `arenaWebBridge parses readiness, challenge status, and streamed answers`() {
         val ready = ArenaWebBridge.parseReadinessJson(
-            """{"status":"READY","url":"https://arena.ai/?mode=direct","selectedModel":"claude-sonnet-5.5","turnCount":0}"""
+            """{"status":"READY","url":"https://arena.ai/?mode=direct","selectedModel":"claude-haiku-5.5-high","turnCount":0}"""
         )
         assertEquals(ArenaStatus.READY, ready.status)
-        assertEquals("claude-sonnet-5.5", ready.selectedModel)
+        assertEquals("claude-haiku-5.5-high", ready.selectedModel)
 
         val challenge = ArenaWebBridge.parseReadinessJson(
             """{"status":"CHALLENGE_REQUIRED","url":"https://arena.ai/","selectedModel":"","turnCount":0}"""
@@ -1779,6 +1779,27 @@ class ExampleRobolectricTest {
         assertEquals("План готов", snap.answerText)
         assertFalse(snap.isGenerating)
         assertEquals(2, snap.turnCount)
+
+        val skippedSnap = ArenaWebBridge.parsePollSnapshotJson(
+            """{"status":"BATTLE_SKIPPED","answerText":"","isGenerating":false,"turnCount":2,"url":"https://arena.ai/?mode=direct","randomBattleDetected":true,"skipClicked":true}"""
+        )
+        assertEquals("BATTLE_SKIPPED", skippedSnap.status)
+        assertTrue(skippedSnap.randomBattleDetected)
+        assertTrue(skippedSnap.skipClicked)
+
+        val wrongModelSnap = ArenaWebBridge.parsePollSnapshotJson(
+            """{"status":"WRONG_MODEL","answerText":"","isGenerating":false,"turnCount":3,"url":"https://arena.ai/?mode=direct","responderModel":"max"}"""
+        )
+        assertEquals("WRONG_MODEL", wrongModelSnap.status)
+        assertEquals("max", wrongModelSnap.responderModel)
+
+        assertTrue(ArenaWebBridge.isHaikuModelLabel("claude-haiku-5.5-high"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("Max"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("Max, claude-haiku-5.5-high"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("Max"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("deepseek-v4.1-flash-high"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("mimo-v2.8-pro"))
+        assertFalse(ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high"))
     }
 }
 

@@ -19,11 +19,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -41,6 +44,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -432,8 +436,17 @@ fun TaskAgentLiveCard(
             }
 
             AnimatedVisibility(visible = !taskState.isCardMinimized) {
+                val bodyScrollState = rememberScrollState()
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Live model activity indicator (what the model is doing right now)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(bodyScrollState)
+                            .testTag("task_card_scrollable_body"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Live model activity indicator (what the model is doing right now)
                     val activityText = taskState.liveActivityText.trim()
                     if (activityText.isNotBlank() && (taskState.isRunning || taskState.rateLimitCooldownSeconds != null)) {
                         Surface(
@@ -870,8 +883,15 @@ fun TaskAgentLiveCard(
                             }
                         }
                     }
+                    }
 
-                    // Action Controls (all touch targets >= 48dp)
+                    if (bodyScrollState.canScrollForward || bodyScrollState.canScrollBackward) {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    }
+
+                    // Action Controls (all touch targets >= 48dp, pinned below scrollable steps)
                     if (!taskState.isAwaitingConfirmation) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),

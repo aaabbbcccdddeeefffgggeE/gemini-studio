@@ -155,6 +155,12 @@ class TaskPlaygroundPoolController {
             _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
             readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
         }
+        if (readiness.status == ArenaStatus.READY) {
+            ArenaWebBridge.skipRandomBattleIfPresent(webView)
+            if (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel)) {
+                ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
+            }
+        }
         _poolState.update {
             it.withSlotStatus(TaskPoolSlot.ARENA, mapArenaReadinessToSlotStatus(readiness.status))
         }
@@ -258,6 +264,13 @@ class TaskPlaygroundPoolController {
             readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
         } else if (readiness.status == ArenaStatus.LOADING) {
             readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+        }
+        if (readiness.status == ArenaStatus.READY) {
+            ArenaWebBridge.skipRandomBattleIfPresent(webView)
+            if (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel)) {
+                ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
+                readiness = ArenaWebBridge.inspectReadiness(webView)
+            }
         }
         val nextStatus = if (readiness.status == ArenaStatus.READY) {
             PoolSlotStatus.BUSY
