@@ -4,13 +4,15 @@ import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.ChatSession
 import com.example.model.StudioCatalog
+import com.example.ui.webview.PlaygroundExtractedImage
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 data class ImportedChatResult(
     val session: ChatSession,
-    val systemInstruction: String? = null
+    val systemInstruction: String? = null,
+    val pendingImagesByMessageId: Map<String, List<PlaygroundExtractedImage>> = emptyMap()
 )
 
 /**
@@ -77,8 +79,10 @@ object ChatHistoryImporter {
         val lines = text.lines()
         val kept = ArrayList<String>(lines.size)
         var strippedCount = 0
+        var inFence = false
         for (line in lines) {
-            if (isBuildTelemetryLine(line)) {
+            if (line.trimStart().startsWith("```")) inFence = !inFence
+            if (!inFence && isBuildTelemetryLine(line)) {
                 strippedCount++
             } else {
                 kept += line
@@ -305,9 +309,9 @@ object ChatHistoryImporter {
         // 3. Gemini API / AI Studio contents array
         val contents = obj.optJSONArray("contents")
         if (contents != null && contents.length() > 0) {
-            val msgs = parseTurnArray(contents, rawMode)
+            val (msgs, pendingImages) = parseTurnArrayWithImages(contents, rawMode)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl, pendingImages))
             }
         }
 
@@ -316,9 +320,9 @@ object ChatHistoryImporter {
             ?: obj.optJSONArray("turns")
             ?: obj.optJSONArray("history")
         if (genericArr != null && genericArr.length() > 0) {
-            val msgs = parseTurnArray(genericArr, rawMode)
+            val (msgs, pendingImages) = parseTurnArrayWithImages(genericArr, rawMode)
             if (msgs.isNotEmpty()) {
-                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl))
+                return listOf(buildResult(msgs, resolvedTitle, modelId, systemInstruction, resolvedSourceUrl, pendingImages))
             }
         }
 
@@ -421,9 +425,9 @@ object ChatHistoryImporter {
         }
 
         // Plain turn array (`[{"role":"user","text":"..."}, ...]`)
-        val msgs = parseTurnArray(arr, rawMode)
+        val (msgs, pendingImages) = parseTurnArrayWithImages(arr, rawMode)
         if (msgs.isNotEmpty()) {
-            return listOf(buildResult(msgs, preferredTitle, fallbackModelId, null, sourceUrlOverride))
+            return listOf(buildResult(msgs, preferredTitle, fallbackModelId, null, sourceUrlOverride, pendingImages))
         }
         return emptyList()
     }
@@ -496,9 +500,13 @@ object ChatHistoryImporter {
         return mergeConsecutiveSameRole(messages)
     }
 
-    private fun parseTurnArray(arr: JSONArray, rawMode: Boolean = false): List<ChatMessage> {
+    private fun parseTurnArrayWithImages(
+        arr: JSONArray,
+        rawMode: Boolean = false
+    ): Pair<List<ChatMessage>, Map<String, List<PlaygroundExtractedImage>>> {
         val now = System.currentTimeMillis()
         val messages = mutableListOf<ChatMessage>()
+        val pendingImages = mutableMapOf<String, List<PlaygroundExtractedImage>>()
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             if (item.optBoolean("isThought", false) || item.optBoolean("thought", false)) continue
@@ -508,15 +516,40 @@ object ChatHistoryImporter {
             if (rawRole.equals("system", ignoreCase = true)) continue
             val rawExtracted = extractTextFromObj(item)
             val text = if (rawMode) rawExtracted else stripBuildTelemetry(rawExtracted)
-            if (text.isBlank()) continue
+            val thoughtText = item.optString("thoughtText").trim()
+            val imagesArr = item.optJSONArray("images")
+            val turnImages = mutableListOf<PlaygroundExtractedImage>()
+            if (imagesArr != null) {
+                for (im in 0 until imagesArr.length()) {
+                    val imgObj = imagesArr.optJSONObject(im) ?: continue
+                    val dataUrl = imgObj.optString("dataUrl").trim()
+                    val remoteUrl = imgObj.optString("remoteUrl").trim()
+                    if (dataUrl.isBlank() && remoteUrl.isBlank()) continue
+                    val mime = imgObj.optString("mimeType").trim().ifBlank { "image/png" }
+                    val fileName = imgObj.optString("fileName").trim().ifBlank { "crop_${im + 1}.png" }
+                    turnImages += PlaygroundExtractedImage(
+                        fileName = fileName,
+                        mimeType = mime,
+                        dataUrl = dataUrl,
+                        remoteUrl = remoteUrl,
+                        alt = imgObj.optString("alt").trim()
+                    )
+                }
+            }
+            if (text.isBlank() && turnImages.isEmpty()) continue
+            val msgId = UUID.randomUUID().toString()
+            if (turnImages.isNotEmpty()) {
+                pendingImages[msgId] = turnImages
+            }
             messages += ChatMessage(
-                id = UUID.randomUUID().toString(),
+                id = msgId,
                 role = mapRole(rawRole.ifBlank { if (i % 2 == 0) "user" else "model" }),
                 text = text,
+                thinkingText = thoughtText,
                 timestampMillis = now + i
             )
         }
-        return messages
+        return messages to pendingImages
     }
 
     private fun parseChatGptMapping(mapping: JSONObject): List<ChatMessage> {
@@ -769,6 +802,23 @@ object ChatHistoryImporter {
                                 if (sb.isNotEmpty()) sb.append('\n')
                                 sb.append(t)
                             }
+                            val execCode = p.optJSONObject("executableCode")
+                            if (execCode != null) {
+                                val lang = execCode.optString("language", "python").lowercase()
+                                val code = execCode.optString("code", "").trimEnd()
+                                if (code.isNotEmpty()) {
+                                    if (sb.isNotEmpty()) sb.append('\n')
+                                    sb.append("```").append(lang).append('\n').append(code).append("\n```")
+                                }
+                            }
+                            val execResult = p.optJSONObject("codeExecutionResult")
+                            if (execResult != null) {
+                                val output = execResult.optString("output", "").trimEnd()
+                                if (output.isNotEmpty()) {
+                                    if (sb.isNotEmpty()) sb.append('\n')
+                                    sb.append("> **Результат выполнения:**\n```text\n").append(output).append("\n```")
+                                }
+                            }
                         }
                     }
                     is String -> if (p.isNotEmpty()) {
@@ -806,7 +856,8 @@ object ChatHistoryImporter {
         preferredTitle: String?,
         fallbackModelId: String,
         systemInstruction: String?,
-        sourceUrl: String? = null
+        sourceUrl: String? = null,
+        pendingImagesByMessageId: Map<String, List<PlaygroundExtractedImage>> = emptyMap()
     ): ImportedChatResult {
         val autoTitle = sanitizeTitle(preferredTitle) ?: deriveSessionTitle(messages)
         val hasHtmlBuild = messages.any {
@@ -822,7 +873,11 @@ object ChatHistoryImporter {
             messages = messages,
             sourceUrl = sourceUrl?.trim()?.takeIf { it.isNotBlank() && it != "null" }
         )
-        return ImportedChatResult(session = session, systemInstruction = systemInstruction)
+        return ImportedChatResult(
+            session = session,
+            systemInstruction = systemInstruction,
+            pendingImagesByMessageId = pendingImagesByMessageId
+        )
     }
 
     fun deriveSessionTitle(messages: List<ChatMessage>): String {

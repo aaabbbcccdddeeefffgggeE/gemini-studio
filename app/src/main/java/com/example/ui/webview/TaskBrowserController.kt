@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Bundle
 import android.os.SystemClock
 import android.util.Base64
 import android.view.MotionEvent
@@ -43,7 +44,33 @@ data class ActionExecutionOutcome(
     val navigated: Boolean = false
 )
 
+data class PersistedBrowserSession(
+    val accountKey: String = "",
+    val currentUrl: String = "about:blank",
+    val pageTitle: String = "",
+    val hasActiveBrowserSession: Boolean = false,
+    val desktopMode: Boolean = false,
+    val manualPinnedModeName: String? = null,
+    val directHosts: List<String> = emptyList(),
+    val visitedOrigins: List<String> = emptyList(),
+    val cookiesByOrigin: Map<String, String> = emptyMap()
+)
+
 class TaskBrowserController {
+
+    private data class AccountSessionData(
+        val accountKey: String,
+        var currentUrl: String = "about:blank",
+        var pageTitle: String = "",
+        var attemptUrl: String = "",
+        var manualPinnedMode: TaskRouteMode? = null,
+        val directHosts: MutableSet<String> = Collections.synchronizedSet(mutableSetOf()),
+        var lastExtractedSnapshot: DomSnapshot? = null,
+        var desktopMode: Boolean = false,
+        var webViewStateBundle: Bundle? = null,
+        val visitedOrigins: MutableSet<String> = Collections.synchronizedSet(mutableSetOf()),
+        val cookiesByOrigin: MutableMap<String, String> = Collections.synchronizedMap(mutableMapOf())
+    )
 
     private var appContext: Context? = null
     private var webViewRef: WeakReference<WebView>? = null
@@ -67,16 +94,62 @@ class TaskBrowserController {
     var onLiveScreenshotCaptured: ((url: String, title: String, base64: String) -> Unit)? = null
 
     private var currentAttemptId: Long = 0L
-    private var currentAttemptUrl: String = ""
     private var currentAttemptHasFallback: Boolean = false
     private var vpnWatchdogJob: Job? = null
-    private var manualPinnedMode: TaskRouteMode? = null
-    private val directHosts = Collections.synchronizedSet(mutableSetOf<String>())
-    private var lastExtractedSnapshot: DomSnapshot? = null
 
-    fun attach(webView: WebView, desktopMode: Boolean = false) {
+    private val sessionsByAccount = Collections.synchronizedMap(mutableMapOf<String, AccountSessionData>())
+    private val webViewsByAccount = Collections.synchronizedMap(mutableMapOf<String, WeakReference<WebView>>())
+
+    @Volatile
+    var activeAccountKey: String = ""
+        private set
+
+    private fun sessionFor(accountKey: String): AccountSessionData {
+        val norm = normalizeAccountKey(accountKey)
+        return synchronized(sessionsByAccount) {
+            sessionsByAccount.getOrPut(norm) { AccountSessionData(accountKey = norm) }
+        }
+    }
+
+    private fun activeSession(): AccountSessionData = sessionFor(activeAccountKey)
+
+    private var currentAttemptUrl: String
+        get() = activeSession().attemptUrl
+        set(value) {
+            val s = activeSession()
+            s.attemptUrl = value
+            if (value.startsWith("http") && !isErrorUrl(value)) {
+                s.currentUrl = value
+            }
+        }
+
+    private var manualPinnedMode: TaskRouteMode?
+        get() = activeSession().manualPinnedMode
+        set(value) {
+            activeSession().manualPinnedMode = value
+        }
+
+    private val directHosts: MutableSet<String>
+        get() = activeSession().directHosts
+
+    private var lastExtractedSnapshot: DomSnapshot?
+        get() = activeSession().lastExtractedSnapshot
+        set(value) {
+            activeSession().lastExtractedSnapshot = value
+        }
+
+    fun attach(
+        webView: WebView,
+        desktopMode: Boolean = false,
+        accountKey: String = activeAccountKey
+    ) {
+        val norm = normalizeAccountKey(accountKey)
         appContext = webView.context.applicationContext
         TaskNetworkRouter.ensureInitialized(webView.context)
+        activeAccountKey = norm
+        val session = sessionFor(norm)
+        session.desktopMode = desktopMode
+        webViewsByAccount[norm] = WeakReference(webView)
         webViewRef = WeakReference(webView)
         if (defaultMobileUserAgent == null) {
             defaultMobileUserAgent = WebSettings.getDefaultUserAgent(webView.context)
@@ -122,6 +195,7 @@ class TaskBrowserController {
 
     fun loadUrl(url: String) {
         val target = normalizeUrl(url)
+        recordVisitedOrigins(activeAccountKey, target)
         prepareNavigationAttempt(target, forceFreshMode = true) { resolvedAttemptId ->
             val wv = webViewRef?.get() ?: return@prepareNavigationAttempt
             wv.post {
@@ -139,9 +213,40 @@ class TaskBrowserController {
 
     private fun attemptIdValid(attemptId: Long): Boolean = attemptId == currentAttemptId
 
+    fun onPageStartedForAccount(accountKey: String, url: String) {
+        val norm = normalizeAccountKey(accountKey)
+        val clean = url.trim()
+        if (isErrorUrl(clean) || !clean.startsWith("http")) return
+        val session = sessionFor(norm)
+        session.currentUrl = clean
+        recordVisitedOrigins(norm, clean)
+        if (norm == activeAccountKey) {
+            onPageStarted(clean)
+        } else {
+            session.attemptUrl = clean
+        }
+    }
+
+    fun onPageFinishedForAccount(accountKey: String, url: String?, title: String? = null) {
+        val norm = normalizeAccountKey(accountKey)
+        val clean = url.orEmpty().trim()
+        if (!isErrorUrl(clean) && clean.startsWith("http")) {
+            val session = sessionFor(norm)
+            session.currentUrl = clean
+            if (!title.isNullOrBlank()) {
+                session.pageTitle = title.trim()
+            }
+            recordVisitedOrigins(norm, clean)
+        }
+        if (norm == activeAccountKey) {
+            onPageFinished(url)
+        }
+    }
+
     fun onPageStarted(url: String) {
         val clean = url.trim()
         if (isErrorUrl(clean) || !clean.startsWith("http")) return
+        recordVisitedOrigins(activeAccountKey, clean)
         isPageLoading = true
         if (isDirectFallbackInProgress) return
 
@@ -170,6 +275,10 @@ class TaskBrowserController {
         if (isErrorUrl(clean)) {
             return
         }
+        if (clean.startsWith("http")) {
+            recordVisitedOrigins(activeAccountKey, clean)
+            activeSession().currentUrl = clean
+        }
         isPageLoading = false
         vpnWatchdogJob?.cancel()
         vpnWatchdogJob = null
@@ -186,6 +295,223 @@ class TaskBrowserController {
         }
         if (clean.startsWith("http")) {
             triggerLivePreviewCapture(force = false)
+        }
+    }
+
+    fun captureWebViewState(accountKey: String, webView: WebView?) {
+        if (webView == null) return
+        val norm = normalizeAccountKey(accountKey)
+        val session = sessionFor(norm)
+        val bundle = Bundle()
+        val saved = runCatching { webView.saveState(bundle) != null }.getOrDefault(false)
+        if (saved) {
+            session.webViewStateBundle = bundle
+        }
+        val liveUrl = runCatching { webView.url }.getOrNull()?.trim()
+        if (!liveUrl.isNullOrBlank() && liveUrl.startsWith("http") && !isErrorUrl(liveUrl)) {
+            session.currentUrl = liveUrl
+            session.attemptUrl = liveUrl
+            recordVisitedOrigins(norm, liveUrl)
+        }
+        val liveTitle = runCatching { webView.title }.getOrNull()?.trim()
+        if (!liveTitle.isNullOrBlank()) {
+            session.pageTitle = liveTitle
+        }
+    }
+
+    fun restoreWebViewStateIfPresent(accountKey: String, webView: WebView): Boolean {
+        val norm = normalizeAccountKey(accountKey)
+        val bundle = sessionFor(norm).webViewStateBundle ?: return false
+        return runCatching { webView.restoreState(bundle) != null }.getOrDefault(false)
+    }
+
+    fun switchAccountSession(nextAuthUser: String): PersistedBrowserSession {
+        val nextKey = normalizeAccountKey(nextAuthUser)
+        val prevKey = activeAccountKey
+        val fromSession = sessionFor(prevKey)
+        if (prevKey != nextKey) {
+            vpnWatchdogJob?.cancel()
+            vpnWatchdogJob = null
+            isPageLoading = false
+            isDirectFallbackInProgress = false
+            suppressNextAbortError = false
+            ++currentAttemptId
+
+            val outgoingWv = webViewsByAccount[prevKey]?.get() ?: webViewRef?.get()
+            if (outgoingWv != null) {
+                runCatching { outgoingWv.stopLoading() }
+                captureWebViewState(prevKey, outgoingWv)
+            }
+            snapshotAndClearNonProtectedCookies(fromSession)
+        }
+
+        activeAccountKey = nextKey
+        val toSession = sessionFor(nextKey)
+        restoreNonProtectedCookies(toSession)
+        val incomingWv = webViewsByAccount[nextKey]?.get()
+        webViewRef = WeakReference(incomingWv)
+        if (incomingWv != null) {
+            applyDesktopMode(toSession.desktopMode, reload = false)
+        }
+        return exportPersistedSession(nextKey, hasActiveBrowserSession = toSession.currentUrl.startsWith("http"))
+    }
+
+    fun exportPersistedSession(
+        accountKey: String = activeAccountKey,
+        hasActiveBrowserSession: Boolean = false,
+        fallbackUrl: String = "about:blank",
+        fallbackTitle: String = ""
+    ): PersistedBrowserSession {
+        val norm = normalizeAccountKey(accountKey)
+        val session = sessionFor(norm)
+        snapshotNonProtectedCookies(session, clearAfter = false)
+        val resolvedUrl = session.currentUrl
+            .takeIf { it.startsWith("http") && !isErrorUrl(it) }
+            ?: fallbackUrl.takeIf { it.startsWith("http") && !isErrorUrl(it) }
+            ?: "about:blank"
+        val resolvedTitle = session.pageTitle.ifBlank { fallbackTitle }
+        return PersistedBrowserSession(
+            accountKey = norm,
+            currentUrl = resolvedUrl,
+            pageTitle = resolvedTitle,
+            hasActiveBrowserSession = hasActiveBrowserSession || resolvedUrl.startsWith("http"),
+            desktopMode = session.desktopMode,
+            manualPinnedModeName = session.manualPinnedMode?.name,
+            directHosts = synchronized(session.directHosts) { session.directHosts.toList() },
+            visitedOrigins = synchronized(session.visitedOrigins) { session.visitedOrigins.toList() },
+            cookiesByOrigin = synchronized(session.cookiesByOrigin) { session.cookiesByOrigin.toMap() }
+        )
+    }
+
+    fun importPersistedSession(
+        accountKey: String,
+        persisted: PersistedBrowserSession
+    ) {
+        val norm = normalizeAccountKey(accountKey)
+        val session = sessionFor(norm)
+        if (persisted.currentUrl.startsWith("http")) {
+            session.currentUrl = persisted.currentUrl
+            if (session.attemptUrl.isBlank()) {
+                session.attemptUrl = persisted.currentUrl
+            }
+            recordVisitedOrigins(norm, persisted.currentUrl)
+        }
+        if (persisted.pageTitle.isNotBlank() && session.pageTitle.isBlank()) {
+            session.pageTitle = persisted.pageTitle
+        }
+        session.desktopMode = persisted.desktopMode
+        session.manualPinnedMode = persisted.manualPinnedModeName?.let { raw ->
+            runCatching { TaskRouteMode.valueOf(raw) }.getOrNull()
+        }
+        session.directHosts.addAll(persisted.directHosts)
+        persisted.visitedOrigins.forEach { origin ->
+            extractHost(origin)?.let { host ->
+                if (!isProtectedSharedAuthHost(host)) {
+                    session.visitedOrigins.add(origin)
+                }
+            }
+        }
+        persisted.cookiesByOrigin.forEach { (origin, cookie) ->
+            val host = extractHost(origin)
+            if (host != null && !isProtectedSharedAuthHost(host) && cookie.isNotBlank()) {
+                session.cookiesByOrigin.putIfAbsent(origin, cookie)
+            }
+        }
+        if (norm == activeAccountKey) {
+            restoreNonProtectedCookies(session)
+        }
+    }
+
+    fun clearAccountSession(accountKey: String) {
+        val norm = normalizeAccountKey(accountKey)
+        val removed = synchronized(sessionsByAccount) {
+            sessionsByAccount.remove(norm)
+        }
+        webViewsByAccount.remove(norm)
+        if (removed != null) {
+            snapshotAndClearNonProtectedCookies(removed)
+        }
+        if (norm == activeAccountKey) {
+            webViewRef = WeakReference(null)
+        }
+    }
+
+    fun hasAccountSession(accountKey: String): Boolean {
+        val norm = normalizeAccountKey(accountKey)
+        val session = synchronized(sessionsByAccount) { sessionsByAccount[norm] } ?: return false
+        return session.currentUrl.startsWith("http") ||
+            session.cookiesByOrigin.isNotEmpty() ||
+            webViewsByAccount[norm]?.get() != null
+    }
+
+    fun hasAnyAccountSessions(): Boolean = synchronized(sessionsByAccount) {
+        sessionsByAccount.keys.any { hasAccountSession(it) }
+    }
+
+    private fun recordVisitedOrigins(accountKey: String, url: String) {
+        val origins = extractCookieOrigins(url)
+        if (origins.isEmpty()) return
+        val session = sessionFor(accountKey)
+        origins.forEach { origin ->
+            session.visitedOrigins.add(origin)
+        }
+    }
+
+    private fun snapshotAndClearNonProtectedCookies(session: AccountSessionData) {
+        snapshotNonProtectedCookies(session, clearAfter = true)
+    }
+
+    private fun snapshotNonProtectedCookies(
+        session: AccountSessionData,
+        clearAfter: Boolean
+    ) {
+        val origins = synchronized(session.visitedOrigins) { session.visitedOrigins.toList() }
+        if (origins.isEmpty()) return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            origins.forEach { origin ->
+                val host = extractHost(origin) ?: return@forEach
+                if (isProtectedSharedAuthHost(host)) return@forEach
+                val existing = cm.getCookie(origin).orEmpty()
+                if (existing.isNotBlank()) {
+                    session.cookiesByOrigin[origin] = existing
+                    if (clearAfter) {
+                        clearCookiePairsOnOrigin(cm, origin, existing)
+                    }
+                } else if (clearAfter) {
+                    session.cookiesByOrigin.remove(origin)
+                }
+            }
+            cm.flush()
+        }
+    }
+
+    private fun restoreNonProtectedCookies(session: AccountSessionData) {
+        val cookieEntries = synchronized(session.cookiesByOrigin) { session.cookiesByOrigin.toMap() }
+        if (cookieEntries.isEmpty()) return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cookieEntries.forEach { (origin, rawCookies) ->
+                val host = extractHost(origin) ?: return@forEach
+                if (isProtectedSharedAuthHost(host)) return@forEach
+                rawCookies.split(';').forEach { pair ->
+                    val trimmed = pair.trim()
+                    if (trimmed.contains('=')) {
+                        cm.setCookie(origin, "$trimmed; Path=/")
+                    }
+                }
+            }
+            cm.flush()
+        }
+    }
+
+    private fun clearCookiePairsOnOrigin(cm: CookieManager, origin: String, rawCookies: String) {
+        rawCookies.split(';').forEach { pair ->
+            val name = pair.substringBefore('=').trim()
+            if (name.isNotBlank()) {
+                cm.setCookie(origin, "$name=; Max-Age=0; Path=/")
+            }
         }
     }
 
@@ -332,6 +658,7 @@ class TaskBrowserController {
     }
 
     fun applyDesktopMode(enabled: Boolean, reload: Boolean = true) {
+        activeSession().desktopMode = enabled
         val wv = webViewRef?.get() ?: return
         wv.settings.userAgentString = if (enabled) {
             DESKTOP_USER_AGENT
@@ -1202,6 +1529,7 @@ class TaskBrowserController {
 
     fun applyCookiesToUrl(url: String, rawCookieInput: String): Int {
         val originUrl = extractOriginUrl(url) ?: return 0
+        recordVisitedOrigins(activeAccountKey, url)
         val assignments = TaskAgentProtocol.parseCookieAssignments(rawCookieInput)
         if (assignments.isEmpty()) return 0
         val cm = CookieManager.getInstance()
@@ -1359,6 +1687,39 @@ class TaskBrowserController {
             } else {
                 "https://www.google.com/search?q=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
             }
+        }
+
+        fun normalizeAccountKey(authUser: String?): String =
+            PlaygroundWebBridge.normalizeAuthUserValue(authUser)
+
+        internal fun isProtectedSharedAuthHost(host: String): Boolean {
+            val low = host.trim().lowercase()
+            if (low.isBlank()) return true
+            return low == "google.com" || low.endsWith(".google.com") ||
+                low == "youtube.com" || low.endsWith(".youtube.com") ||
+                low == "youtu.be" ||
+                low == "gstatic.com" || low.endsWith(".gstatic.com") ||
+                low == "googleapis.com" || low.endsWith(".googleapis.com") ||
+                low == "googleusercontent.com" || low.endsWith(".googleusercontent.com") ||
+                low == "arena.ai" || low.endsWith(".arena.ai") ||
+                low == "lmarena.ai" || low.endsWith(".lmarena.ai")
+        }
+
+        internal fun extractCookieOrigins(url: String): List<String> {
+            val clean = url.trim().takeIf { it.startsWith("http") } ?: return emptyList()
+            val uri = runCatching { URI(clean) }.getOrNull() ?: return emptyList()
+            val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return emptyList()
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return emptyList()
+            if (isProtectedSharedAuthHost(host)) return emptyList()
+            val result = linkedSetOf("$scheme://$host/")
+            val parts = host.split('.').filter { it.isNotBlank() }
+            if (parts.size >= 3) {
+                val parentHost = parts.takeLast(2).joinToString(".")
+                if (!isProtectedSharedAuthHost(parentHost)) {
+                    result.add("$scheme://$parentHost/")
+                }
+            }
+            return result.toList()
         }
 
         internal fun urlsMatchIgnoringSlash(a: String?, b: String?): Boolean {

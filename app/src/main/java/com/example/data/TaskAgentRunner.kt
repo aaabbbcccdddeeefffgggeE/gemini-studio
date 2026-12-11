@@ -2590,6 +2590,7 @@ ${snapshot.visibleText.take(2400)}
         var attempt = 0
         var rateLimitRetries = 0
         var arenaFirstTurnSent = false
+        var forceSystemHeader = false
         var arenaBattleRecoveryRetries = 0
 
         while (attempt <= 1) {
@@ -2637,7 +2638,7 @@ ${snapshot.visibleText.take(2400)}
                 )
             }
 
-            val roleHeader = if (currentStep == 1 || attempt > 0) {
+            val roleHeader = if (currentStep == 1 || attempt > 0 || forceSystemHeader) {
                 "${TaskAgentProtocol.EXECUTOR_SYSTEM_INSTRUCTION}\n\n"
             } else {
                 ""
@@ -2679,6 +2680,8 @@ ${snapshot.visibleText.take(2400)}
                     delay(600L)
                     ArenaWebBridge.awaitReady(arenaWebView, 15_000L)
                     ArenaWebBridge.ensureDirectClaudeHaikuHigh(arenaWebView)
+                    forceSystemHeader = true
+                    arenaFirstTurnSent = false
                     continue
                 }
                 val errMsg = sendRes.message ?: "Arena AI (Haiku High) не смогла отправить шаг."
@@ -2706,6 +2709,17 @@ ${snapshot.visibleText.take(2400)}
                     onStatusNotice = onStatusNotice,
                     onStateChange = onStateChange
                 )?.let { return ExecutorFetchOutcome(it, "API Failover") }
+                if (attempt == 0 && sendRes.status in setOf("SEND_NOT_STARTED", "INPUT_NOT_FOUND", "INPUT_FILL_FAILED")) {
+                    onStatusNotice("Переоткрываю Direct-чат Arena AI…")
+                    ArenaWebBridge.openDirectChat(arenaWebView)
+                    delay(600L)
+                    ArenaWebBridge.awaitReady(arenaWebView, 15_000L)
+                    ArenaWebBridge.ensureDirectClaudeHaikuHigh(arenaWebView)
+                    forceSystemHeader = true
+                    arenaFirstTurnSent = false
+                    attempt++
+                    continue
+                }
                 if (attempt == 1) {
                     return ExecutorFetchOutcome(
                         action = BrowserActionResponse(thought = errMsg, action = "wait_for", domIdleMs = 600),
@@ -2719,7 +2733,13 @@ ${snapshot.visibleText.take(2400)}
             }
 
             arenaFirstTurnSent = true
-            val arenaSnap = awaitArenaDone(arenaWebView, sendRes.beforeTurnCount)
+            val arenaSnap = awaitArenaDone(
+                webView = arenaWebView,
+                beforeTurnCount = sendRes.beforeTurnCount,
+                baselineLastText = sendRes.baselineLastText,
+                promptPreview = sendRes.promptPreview,
+                beforeCandidateCount = sendRes.beforeCandidateCount
+            )
             poolController.releaseArenaSlot(ready = true)
             onStatusNotice(null)
 
@@ -2742,39 +2762,62 @@ ${snapshot.visibleText.take(2400)}
                 )
             }
 
-            if (arenaSnap.status in setOf("BATTLE_SKIPPED", "RANDOM_BATTLE", "WRONG_MODEL") &&
-                arenaBattleRecoveryRetries < 4
-            ) {
-                arenaBattleRecoveryRetries++
-                val recoveryLabel = when (arenaSnap.status) {
-                    "BATTLE_SKIPPED" -> "Пропустил рандомный баттл Arena AI (Skip) — повторяю в Haiku High"
-                    "RANDOM_BATTLE" -> "Обнаружен рандомный баттл Arena AI — нажимаю Skip и переключаюсь на Haiku High"
-                    else -> "Arena AI ответила через «${arenaSnap.responderModel}» вместо Haiku High — переключаю"
-                }
-                onStatusNotice(recoveryLabel)
-                val cur = stateProvider()
-                onStateChange(
-                    cur.copy(
-                        liveActivityText = recoveryLabel,
-                        stepLogs = cur.stepLogs + TaskStepLog(
-                            stepNumber = currentStep,
-                            actor = "Arena",
-                            summary = recoveryLabel,
-                            url = snapshot.url,
-                            slotTag = usedSlotLabel
+            if (arenaSnap.status in setOf("BATTLE_SKIPPED", "RANDOM_BATTLE", "WRONG_MODEL")) {
+                if (arenaBattleRecoveryRetries < 4) {
+                    arenaBattleRecoveryRetries++
+                    val recoveryLabel = when (arenaSnap.status) {
+                        "BATTLE_SKIPPED" -> "Пропустил рандомный баттл Arena AI (Skip) — повторяю в Haiku High"
+                        "RANDOM_BATTLE" -> "Обнаружен рандомный баттл Arena AI — нажимаю Skip и переключаюсь на Haiku High"
+                        else -> "Arena AI ответила через «${arenaSnap.responderModel}» вместо Haiku High — переключаю"
+                    }
+                    onStatusNotice(recoveryLabel)
+                    val cur = stateProvider()
+                    onStateChange(
+                        cur.copy(
+                            liveActivityText = recoveryLabel,
+                            stepLogs = cur.stepLogs + TaskStepLog(
+                                stepNumber = currentStep,
+                                actor = "Arena",
+                                summary = recoveryLabel,
+                                url = snapshot.url,
+                                slotTag = usedSlotLabel
+                            )
                         )
                     )
-                )
-                ArenaWebBridge.stopGeneration(arenaWebView)
-                delay(350L)
-                val skippedNow = ArenaWebBridge.skipRandomBattleIfPresent(arenaWebView)
-                if (arenaSnap.status == "WRONG_MODEL" || (!skippedNow && arenaSnap.status == "RANDOM_BATTLE")) {
-                    ArenaWebBridge.openDirectChat(arenaWebView)
-                    delay(550L)
-                    ArenaWebBridge.awaitReady(arenaWebView, 15_000L)
+                    ArenaWebBridge.stopGeneration(arenaWebView)
+                    delay(350L)
+                    val skippedNow = ArenaWebBridge.skipRandomBattleIfPresent(arenaWebView)
+                    if (arenaSnap.status == "WRONG_MODEL" || (!skippedNow && arenaSnap.status == "RANDOM_BATTLE")) {
+                        ArenaWebBridge.openDirectChat(arenaWebView)
+                        delay(550L)
+                        ArenaWebBridge.awaitReady(arenaWebView, 15_000L)
+                        forceSystemHeader = true
+                        arenaFirstTurnSent = false
+                    }
+                    ArenaWebBridge.ensureDirectClaudeHaikuHigh(arenaWebView)
+                    continue
                 }
-                ArenaWebBridge.ensureDirectClaudeHaikuHigh(arenaWebView)
-                continue
+                tryFallbackExecutorViaApi(
+                    fallbackApiKey = fallbackApiKey,
+                    state = stateProvider(),
+                    stepPrompt = stepPrompt,
+                    somShotBase64 = somExecutorShot,
+                    omitImage = omitImageThisStep,
+                    currentStep = currentStep,
+                    onThoughtDelta = onThoughtDelta,
+                    onStatusNotice = onStatusNotice,
+                    onStateChange = onStateChange
+                )?.let { return ExecutorFetchOutcome(it, "API Failover") }
+                val exhaustionErr = if (arenaSnap.status == "WRONG_MODEL") {
+                    "Arena AI переключилась на «${arenaSnap.responderModel}» вместо Claude Haiku High."
+                } else {
+                    "Arena AI продолжает открывать баттл вместо Direct-чата с Claude Haiku High."
+                }
+                return ExecutorFetchOutcome(
+                    action = BrowserActionResponse(thought = exhaustionErr, action = "wait_for", domIdleMs = 600),
+                    usedSlotLabel = usedSlotLabel,
+                    fatalError = exhaustionErr
+                )
             }
 
             val combinedArenaErr = listOfNotNull(
@@ -2795,7 +2838,7 @@ ${snapshot.visibleText.take(2400)}
                 continue
             }
 
-            if (arenaSnap.errorText != null && arenaSnap.answerText.isBlank()) {
+            if (arenaSnap.answerText.isBlank()) {
                 tryFallbackExecutorViaApi(
                     fallbackApiKey = fallbackApiKey,
                     state = stateProvider(),
@@ -2808,14 +2851,21 @@ ${snapshot.visibleText.take(2400)}
                     onStateChange = onStateChange
                 )?.let { return ExecutorFetchOutcome(it, "API Failover") }
                 if (attempt == 0) {
+                    onStatusNotice("Arena AI не начала ответ — переоткрываю Direct-чат…")
+                    ArenaWebBridge.openDirectChat(arenaWebView)
+                    delay(550L)
+                    ArenaWebBridge.awaitReady(arenaWebView, 15_000L)
+                    ArenaWebBridge.ensureDirectClaudeHaikuHigh(arenaWebView)
+                    forceSystemHeader = true
+                    arenaFirstTurnSent = false
                     attempt++
-                    delay(700L)
                     continue
                 }
+                val emptyErr = arenaSnap.errorText ?: "Arena AI (Haiku High) не ответила на запрос."
                 return ExecutorFetchOutcome(
-                    action = BrowserActionResponse(thought = arenaSnap.errorText, action = "wait_for", domIdleMs = 600),
+                    action = BrowserActionResponse(thought = emptyErr, action = "wait_for", domIdleMs = 600),
                     usedSlotLabel = usedSlotLabel,
-                    fatalError = arenaSnap.errorText
+                    fatalError = emptyErr
                 )
             }
 
@@ -3885,20 +3935,35 @@ ${snapshot.visibleText.take(2400)}
 
     private suspend fun awaitArenaDone(
         webView: WebView,
-        beforeTurnCount: Int
+        beforeTurnCount: Int,
+        baselineLastText: String = "",
+        promptPreview: String = "",
+        beforeCandidateCount: Int = 0
     ): ArenaPollSnapshot {
         var lastAnswerLen = 0
         var stableIdleCount = 0
         var latest = ArenaPollSnapshot()
         for (i in 0 until 360) {
             delay(280L)
-            latest = ArenaWebBridge.pollTurn(webView, beforeTurnCount)
+            latest = ArenaWebBridge.pollTurn(
+                webView = webView,
+                beforeTurnCount = beforeTurnCount,
+                baselineLastText = baselineLastText,
+                promptPreview = promptPreview,
+                beforeCandidateCount = beforeCandidateCount
+            )
             if (latest.status in setOf("CHALLENGE_REQUIRED", "BATTLE_SKIPPED", "RANDOM_BATTLE", "WRONG_MODEL")) {
+                break
+            }
+            if (latest.status == "ERROR" && !latest.errorText.isNullOrBlank()) {
                 break
             }
             val answerChanged = latest.answerText.length != lastAnswerLen
             if (answerChanged) {
                 lastAnswerLen = latest.answerText.length
+            }
+            if (i >= 160 && !latest.isGenerating && latest.answerText.isBlank() && latest.errorText.isNullOrBlank() && lastAnswerLen == 0) {
+                break
             }
             if (!latest.isGenerating &&
                 !answerChanged &&

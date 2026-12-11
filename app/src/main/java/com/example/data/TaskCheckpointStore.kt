@@ -11,54 +11,135 @@ import com.example.model.TaskPlanStageStatus
 import com.example.model.TaskScratchpad
 import com.example.model.TaskStepLog
 import com.example.model.ThinkingLevel
+import com.example.ui.webview.PersistedBrowserSession
+import com.example.ui.webview.PlaygroundWebBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 
 class TaskCheckpointStore(private val context: Context) {
 
-    private val checkpointFile: File
-        get() = File(context.filesDir, CHECKPOINT_FILE_NAME)
+    private fun checkpointFileFor(accountKey: String): File {
+        val norm = PlaygroundWebBridge.normalizeAuthUserValue(accountKey)
+        val fileName = if (norm.isBlank()) {
+            CHECKPOINT_FILE_NAME
+        } else {
+            "task_agent_checkpoint_${accountSlug(norm)}.json"
+        }
+        return File(context.filesDir, fileName)
+    }
 
-    suspend fun save(state: TaskAgentState) = withContext(Dispatchers.IO) {
+    private fun browserSessionFileFor(accountKey: String): File {
+        val norm = PlaygroundWebBridge.normalizeAuthUserValue(accountKey)
+        val fileName = if (norm.isBlank()) {
+            BROWSER_SESSION_FILE_NAME
+        } else {
+            "task_browser_session_${accountSlug(norm)}.json"
+        }
+        return File(context.filesDir, fileName)
+    }
+
+    suspend fun save(state: TaskAgentState, accountKey: String = "") = withContext(Dispatchers.IO) {
         if (state.phase == TaskAgentPhase.IDLE || state.goal.isBlank()) {
-            clearSync()
+            clearSync(accountKey)
             return@withContext
         }
+        val targetFile = checkpointFileFor(accountKey)
         runCatching {
-            val tmp = File(context.filesDir, "$CHECKPOINT_FILE_NAME.tmp")
-            tmp.writeText(encodeCheckpointJson(state), Charsets.UTF_8)
-            if (!tmp.renameTo(checkpointFile)) {
-                checkpointFile.writeText(encodeCheckpointJson(state), Charsets.UTF_8)
+            val encoded = encodeCheckpointJson(state)
+            val tmp = File(context.filesDir, "${targetFile.name}.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(targetFile)) {
+                targetFile.writeText(encoded, Charsets.UTF_8)
                 tmp.delete()
             }
         }
     }
 
-    suspend fun load(): TaskAgentState? = withContext(Dispatchers.IO) {
+    suspend fun load(accountKey: String = ""): TaskAgentState? = withContext(Dispatchers.IO) {
+        val targetFile = checkpointFileFor(accountKey)
         runCatching {
-            if (!checkpointFile.exists()) return@runCatching null
-            val raw = checkpointFile.readText(Charsets.UTF_8)
+            if (!targetFile.exists()) return@runCatching null
+            val raw = targetFile.readText(Charsets.UTF_8)
             if (raw.isBlank()) return@runCatching null
             decodeCheckpointJson(raw)
         }.getOrNull()
     }
 
-    suspend fun clear() = withContext(Dispatchers.IO) {
-        clearSync()
+    suspend fun clear(accountKey: String = "") = withContext(Dispatchers.IO) {
+        clearSync(accountKey)
     }
 
-    private fun clearSync() {
+    suspend fun saveBrowserSession(
+        session: PersistedBrowserSession,
+        accountKey: String = session.accountKey
+    ) = withContext(Dispatchers.IO) {
+        if (!session.hasActiveBrowserSession && !session.currentUrl.startsWith("http")) {
+            clearBrowserSessionSync(accountKey)
+            return@withContext
+        }
+        val targetFile = browserSessionFileFor(accountKey)
         runCatching {
-            if (checkpointFile.exists()) checkpointFile.delete()
+            val encoded = encodeBrowserSessionJson(session)
+            val tmp = File(context.filesDir, "${targetFile.name}.tmp")
+            tmp.writeText(encoded, Charsets.UTF_8)
+            if (!tmp.renameTo(targetFile)) {
+                targetFile.writeText(encoded, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    suspend fun loadBrowserSession(accountKey: String = ""): PersistedBrowserSession? = withContext(Dispatchers.IO) {
+        val targetFile = browserSessionFileFor(accountKey)
+        runCatching {
+            if (!targetFile.exists()) return@runCatching null
+            val raw = targetFile.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return@runCatching null
+            decodeBrowserSessionJson(raw)
+        }.getOrNull()
+    }
+
+    suspend fun clearBrowserSession(accountKey: String = "") = withContext(Dispatchers.IO) {
+        clearBrowserSessionSync(accountKey)
+    }
+
+    private fun clearSync(accountKey: String = "") {
+        val targetFile = checkpointFileFor(accountKey)
+        runCatching {
+            if (targetFile.exists()) targetFile.delete()
+        }
+    }
+
+    private fun clearBrowserSessionSync(accountKey: String = "") {
+        val targetFile = browserSessionFileFor(accountKey)
+        runCatching {
+            if (targetFile.exists()) targetFile.delete()
         }
     }
 
     companion object {
         private const val CHECKPOINT_FILE_NAME = "task_agent_checkpoint.json"
+        private const val BROWSER_SESSION_FILE_NAME = "task_browser_session.json"
         private const val SCHEMA_VERSION = 1
+
+        fun accountSlug(normalizedAccountKey: String): String {
+            if (normalizedAccountKey.isBlank()) return "primary"
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalizedAccountKey.lowercase().toByteArray(Charsets.UTF_8))
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            val safePrefix = normalizedAccountKey
+                .lowercase()
+                .replace(Regex("[^a-z0-9]"), "_")
+                .trim('_')
+                .take(16)
+                .ifBlank { "acct" }
+            return "${safePrefix}_$digest"
+        }
 
         fun encodeCheckpointJson(state: TaskAgentState): String {
             val root = JSONObject()
@@ -327,6 +408,84 @@ class TaskCheckpointStore(private val context: Context) {
                 extractedFacts = facts.takeLast(TaskScratchpad.MAX_FACTS),
                 failedTargets = failed.takeLast(TaskScratchpad.MAX_FAILED_TARGETS),
                 lastActions = actions.takeLast(TaskScratchpad.MAX_LAST_ACTIONS)
+            )
+        }
+
+        fun encodeBrowserSessionJson(session: PersistedBrowserSession): String {
+            val directArr = JSONArray()
+            session.directHosts.forEach { directArr.put(it) }
+
+            val visitedArr = JSONArray()
+            session.visitedOrigins.forEach { visitedArr.put(it) }
+
+            val cookiesObj = JSONObject()
+            session.cookiesByOrigin.forEach { (origin, cookie) ->
+                if (origin.isNotBlank() && cookie.isNotBlank()) {
+                    cookiesObj.put(origin, cookie)
+                }
+            }
+
+            return JSONObject()
+                .put("version", SCHEMA_VERSION)
+                .put("accountKey", PlaygroundWebBridge.normalizeAuthUserValue(session.accountKey))
+                .put("currentUrl", session.currentUrl)
+                .put("pageTitle", session.pageTitle)
+                .put("hasActiveBrowserSession", session.hasActiveBrowserSession)
+                .put("desktopMode", session.desktopMode)
+                .put("manualPinnedModeName", session.manualPinnedModeName)
+                .put("directHosts", directArr)
+                .put("visitedOrigins", visitedArr)
+                .put("cookiesByOrigin", cookiesObj)
+                .toString()
+        }
+
+        fun decodeBrowserSessionJson(rawJson: String): PersistedBrowserSession? {
+            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+            val currentUrl = obj.optString("currentUrl").ifBlank { "about:blank" }
+            val hasActive = obj.optBoolean("hasActiveBrowserSession", currentUrl.startsWith("http"))
+            if (!hasActive && !currentUrl.startsWith("http")) return null
+
+            val directHosts = buildList {
+                val arr = obj.optJSONArray("directHosts")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val h = arr.optString(i).trim()
+                        if (h.isNotBlank()) add(h)
+                    }
+                }
+            }
+            val visitedOrigins = buildList {
+                val arr = obj.optJSONArray("visitedOrigins")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optString(i).trim()
+                        if (o.isNotBlank()) add(o)
+                    }
+                }
+            }
+            val cookiesByOrigin = linkedMapOf<String, String>()
+            val cookiesObj = obj.optJSONObject("cookiesByOrigin")
+            if (cookiesObj != null) {
+                val keys = cookiesObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = cookiesObj.optString(k)
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        cookiesByOrigin[k] = v
+                    }
+                }
+            }
+
+            return PersistedBrowserSession(
+                accountKey = PlaygroundWebBridge.normalizeAuthUserValue(obj.optString("accountKey")),
+                currentUrl = currentUrl,
+                pageTitle = obj.optString("pageTitle"),
+                hasActiveBrowserSession = hasActive,
+                desktopMode = obj.optBoolean("desktopMode", false),
+                manualPinnedModeName = obj.optString("manualPinnedModeName").takeIf { it.isNotBlank() && it != "null" },
+                directHosts = directHosts,
+                visitedOrigins = visitedOrigins,
+                cookiesByOrigin = cookiesByOrigin
             )
         }
     }

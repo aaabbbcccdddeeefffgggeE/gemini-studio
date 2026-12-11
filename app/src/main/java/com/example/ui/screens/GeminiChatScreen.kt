@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -136,6 +137,8 @@ import com.example.ui.components.TaskPoolStatusBanner
 import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.detectExportableModules
 import com.example.ui.components.rememberAttachmentThumbnail
+import com.example.ui.components.rememberHighResImageBitmap
+import com.example.ui.components.stripInlineImagePlaceholders
 import com.example.ui.webview.PlaygroundStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -694,6 +697,7 @@ fun GeminiChatScreen(
                                     onCopy = onCopyText,
                                     onRegenerate = onRegenerateLast,
                                     onOpenSourceUrl = onOpenUrl,
+                                    onPreviewImage = { previewImagePayload = it },
                                     onExportModule = { module ->
                                         val doc = module.buildDocument()
                                         if (doc != null) {
@@ -2002,10 +2006,25 @@ private fun ModelMessageBlock(
     onCopy: (String) -> Unit,
     onRegenerate: () -> Unit,
     onOpenSourceUrl: (String) -> Unit,
+    onPreviewImage: (PreviewImagePayload) -> Unit = {},
     onExportModule: (DetectedExportModule) -> Unit
 ) {
     val exportModules = remember(message.text, message.isStreaming) {
         if (!message.isStreaming) detectExportableModules(message.text) else emptyList()
+    }
+    val imageAttachments = remember(message.attachments) {
+        message.attachments.filter { it.isImage }
+    }
+    val unreferencedImages = remember(imageAttachments, message.text, message.thinkingText) {
+        if (imageAttachments.isEmpty()) emptyList()
+        else {
+            val combined = "${message.thinkingText}\n${message.text}"
+            val referencedIndices = Regex("studio-image://(\\d+)")
+                .findAll(combined)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }
+                .toSet()
+            imageAttachments.filterIndexed { index, _ -> index !in referencedIndices }
+        }
     }
 
     Row(
@@ -2052,11 +2071,15 @@ private fun ModelMessageBlock(
                 ThinkingDisclosureCard(
                     thinkingText = message.thinkingText,
                     isStreaming = message.isStreaming && message.text.isBlank(),
-                    onCopy = onCopy
+                    onCopy = onCopy,
+                    attachments = message.attachments,
+                    onPreviewImage = onPreviewImage
                 )
             }
 
-            if (message.isStreaming && message.text.isBlank() && message.thinkingText.isBlank() && statusNotice.isNullOrBlank()) {
+            if (message.isStreaming && message.text.isBlank() && message.thinkingText.isBlank() &&
+                imageAttachments.isEmpty() && statusNotice.isNullOrBlank()
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2081,7 +2104,9 @@ private fun ModelMessageBlock(
                 GeminiFormattedResponse(
                     text = message.text,
                     isError = message.isError,
-                    onCopyCode = onCopy
+                    onCopyCode = onCopy,
+                    attachments = message.attachments,
+                    onPreviewImage = onPreviewImage
                 )
                 if (showWebLoginAction) {
                     FilledTonalButton(
@@ -2089,6 +2114,48 @@ private fun ModelMessageBlock(
                         modifier = Modifier.testTag("message_open_web_login_button")
                     ) {
                         Text(stringResource(R.string.action_open_web_login))
+                    }
+                }
+            }
+
+            if (unreferencedImages.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    unreferencedImages.forEachIndexed { idx, imgMeta ->
+                        val bmp = rememberHighResImageBitmap(localPath = imgMeta.localPath)
+                        Surface(
+                            onClick = {
+                                onPreviewImage(
+                                    PreviewImagePayload(
+                                        title = imgMeta.fileName,
+                                        localPath = imgMeta.localPath
+                                    )
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.testTag("model_gallery_image_$idx")
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = imgMeta.fileName,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .widthIn(min = 120.dp, max = 280.dp)
+                                        .heightIn(min = 90.dp, max = 240.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = imgMeta.fileName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2120,21 +2187,24 @@ private fun ModelMessageBlock(
                 }
             }
 
-            if (!message.isStreaming && message.text.isNotBlank()) {
+            if (!message.isStreaming && (message.text.isNotBlank() || imageAttachments.isNotEmpty())) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    IconButton(
-                        onClick = { onCopy(message.text) },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = stringResource(R.string.action_copy_prompt),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
+                    val copyableText = stripInlineImagePlaceholders(message.text)
+                    if (copyableText.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onCopy(copyableText) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.action_copy_prompt),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                     if (isLastModelMessage && !isStreaming) {
                         IconButton(

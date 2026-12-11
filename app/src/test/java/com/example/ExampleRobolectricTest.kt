@@ -9,6 +9,7 @@ import com.example.data.GeminiHttpResult
 import com.example.data.GeminiStreamEvent
 import com.example.data.StudioPreferences
 import com.example.data.TaskAgentProtocol
+import com.example.data.TaskCheckpointStore
 import com.example.data.WebGroundingEngine
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -29,6 +30,7 @@ import com.example.model.StudioCatalog
 import com.example.model.StudioTab
 import com.example.model.StudioWorkspaceMode
 import com.example.model.TaskAgentPhase
+import com.example.model.TaskAgentState
 import com.example.model.TaskEngineProfile
 import com.example.model.TaskPoolSlot
 import com.example.model.TaskPoolState
@@ -36,15 +38,21 @@ import com.example.model.ThinkingLevel
 import com.example.model.VideoProcessingMode
 import androidx.compose.ui.graphics.Color
 import com.example.ui.StudioViewModel
+import com.example.ui.components.GeminiFormattedResponse
 import com.example.ui.components.LatexMathRenderer
 import com.example.ui.components.MarkdownBlock
+import com.example.ui.components.MediaAttachmentHelper
 import com.example.ui.components.MessageSegment
+import com.example.ui.components.PreviewImagePayload
 import com.example.ui.components.buildInlineMarkdown
 import com.example.ui.components.extractHtmlBuildArtifact
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.components.parseMessageSegments
+import com.example.ui.components.stripInlineImagePlaceholders
+import com.example.ui.webview.ArenaSendResult
 import com.example.ui.webview.ArenaStatus
 import com.example.ui.webview.ArenaWebBridge
+import com.example.ui.webview.PersistedBrowserSession
 import com.example.ui.webview.PlaygroundStatus
 import com.example.ui.webview.PlaygroundWebBridge
 import com.example.ui.webview.TaskBrowserController
@@ -1813,6 +1821,28 @@ class ExampleRobolectricTest {
         assertTrue(ArenaWebBridge.isWrongResponderModel("deepseek-v4.1-flash-high"))
         assertTrue(ArenaWebBridge.isWrongResponderModel("mimo-v2.8-pro"))
         assertFalse(ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high"))
+
+        val sendResult = ArenaSendResult(
+            sent = true,
+            status = "SENT",
+            beforeTurnCount = 2,
+            selectedModel = "claude-haiku-5.5-high",
+            baselineLastText = "prev answer",
+            promptPreview = "Step prompt preview",
+            beforeCandidateCount = 1
+        )
+        val pollScript = ArenaWebBridge.buildPollScript(
+            beforeTurnCount = sendResult.beforeTurnCount,
+            baselineLastText = sendResult.baselineLastText,
+            promptPreview = sendResult.promptPreview,
+            beforeCandidateCount = sendResult.beforeCandidateCount
+        )
+        assertTrue(pollScript.contains("collectArenaTurnInfo"))
+        assertTrue(pollScript.contains("hasNewTurn"))
+        assertTrue(pollScript.contains("if (hasNewTurn && responderModel"))
+        assertTrue(pollScript.contains("modelTriggerEl && cardRoot.contains(modelTriggerEl)"))
+        assertTrue(pollScript.contains("\"prev answer\""))
+        assertTrue(pollScript.contains("\"Step prompt preview\""))
     }
 
     @Test
@@ -1953,5 +1983,354 @@ class ExampleRobolectricTest {
 
         assertEquals("Объясни теорему Байеса простыми словами", copiedText)
         composeRule.onNodeWithTag("copy_user_message_user_msg_blank").assertDoesNotExist()
+    }
+
+    @Test
+    fun `taskCheckpointStore isolates checkpoints and browser sessions per google account`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = TaskCheckpointStore(context)
+        kotlinx.coroutines.runBlocking {
+            store.clear("")
+            store.clear("1")
+            store.clearBrowserSession("")
+            store.clearBrowserSession("1")
+
+            val cpPrimary = TaskAgentState(
+                phase = TaskAgentPhase.PAUSED_BY_USER,
+                goal = "Открыть дневник",
+                currentUrl = "https://school.mos.ru/diary",
+                pageTitle = "МЭШ",
+                stepCount = 4
+            )
+            val cpSecondary = TaskAgentState(
+                phase = TaskAgentPhase.PAUSED_BY_USER,
+                goal = "Проверить почту",
+                currentUrl = "https://mail.example/inbox",
+                pageTitle = "Почта",
+                stepCount = 2
+            )
+            store.save(cpPrimary, "")
+            store.save(cpSecondary, "1")
+
+            store.saveBrowserSession(
+                PersistedBrowserSession(
+                    accountKey = "",
+                    currentUrl = "https://school.mos.ru/diary",
+                    pageTitle = "МЭШ",
+                    hasActiveBrowserSession = true,
+                    cookiesByOrigin = mapOf("https://school.mos.ru/" to "sid=primary")
+                ),
+                ""
+            )
+            store.saveBrowserSession(
+                PersistedBrowserSession(
+                    accountKey = "1",
+                    currentUrl = "https://mail.example/inbox",
+                    pageTitle = "Почта",
+                    hasActiveBrowserSession = true,
+                    cookiesByOrigin = mapOf("https://mail.example/" to "sid=second")
+                ),
+                "1"
+            )
+
+            val loadedPrimary = store.load("")
+            val loadedSecondary = store.load("1")
+            assertEquals("Открыть дневник", loadedPrimary?.goal)
+            assertEquals("Проверить почту", loadedSecondary?.goal)
+
+            val browserPrimary = store.loadBrowserSession("")
+            val browserSecondary = store.loadBrowserSession("1")
+            assertEquals("https://school.mos.ru/diary", browserPrimary?.currentUrl)
+            assertEquals("sid=primary", browserPrimary?.cookiesByOrigin?.get("https://school.mos.ru/"))
+            assertEquals("https://mail.example/inbox", browserSecondary?.currentUrl)
+            assertEquals("sid=second", browserSecondary?.cookiesByOrigin?.get("https://mail.example/"))
+
+            store.clear("")
+            store.clear("1")
+            store.clearBrowserSession("")
+            store.clearBrowserSession("1")
+        }
+    }
+
+    @Test
+    fun `studioViewModel saves and restores separate browser session when switching accounts`() {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = StudioViewModel(app)
+
+        // Account 0 opens Task Browser and navigates to a site
+        vm.openTaskBrowser()
+        vm.taskBrowserController.onPageFinishedForAccount("", "https://school.mos.ru/diary", "Дневник")
+        vm.onTaskBrowserUrlOrTitleChanged("https://school.mos.ru/diary", "Дневник")
+        assertEquals("https://school.mos.ru/diary", vm.uiState.value.taskAgentState.currentUrl)
+        assertTrue(vm.uiState.value.taskAgentState.hasActiveBrowserSession)
+
+        // Switch to secondary Google Account (#1) -> starts clean session while keeping #0 saved
+        vm.onNavigationUrlIntercepted("https://aistudio.google.com/prompts/new_chat?authuser=1")
+        assertEquals("1", vm.uiState.value.preferences.preferredGoogleAuthUser)
+        assertEquals("1", vm.taskBrowserController.activeAccountKey)
+        assertEquals("about:blank", vm.uiState.value.taskAgentState.currentUrl)
+        assertFalse(vm.uiState.value.taskAgentState.hasActiveBrowserSession)
+        assertTrue(vm.uiState.value.hasSavedAccountBrowserSession)
+
+        // Account #1 opens its own browser session
+        vm.openTaskBrowser()
+        vm.taskBrowserController.onPageFinishedForAccount("1", "https://news.example/feed", "Новости")
+        vm.onTaskBrowserUrlOrTitleChanged("https://news.example/feed", "Новости")
+        assertEquals("https://news.example/feed", vm.uiState.value.taskAgentState.currentUrl)
+
+        // Switch back to Account 0 -> restores Account 0's session automatically
+        vm.openUrl("https://aistudio.google.com/prompts/new_chat?authuser=0")
+        assertEquals("", vm.uiState.value.preferences.preferredGoogleAuthUser)
+        assertEquals("", vm.taskBrowserController.activeAccountKey)
+        assertEquals("https://school.mos.ru/diary", vm.uiState.value.taskAgentState.currentUrl)
+        assertEquals("Дневник", vm.uiState.value.taskAgentState.pageTitle)
+        assertTrue(vm.uiState.value.taskAgentState.hasActiveBrowserSession)
+
+        // Switch back to Account #1 again -> restores Account #1's saved session too
+        vm.openUrl("https://aistudio.google.com/prompts/new_chat?authuser=1")
+        assertEquals("1", vm.taskBrowserController.activeAccountKey)
+        assertEquals("https://news.example/feed", vm.uiState.value.taskAgentState.currentUrl)
+        assertEquals("Новости", vm.uiState.value.taskAgentState.pageTitle)
+    }
+
+    @Test
+    fun `taskBrowserController isolates urls titles and sessions per account key`() {
+        val controller = TaskBrowserController()
+        assertEquals("", controller.activeAccountKey)
+
+        controller.onPageFinishedForAccount("", "https://school.mos.ru/diary", "МЭШ Дневник")
+        val switchedToSecond = controller.switchAccountSession("1")
+        assertEquals("1", controller.activeAccountKey)
+        assertEquals("about:blank", switchedToSecond.currentUrl)
+        assertFalse(switchedToSecond.hasActiveBrowserSession)
+
+        controller.onPageFinishedForAccount("1", "https://news.example/today", "Новости")
+        val backToFirst = controller.switchAccountSession("")
+        assertEquals("", controller.activeAccountKey)
+        assertEquals("https://school.mos.ru/diary", backToFirst.currentUrl)
+        assertEquals("МЭШ Дневник", backToFirst.pageTitle)
+        assertTrue(backToFirst.hasActiveBrowserSession)
+
+        val backToSecond = controller.switchAccountSession("1")
+        assertEquals("1", controller.activeAccountKey)
+        assertEquals("https://news.example/today", backToSecond.currentUrl)
+        assertEquals("Новости", backToSecond.pageTitle)
+    }
+
+    @Test
+    fun `geminiApiClient parseSseChunk extracts inlineData cropped images alongside multi-stage code execution`() {
+        val pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        val rawChunk = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [
+                    {"text": "Сначала обрежу область графика.", "thought": true},
+                    {"executableCode": {"language": "PYTHON", "code": "crop = img.crop((0, 0, 100, 100))"}},
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "cropped 100x100"}},
+                    {"inlineData": {"mimeType": "image/png", "data": "$pngBase64"}},
+                    {"executableCode": {"language": "PYTHON", "code": "print(20 * 2)"}},
+                    {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "40"}},
+                    {"text": "> Дано: ${'$'}F = 20\\text{ Н}${'$'}\n\nИтоговый ответ: ${'$'}${'$'}\\boxed{40\\text{ Дж}}${'$'}${'$'}"}
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiApiClient.parseSseChunk(rawChunk)
+        assertNotNull(parsed)
+        assertEquals(1, parsed!!.inlineImages.size)
+        assertEquals("image/png", parsed.inlineImages.first().mimeType)
+        assertEquals(pngBase64, parsed.inlineImages.first().base64Data)
+        assertFalse(parsed.inlineImages.first().isThought)
+        val delta = parsed.textDelta!!
+        assertTrue(delta.contains("img.crop((0, 0, 100, 100))"))
+        assertTrue(delta.contains("cropped 100x100"))
+        assertTrue(delta.contains("print(20 * 2)"))
+        assertTrue(delta.contains("> Дано:"))
+        assertTrue(delta.contains("\\boxed{40\\text{ Дж}}"))
+    }
+
+    @Test
+    fun `playgroundWebBridge parsePollSnapshotJson parses outputImages quotes code stages and math`() {
+        val pngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        val payload = JSONObject().apply {
+            put("status", "DONE")
+            put("thoughtText", "```python\nx = 20\n```\n\n![thought_crop](studio-image://0)")
+            put("answerText", "> Цитата условия\n\n```python\nprint(x)\n```\n\n```output\n20\n```\n\n${'$'}A = F \\cdot s \\cos\\alpha${'$'}")
+            put("isGenerating", false)
+            put("turnCount", 2)
+            put(
+                "images",
+                org.json.JSONArray().put(
+                    JSONObject().apply {
+                        put("fileName", "crop_1.png")
+                        put("mimeType", "image/png")
+                        put("dataUrl", pngDataUrl)
+                        put("alt", "Кроп графика")
+                    }
+                )
+            )
+        }.toString()
+
+        val snap = PlaygroundWebBridge.parsePollSnapshotJson(payload)
+        assertEquals("DONE", snap.status)
+        assertFalse(snap.isGenerating)
+        assertTrue(snap.thoughtText.contains("![thought_crop](studio-image://0)"))
+        assertTrue(snap.answerText.contains("> Цитата условия"))
+        assertTrue(snap.answerText.contains("```output\n20\n```"))
+        assertEquals(1, snap.outputImages.size)
+        assertEquals("crop_1.png", snap.outputImages[0].fileName)
+        assertEquals(pngDataUrl, snap.outputImages[0].dataUrl)
+        assertEquals("Кроп графика", snap.outputImages[0].alt)
+    }
+
+    @Test
+    fun `chatHistoryImporter parses synced studio turns preserving quotes math code stages and pending images`() {
+        val pngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        val syncedJson = org.json.JSONArray().apply {
+            put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("text", "Реши задачу по графику")
+                }
+            )
+            put(
+                JSONObject().apply {
+                    put("role", "model")
+                    put(
+                        "thoughtText",
+                        "Этап 1:\n```python\ncrop = area[0:50]\n```\n\n![Кроп](studio-image://0)"
+                    )
+                    put(
+                        "text",
+                        "> Из графика видно, что ${'$'}F = 20\\text{ Н}${'$'}.\n\n" +
+                            "```python\nA = 20 * 2.5\nprint(A)\n```\n\n" +
+                            "```output\nTask :app:check\n50.0\n```\n\n" +
+                            "${'$'}${'$'}\\frac{kx^2}{2} = 50\\text{ Дж}${'$'}${'$'}"
+                    )
+                    put(
+                        "images",
+                        org.json.JSONArray().put(
+                            JSONObject().apply {
+                                put("fileName", "crop_1.png")
+                                put("mimeType", "image/png")
+                                put("dataUrl", pngDataUrl)
+                                put("alt", "Кроп")
+                            }
+                        )
+                    )
+                }
+            )
+        }.toString()
+
+        val imported = ChatHistoryImporter.parse(syncedJson, preferredTitle = "Физика | Google AI Studio")
+        assertNotNull(imported)
+        assertEquals(2, imported!!.session.messages.size)
+        val modelMsg = imported.session.messages[1]
+        assertEquals(ChatRole.MODEL, modelMsg.role)
+        assertTrue(modelMsg.thinkingText.contains("![Кроп](studio-image://0)"))
+        assertTrue(modelMsg.text.contains("> Из графика видно"))
+        assertTrue(modelMsg.text.contains("```output\nTask :app:check\n50.0\n```"))
+        assertTrue(modelMsg.text.contains("\\frac{kx^2}{2}"))
+        val pendingImgs = imported.pendingImagesByMessageId[modelMsg.id]
+        assertNotNull(pendingImgs)
+        assertEquals(1, pendingImgs!!.size)
+        assertEquals("crop_1.png", pendingImgs[0].fileName)
+    }
+
+    @Test
+    fun `message parser and latex renderer handle physics formulas quotes multi-stage code unclosed fence and studio images`() {
+        val raw = listOf(
+            "> Условие: сила \$F = 20\\text{ Н}\$ под углом \$45^\\circ\$.",
+            "",
+            "```python",
+            "print(20)",
+            "```",
+            "",
+            "![Кроп графика](studio-image://0)",
+            "",
+            "\$\$\\boxed{\\frac{kx^2}{2}} = A = F \\cdot s \\cos\\alpha\$\$",
+            "",
+            "```output",
+            "40"
+        ).joinToString("\n")
+
+        val segments = parseMessageSegments(raw)
+        assertEquals(5, segments.size)
+        assertTrue(segments[0] is MessageSegment.MarkdownText)
+        assertTrue(segments[1] is MessageSegment.CodeBlock && (segments[1] as MessageSegment.CodeBlock).language == "python")
+        assertTrue(segments[2] is MessageSegment.InlineImage && (segments[2] as MessageSegment.InlineImage).index == 0)
+        assertTrue(segments[3] is MessageSegment.DisplayMath)
+        assertTrue(segments[4] is MessageSegment.CodeBlock && (segments[4] as MessageSegment.CodeBlock).language == "output")
+
+        val quoteBlocks = parseMarkdownBlocks((segments[0] as MessageSegment.MarkdownText).text)
+        assertTrue(quoteBlocks.single() is MarkdownBlock.Blockquote)
+        val renderedInline = buildInlineMarkdown(
+            text = (quoteBlocks.single() as MarkdownBlock.Blockquote).text,
+            inlineCodeBg = Color.Gray,
+            accentColor = Color.Blue
+        ).text
+        assertTrue(renderedInline.contains("F = 20 Н"))
+        assertTrue(renderedInline.contains("45°"))
+
+        val displayPlain = LatexMathRenderer.toPlainText((segments[3] as MessageSegment.DisplayMath).latex)
+        assertFalse(displayPlain.contains("\\boxed"))
+        assertFalse(displayPlain.contains("\\frac"))
+        assertTrue(displayPlain.contains("(kx2)/2 = A = F · s cosα"))
+
+        val strippedCopy = stripInlineImagePlaceholders(raw)
+        assertFalse(strippedCopy.contains("studio-image://0"))
+        assertTrue(strippedCopy.contains("> Условие:"))
+    }
+
+    @Test
+    fun `geminiFormattedResponse renders quotes code stages math and clickable cropped image card`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        val savedMeta = MediaAttachmentHelper.saveExtractedImageToDisk(
+            context = context,
+            fileNameHint = "physics_crop.png",
+            mimeType = "image/png",
+            dataUrlOrBase64 = pngBase64
+        )
+        assertNotNull(savedMeta)
+
+        var previewed: PreviewImagePayload? = null
+        val content = listOf(
+            "> Важная цитата из решения",
+            "",
+            "```python",
+            "energy = 20 * 2",
+            "```",
+            "",
+            "![Кроп графика](studio-image://0)",
+            "",
+            "\$\$A = F \\cdot s\$\$"
+        ).joinToString("\n")
+
+        composeRule.setContent {
+            StudioDockTheme {
+                GeminiFormattedResponse(
+                    text = content,
+                    isError = false,
+                    onCopyCode = {},
+                    attachments = listOf(savedMeta!!),
+                    onPreviewImage = { previewed = it }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Важная цитата из решения").assertIsDisplayed()
+        composeRule.onNodeWithText("energy = 20 * 2").assertIsDisplayed()
+        composeRule.onNodeWithText("A = F · s").assertIsDisplayed()
+        composeRule.onNodeWithTag("message_inline_image_0")
+            .assertIsDisplayed()
+            .performClick()
+
+        assertNotNull(previewed)
+        assertEquals("Кроп графика", previewed!!.title)
+        assertEquals(savedMeta!!.localPath, previewed!!.localPath)
     }
 }

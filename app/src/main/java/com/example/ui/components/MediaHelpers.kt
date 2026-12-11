@@ -266,6 +266,77 @@ object MediaAttachmentHelper {
         }
         return null
     }
+
+    fun saveExtractedImageToDisk(
+        context: Context,
+        fileNameHint: String,
+        mimeType: String,
+        dataUrlOrBase64: String = "",
+        remoteUrl: String = ""
+    ): ChatAttachmentMeta? {
+        return runCatching {
+            var resolvedMime = mimeType.ifBlank { "image/png" }
+            val bytes: ByteArray? = when {
+                dataUrlOrBase64.isNotBlank() -> {
+                    val trimmed = dataUrlOrBase64.trim()
+                    val payload = if (trimmed.startsWith("data:", ignoreCase = true)) {
+                        val header = trimmed.substringAfter("data:").substringBefore(",", "")
+                        val headerMime = header.substringBefore(";").trim()
+                        if (headerMime.startsWith("image/", ignoreCase = true)) {
+                            resolvedMime = headerMime
+                        }
+                        trimmed.substringAfter(",", "")
+                    } else {
+                        trimmed
+                    }
+                    if (payload.isNotBlank()) Base64.decode(payload, Base64.DEFAULT) else null
+                }
+                remoteUrl.startsWith("http://", ignoreCase = true) ||
+                    remoteUrl.startsWith("https://", ignoreCase = true) -> {
+                    val conn = com.example.ui.webview.TaskNetworkRouter
+                        .openConnectionPreferringVpn(java.net.URL(remoteUrl))
+                        .apply {
+                            connectTimeout = 10_000
+                            readTimeout = 15_000
+                        }
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            conn.contentType?.substringBefore(";")?.trim()
+                                ?.takeIf { it.startsWith("image/", ignoreCase = true) }
+                                ?.let { resolvedMime = it }
+                            conn.inputStream.use { it.readBytes() }
+                        } else null
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+                else -> null
+            }
+            if (bytes == null || bytes.isEmpty()) return@runCatching null
+
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            val shortHash = digest.take(8).joinToString("") { "%02x".format(it) }
+            val ext = when {
+                resolvedMime.contains("jpeg", ignoreCase = true) || resolvedMime.contains("jpg", ignoreCase = true) -> "jpg"
+                resolvedMime.contains("webp", ignoreCase = true) -> "webp"
+                else -> "png"
+            }
+            val mediaDir = File(context.filesDir, "chat_media").apply { mkdirs() }
+            val destFile = File(mediaDir, "model_$shortHash.$ext")
+            if (!destFile.exists() || destFile.length() != bytes.size.toLong()) {
+                destFile.writeBytes(bytes)
+            }
+            val cleanName = fileNameHint.ifBlank { "crop_$shortHash.$ext" }
+            ChatAttachmentMeta(
+                fileName = cleanName,
+                mimeType = resolvedMime,
+                localPath = destFile.absolutePath,
+                isImage = true,
+                isVideo = false,
+                isAudio = false
+            )
+        }.getOrNull()
+    }
 }
 
 class AudioRecorderController(private val context: Context) {
@@ -357,6 +428,19 @@ fun rememberAttachmentThumbnail(
     val bmp by produceState<ImageBitmap?>(initialValue = null, localPath, base64Data, isVideo) {
         value = withContext(Dispatchers.IO) {
             MediaAttachmentHelper.loadThumbnailBitmap(localPath, base64Data, isVideo)?.asImageBitmap()
+        }
+    }
+    return bmp
+}
+
+@Composable
+fun rememberHighResImageBitmap(
+    localPath: String?,
+    base64Data: String = ""
+): ImageBitmap? {
+    val bmp by produceState<ImageBitmap?>(initialValue = null, localPath, base64Data) {
+        value = withContext(Dispatchers.IO) {
+            MediaAttachmentHelper.loadFullBitmap(localPath, base64Data)?.asImageBitmap()
         }
     }
     return bmp
@@ -483,6 +567,8 @@ fun ThinkingDisclosureCard(
     thinkingText: String,
     isStreaming: Boolean,
     onCopy: (String) -> Unit,
+    attachments: List<ChatAttachmentMeta> = emptyList(),
+    onPreviewImage: ((PreviewImagePayload) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var expanded by rememberSaveable { mutableStateOf(true) }
@@ -539,7 +625,9 @@ fun ThinkingDisclosureCard(
                     GeminiFormattedResponse(
                         text = thinkingText,
                         isError = false,
-                        onCopyCode = onCopy
+                        onCopyCode = onCopy,
+                        attachments = attachments,
+                        onPreviewImage = onPreviewImage
                     )
                 }
             }

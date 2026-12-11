@@ -28,7 +28,10 @@ data class ArenaSendResult(
     val status: String,
     val beforeTurnCount: Int = 0,
     val selectedModel: String = "",
-    val message: String? = null
+    val message: String? = null,
+    val baselineLastText: String = "",
+    val promptPreview: String = "",
+    val beforeCandidateCount: Int = 0
 )
 
 data class ArenaPollSnapshot(
@@ -426,7 +429,9 @@ object ArenaWebBridge {
             )
         }
 
+        val promptPreview = promptText.trim().replace(Regex("""\s+"""), " ").take(80)
         val quotedPrompt = JSONObject.quote(promptText)
+        val quotedPromptPreview = JSONObject.quote(promptPreview)
         val fillRaw = withContext(Dispatchers.Main) {
             evaluateJsSuspend(
                 webView,
@@ -434,104 +439,159 @@ object ArenaWebBridge {
                 (function() {
                     $QUERY_ALL_DEEP_JS
                     findAndClickSkipBattleButton();
-                    var turns = queryAllDeep(document, '[data-testid*="message" i], [data-message-author-role], .prose, .markdown-body, article');
+                    var turnInfo = collectArenaTurnInfo($quotedPromptPreview);
                     var inp = findArenaInput();
                     if (!inp) {
-                        return JSON.stringify({ sent: false, status: 'INPUT_NOT_FOUND', beforeTurnCount: turns.length });
+                        return JSON.stringify({
+                            sent: false,
+                            status: 'INPUT_NOT_FOUND',
+                            beforeTurnCount: turnInfo.turnCount,
+                            beforeCandidateCount: turnInfo.candidates.length,
+                            baselineLastText: turnInfo.baselineSig
+                        });
                     }
                     inp.focus();
+                    try { inp.click(); } catch (e) {}
                     if (inp.tagName === 'TEXTAREA' || inp.tagName === 'INPUT') {
                         var proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
                         var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                        if (inp._valueTracker) {
+                            try { inp._valueTracker.setValue(''); } catch (e) {}
+                        }
                         if (setter) setter.call(inp, $quotedPrompt); else inp.value = $quotedPrompt;
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        try {
+                            inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: $quotedPrompt }));
+                        } catch (e) {
+                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
                         inp.dispatchEvent(new Event('change', { bubbles: true }));
                     } else {
-                        inp.innerText = $quotedPrompt;
-                        inp.dispatchEvent(new InputEvent('input', { bubbles: true, data: $quotedPrompt }));
+                        try {
+                            var sel = window.getSelection();
+                            var range = document.createRange();
+                            range.selectNodeContents(inp);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                            document.execCommand('insertText', false, $quotedPrompt);
+                        } catch (e) {}
+                        var ceCheck = (inp.innerText || inp.textContent || '').trim();
+                        if (!ceCheck) {
+                            inp.innerText = $quotedPrompt;
+                            try {
+                                inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: $quotedPrompt }));
+                            } catch (e) {
+                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            }
+                        }
                     }
-                    return JSON.stringify({ sent: true, status: 'FILLED', beforeTurnCount: turns.length });
+                    var actualVal = (inp.tagName === 'TEXTAREA' || inp.tagName === 'INPUT')
+                        ? (inp.value || '').trim()
+                        : (inp.innerText || inp.textContent || '').trim();
+                    if (!actualVal) {
+                        return JSON.stringify({
+                            sent: false,
+                            status: 'INPUT_FILL_FAILED',
+                            beforeTurnCount: turnInfo.turnCount,
+                            beforeCandidateCount: turnInfo.candidates.length,
+                            baselineLastText: turnInfo.baselineSig,
+                            message: 'Поле ввода Arena AI не приняло текст промпта.'
+                        });
+                    }
+                    return JSON.stringify({
+                        sent: true,
+                        status: 'FILLED',
+                        beforeTurnCount: turnInfo.turnCount,
+                        beforeCandidateCount: turnInfo.candidates.length,
+                        baselineLastText: turnInfo.baselineSig
+                    });
                 })();
                 """.trimIndent()
             )
         }
 
         val fillParsed = parseSendResultJson(fillRaw, selectedModel = selectedModel)
+            .copy(promptPreview = promptPreview)
         if (!fillParsed.sent) return fillParsed
 
-        val deadline = System.currentTimeMillis() + 5_500L
-        var clicked = false
+        val deadline = System.currentTimeMillis() + 6_500L
+        var confirmedStarted = false
+        var submitDispatched = false
+        var lastDispatchAt = 0L
         while (System.currentTimeMillis() < deadline) {
-            delay(180L)
+            val shouldAttemptDispatch = !submitDispatched || (System.currentTimeMillis() - lastDispatchAt >= 1_100L)
             val clickRes = withContext(Dispatchers.Main) {
                 evaluateJsSuspend(
                     webView,
                     """
                     (function() {
                         $QUERY_ALL_DEEP_JS
-                        var turnsNow = queryAllDeep(document, '[data-testid*="message" i], [data-message-author-role], .prose, .markdown-body, article').length;
-                        if (turnsNow > ${fillParsed.beforeTurnCount}) return 'ALREADY_STARTED';
-
-                        // Pass 1: Explicit submit / send buttons ONLY (never click +, Direct, T, or model picker buttons!)
-                        var explicitBtns = queryAllDeep(document, 'button[type="submit"], button[aria-label*="Send" i], button[aria-label*="Submit" i]');
-                        for (var i = 0; i < explicitBtns.length; i++) {
-                            var b = explicitBtns[i];
-                            if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
-                            var r = b.getBoundingClientRect();
-                            if (r.width < 12 || r.height < 12) continue;
-                            var aria = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-                            if (/stop|attach|upload|skip|direct|battle|model|haiku|max|mic|voice/.test(aria)) continue;
-                            try { b.click(); return 'CLICKED'; } catch (e) {}
-                        }
-
-                        // Pass 2: Rightmost icon-only send button inside the composer form
+                        var turnInfo = collectArenaTurnInfo($quotedPromptPreview);
                         var inp = findArenaInput();
-                        var form = inp && inp.closest ? inp.closest('form') : null;
-                        if (form) {
-                            var formBtns = queryAllDeep(form, 'button');
-                            var bestSend = null;
-                            var bestRight = -1;
-                            for (var f = 0; f < formBtns.length; f++) {
-                                var fb = formBtns[f];
-                                if (fb.disabled || fb.getAttribute('aria-disabled') === 'true') continue;
-                                var fr = fb.getBoundingClientRect();
-                                if (fr.width < 16 || fr.height < 16 || fr.width > 72) continue;
-                                var txt = ((fb.innerText || '') + ' ' + (fb.getAttribute('aria-label') || '')).trim().toLowerCase();
-                                if (txt.length > 0 && /direct|battle|haiku|claude|max|attach|upload|add|plus|mic|voice|stop|skip|^t$/.test(txt)) continue;
-                                if (fr.right > bestRight && fr.left > window.innerWidth * 0.55) {
-                                    bestRight = fr.right;
-                                    bestSend = fb;
-                                }
-                            }
-                            if (bestSend) {
-                                try { bestSend.click(); return 'CLICKED_ICON'; } catch (e) {}
-                            }
+                        var inputLen = inp
+                            ? (((inp.tagName === 'TEXTAREA' || inp.tagName === 'INPUT') ? (inp.value || '') : (inp.innerText || inp.textContent || '')).trim().length)
+                            : -1;
+                        if (isStopButtonVisible() ||
+                            turnInfo.turnCount > ${fillParsed.beforeTurnCount} ||
+                            turnInfo.userPromptSeen ||
+                            (${if (submitDispatched) "true" else "false"} && inp && inputLen === 0)) {
+                            return 'CONFIRMED_STARTED';
                         }
 
-                        // Pass 3: Enter key on input
+                        if (!${if (shouldAttemptDispatch) "true" else "false"}) {
+                            return 'WAITING_CONFIRM';
+                        }
+
+                        var sendBtn = findArenaSendButton(inp);
+                        if (sendBtn) {
+                            try {
+                                sendBtn.click();
+                                return 'TRIED_CLICK';
+                            } catch (e) {}
+                        }
+
+                        var form = inp && inp.closest ? inp.closest('form') : null;
+                        if (form && typeof form.requestSubmit === 'function') {
+                            try {
+                                form.requestSubmit();
+                                return 'TRIED_SUBMIT';
+                            } catch (e) {}
+                        }
+
                         if (inp) {
                             inp.focus();
-                            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                            return 'ENTER_SENT';
+                            try {
+                                inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                                inp.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                                inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                                return 'TRIED_ENTER';
+                            } catch (e) {}
                         }
-                        return 'WAITING';
+                        return 'NO_SUBMIT_CONTROL';
                     })();
                     """.trimIndent()
                 )?.trim('"').orEmpty()
             }
-            if (clickRes == "ALREADY_STARTED" || clickRes == "CLICKED" || clickRes == "CLICKED_ICON" || clickRes == "ENTER_SENT") {
-                clicked = true
+            if (clickRes == "CONFIRMED_STARTED") {
+                confirmedStarted = true
                 break
             }
+            if (clickRes == "TRIED_CLICK" || clickRes == "TRIED_SUBMIT" || clickRes == "TRIED_ENTER") {
+                submitDispatched = true
+                lastDispatchAt = System.currentTimeMillis()
+            }
+            delay(200L)
         }
 
-        if (!clicked) {
+        if (!confirmedStarted) {
             return ArenaSendResult(
                 sent = false,
                 status = "SEND_NOT_STARTED",
                 beforeTurnCount = fillParsed.beforeTurnCount,
                 selectedModel = selectedModel,
-                message = "Не удалось нажать кнопку отправки в Arena AI."
+                message = "Не удалось отправить запрос в Arena AI — поле чата не начало генерацию.",
+                baselineLastText = fillParsed.baselineLastText,
+                promptPreview = promptPreview,
+                beforeCandidateCount = fillParsed.beforeCandidateCount
             )
         }
 
@@ -539,13 +599,30 @@ object ArenaWebBridge {
             sent = true,
             status = "SENT",
             beforeTurnCount = fillParsed.beforeTurnCount,
-            selectedModel = selectedModel
+            selectedModel = selectedModel,
+            baselineLastText = fillParsed.baselineLastText,
+            promptPreview = promptPreview,
+            beforeCandidateCount = fillParsed.beforeCandidateCount
         )
     }
 
-    suspend fun pollTurn(webView: WebView, beforeTurnCount: Int): ArenaPollSnapshot =
+    suspend fun pollTurn(
+        webView: WebView,
+        beforeTurnCount: Int,
+        baselineLastText: String = "",
+        promptPreview: String = "",
+        beforeCandidateCount: Int = 0
+    ): ArenaPollSnapshot =
         withContext(Dispatchers.Main) {
-            val raw = evaluateJsSuspend(webView, buildPollScript(beforeTurnCount))
+            val raw = evaluateJsSuspend(
+                webView,
+                buildPollScript(
+                    beforeTurnCount = beforeTurnCount,
+                    baselineLastText = baselineLastText,
+                    promptPreview = promptPreview,
+                    beforeCandidateCount = beforeCandidateCount
+                )
+            )
             parsePollSnapshotJson(raw)
         }
 
@@ -602,7 +679,10 @@ object ArenaWebBridge {
                 status = obj.optString("status", "UNKNOWN"),
                 beforeTurnCount = obj.optInt("beforeTurnCount", 0),
                 selectedModel = selectedModel,
-                message = obj.optString("message").takeIf { it.isNotBlank() }
+                message = obj.optString("message").takeIf { it.isNotBlank() },
+                baselineLastText = obj.optString("baselineLastText"),
+                promptPreview = obj.optString("promptPreview"),
+                beforeCandidateCount = obj.optInt("beforeCandidateCount", 0)
             )
         }.getOrDefault(ArenaSendResult(sent = false, status = "PARSE_ERROR", selectedModel = selectedModel))
     }
@@ -628,7 +708,15 @@ object ArenaWebBridge {
         }.getOrDefault(ArenaPollSnapshot())
     }
 
-    private fun buildPollScript(beforeTurnCount: Int): String = """
+    internal fun buildPollScript(
+        beforeTurnCount: Int,
+        baselineLastText: String = "",
+        promptPreview: String = "",
+        beforeCandidateCount: Int = 0
+    ): String {
+        val quotedBaselineLastText = JSONObject.quote(baselineLastText)
+        val quotedPromptPreview = JSONObject.quote(promptPreview)
+        return """
         (function() {
             $QUERY_ALL_DEEP_JS
             var currentUrl = String((window.location && window.location.href) || '');
@@ -640,17 +728,7 @@ object ArenaWebBridge {
 
             // 1. Detect Random Battles & auto-click Skip button whenever present
             var skippedLabel = findAndClickSkipBattleButton();
-            var battleVoteVisible = false;
-            var voteBtns = queryAllDeep(document, 'button, [role="button"]');
-            for (var v = 0; v < voteBtns.length; v++) {
-                var vr = voteBtns[v].getBoundingClientRect();
-                if (vr.width < 16 || vr.height < 12) continue;
-                var vt = (voteBtns[v].innerText || voteBtns[v].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                if (/^(left|right|model\s*[ab]|[ab])\s+is\s+better$|^both\s+are\s+bad$|^tie$/.test(vt)) {
-                    battleVoteVisible = true;
-                    break;
-                }
-            }
+            var battleVoteVisible = isBattleUiVisible();
             var randomBattleBanner = false;
             var bannerNodes = queryAllDeep(document, '[role="dialog"], [role="alert"], .toast, h1, h2, h3, [class*="banner" i], [class*="battle" i], span, p');
             for (var bn = 0; bn < bannerNodes.length; bn++) {
@@ -673,12 +751,7 @@ object ArenaWebBridge {
                 });
             }
 
-            var stopBtns = queryAllDeep(document, 'button[aria-label*="Stop" i], button[data-testid*="stop" i]');
-            var isGenerating = false;
-            for (var s = 0; s < stopBtns.length; s++) {
-                var r = stopBtns[s].getBoundingClientRect();
-                if (r.width > 6 && r.height > 6) { isGenerating = true; break; }
-            }
+            var isGenerating = isStopButtonVisible();
 
             // Look for rate limit / error banners
             var errNodes = queryAllDeep(document, '[role="alert"], .toast, [class*="error" i], [class*="alert" i]');
@@ -694,43 +767,43 @@ object ArenaWebBridge {
                 }
             }
 
-            // Extract latest assistant message after user's prompt and inspect its responder model badge
-            var allMsgNodes = queryAllDeep(document, '[data-testid*="message" i], [data-message-author-role], .prose, .markdown-body, article');
-            var candidates = [];
-            var latestNode = null;
-            for (var i = 0; i < allMsgNodes.length; i++) {
-                var node = allMsgNodes[i];
-                if (node.closest && node.closest('nav, header, aside, form, [contenteditable="true"]')) continue;
-                if (node.parentElement && node.parentElement.closest &&
-                    node.parentElement.closest('.prose, .markdown-body')) continue;
-                var roleAttr = (node.getAttribute('data-message-author-role') || '').toLowerCase();
-                var testIdAttr = (node.getAttribute('data-testid') || '').toLowerCase();
-                if (roleAttr === 'user' || /\buser\b/.test(testIdAttr)) continue;
-                var cloned = node.cloneNode(true);
-                var noise = cloned.querySelectorAll('button, [role="button"], svg, script, style, textarea');
-                for (var n = 0; n < noise.length; n++) {
-                    if (noise[n].parentNode) noise[n].parentNode.removeChild(noise[n]);
-                }
-                var t = (cloned.innerText || cloned.textContent || '').trim();
-                if (!t || t.indexOf('Главная цель пользователя:') === 0 || t.indexOf('Ты — браузерный исполнитель') === 0) continue;
-                candidates.push(t);
-                latestNode = node;
-            }
-            var answerText = '';
-            if (allMsgNodes.length > $beforeTurnCount && candidates.length > 0) {
-                answerText = candidates[candidates.length - 1];
-            } else if (candidates.length > 0 && $beforeTurnCount === 0) {
-                answerText = candidates[candidates.length - 1];
-            }
+            // Only extract assistant message & inspect responder model if a CONFIRMED new turn exists after beforeTurnCount
+            var info = collectArenaTurnInfo($quotedPromptPreview);
+            var baselineSig = $quotedBaselineLastText;
+            var lastSig = info.baselineSig || '';
+            var hasBaseline = !!baselineSig;
+            var baselineChanged = !!lastSig && lastSig !== baselineSig;
+            var newCandidateAppeared = $beforeCandidateCount > 0
+                ? (info.candidates.length > $beforeCandidateCount || (hasBaseline && baselineChanged))
+                : (!hasBaseline || baselineChanged);
+            var turnProgressed = (info.turnCount > $beforeTurnCount) || info.userPromptSeen;
+            var hasNewTurn = info.candidates.length > 0 && turnProgressed && newCandidateAppeared;
 
-            // Detect responder model label near latest assistant bubble (e.g. "max", "deepseek-v4.1-flash-high", "claude-haiku-5.5-high")
+            var answerText = hasNewTurn ? info.lastText : '';
+            var latestNode = hasNewTurn ? info.latestNode : null;
+
+            // Detect responder model label strictly inside the new assistant turn bubble (never the global model selector pill)
             var responderModel = '';
             var sideBySideCount = 0;
             if (latestNode) {
-                var cardRoot = latestNode.closest ? (latestNode.closest('[data-testid*="turn" i], [class*="turn" i], [class*="message" i], [class*="card" i], article') || latestNode.parentElement) : latestNode.parentElement;
+                var inpEl = findArenaInput();
+                var modelTriggerEl = findArenaModelTrigger();
+                var cardRoot = latestNode.closest
+                    ? latestNode.closest('[data-testid*="turn" i], [data-testid*="message" i], [data-message-author-role], article')
+                    : null;
+                if (cardRoot && ((inpEl && cardRoot.contains(inpEl)) || (modelTriggerEl && cardRoot.contains(modelTriggerEl)))) {
+                    cardRoot = null;
+                }
+                if (!cardRoot && latestNode.parentElement) {
+                    var pe = latestNode.parentElement;
+                    if (!(inpEl && pe.contains(inpEl)) && !(modelTriggerEl && pe.contains(modelTriggerEl))) {
+                        cardRoot = pe;
+                    }
+                }
                 if (cardRoot) {
                     var rowWrap = cardRoot.parentElement;
-                    if (rowWrap && rowWrap.children && rowWrap.children.length >= 2) {
+                    if (rowWrap && rowWrap.children && rowWrap.children.length >= 2 &&
+                        !(inpEl && rowWrap.contains(inpEl))) {
                         var modelCardCount = 0;
                         for (var ch = 0; ch < rowWrap.children.length; ch++) {
                             var cRect = rowWrap.children[ch].getBoundingClientRect ? rowWrap.children[ch].getBoundingClientRect() : null;
@@ -742,9 +815,12 @@ object ArenaWebBridge {
                     }
                     var hdrBtns = queryAllDeep(cardRoot, 'button, [role="button"], span');
                     for (var h = 0; h < hdrBtns.length; h++) {
-                        var hr = hdrBtns[h].getBoundingClientRect ? hdrBtns[h].getBoundingClientRect() : null;
+                        var hb = hdrBtns[h];
+                        if (modelTriggerEl && (hb === modelTriggerEl || modelTriggerEl.contains(hb) || hb.contains(modelTriggerEl))) continue;
+                        if (hb.closest && hb.closest('form, [contenteditable="true"], nav, [role="dialog"], [role="menu"]')) continue;
+                        var hr = hb.getBoundingClientRect ? hb.getBoundingClientRect() : null;
                         if (!hr || hr.width < 16 || hr.height < 10) continue;
-                        var ht = (hdrBtns[h].innerText || hdrBtns[h].textContent || '').replace(/\s+/g, ' ').trim();
+                        var ht = (hb.innerText || hb.textContent || '').replace(/\s+/g, ' ').trim();
                         if (!ht || ht.length > 48) continue;
                         if (/^(max|claude|haiku|sonnet|deepseek|mimo|qwen|kimi|gpt-|gemini|llama|grok|inkling|hy4|mistral|minimax|muse-ember)/i.test(ht)) {
                             responderModel = ht;
@@ -760,7 +836,7 @@ object ArenaWebBridge {
                     answerText: '',
                     isGenerating: false,
                     errorText: '',
-                    turnCount: allMsgNodes.length,
+                    turnCount: info.turnCount,
                     url: currentUrl,
                     responderModel: responderModel,
                     randomBattleDetected: true,
@@ -768,14 +844,14 @@ object ArenaWebBridge {
                 });
             }
 
-            if (responderModel && responderModel.toLowerCase().indexOf('haiku') === -1 &&
+            if (hasNewTurn && responderModel && responderModel.toLowerCase().indexOf('haiku') === -1 &&
                 /\bmax\b|\brouter\b|deepseek|mimo|qwen|kimi|gpt-|gemini|llama|grok|inkling|hy4|mistral|minimax|muse-ember/i.test(responderModel)) {
                 return JSON.stringify({
                     status: 'WRONG_MODEL',
                     answerText: '',
                     isGenerating: false,
                     errorText: '',
-                    turnCount: allMsgNodes.length,
+                    turnCount: info.turnCount,
                     url: currentUrl,
                     responderModel: responderModel,
                     randomBattleDetected: false,
@@ -788,14 +864,15 @@ object ArenaWebBridge {
                 answerText: answerText,
                 isGenerating: isGenerating,
                 errorText: errText,
-                turnCount: allMsgNodes.length,
+                turnCount: info.turnCount,
                 url: currentUrl,
                 responderModel: responderModel,
                 randomBattleDetected: false,
                 skipClicked: false
             });
         })();
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     private suspend fun evaluateJsSuspend(webView: WebView, script: String): String? =
         suspendCancellableCoroutine { cont ->
@@ -816,20 +893,132 @@ object ArenaWebBridge {
             }
             return out;
         }
+        function collectArenaTurnInfo(promptPreview) {
+            var allMsgNodes = queryAllDeep(document, '[data-testid*="message" i], [data-message-author-role], .prose, .markdown-body, article');
+            var previewNorm = (promptPreview || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 64);
+            var previewKey = previewNorm.length >= 12 ? previewNorm.slice(0, 44) : '';
+            var candidates = [];
+            var latestNode = null;
+            var lastText = '';
+            var turnCount = 0;
+            var userPromptSeen = false;
+            for (var i = 0; i < allMsgNodes.length; i++) {
+                var node = allMsgNodes[i];
+                if (node.closest && node.closest('nav, header, footer, aside, form, [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"]')) continue;
+                if (node.parentElement && node.parentElement.closest &&
+                    node.parentElement.closest('.prose, .markdown-body, [data-message-author-role]')) continue;
+                var nr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+                if (nr && (nr.width < 12 || nr.height < 8)) continue;
+                var roleAttr = (node.getAttribute('data-message-author-role') || '').toLowerCase();
+                var testIdAttr = (node.getAttribute('data-testid') || '').toLowerCase();
+                var cloned = node.cloneNode(true);
+                var noise = cloned.querySelectorAll('button, [role="button"], svg, script, style, textarea');
+                for (var n = 0; n < noise.length; n++) {
+                    if (noise[n].parentNode) noise[n].parentNode.removeChild(noise[n]);
+                }
+                var rawT = (cloned.innerText || cloned.textContent || '').trim();
+                if (!rawT) continue;
+                var normT = rawT.replace(/\s+/g, ' ').trim();
+                var lowNorm = normT.toLowerCase();
+                var isPromptEcho = (previewKey && lowNorm.indexOf(previewKey) !== -1) ||
+                    normT.indexOf('Главная цель пользователя:') === 0 ||
+                    normT.indexOf('Ты — браузерный исполнитель') === 0;
+                var isUserRole = roleAttr === 'user' || /\buser\b/.test(testIdAttr);
+                if (isPromptEcho || isUserRole) {
+                    turnCount++;
+                    if (isPromptEcho || isUserRole) userPromptSeen = true;
+                    continue;
+                }
+                turnCount++;
+                candidates.push(rawT);
+                lastText = rawT;
+                latestNode = node;
+            }
+            var baselineSig = lastText ? lastText.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+            return {
+                turnCount: turnCount,
+                userPromptSeen: userPromptSeen,
+                candidates: candidates,
+                lastText: lastText,
+                latestNode: latestNode,
+                baselineSig: baselineSig
+            };
+        }
+        function isStopButtonVisible() {
+            var stopBtns = queryAllDeep(document, 'button[aria-label*="Stop" i], button[data-testid*="stop" i]');
+            for (var s = 0; s < stopBtns.length; s++) {
+                var r = stopBtns[s].getBoundingClientRect();
+                if (r.width > 6 && r.height > 6) return true;
+            }
+            return false;
+        }
         function findArenaInput() {
             var selectors = [
                 'textarea[placeholder*="Enter your prompt" i]',
                 'textarea[placeholder*="Ask" i]',
                 'textarea[placeholder*="Message" i]',
+                'textarea[placeholder*="Type" i]',
+                'textarea[placeholder*="Chat" i]',
                 'textarea',
-                '[contenteditable="true"][role="textbox"]'
+                '.ProseMirror',
+                '[contenteditable="true"][role="textbox"]',
+                '[contenteditable="true"]:not([aria-hidden="true"])',
+                '[role="textbox"]'
             ];
             for (var i = 0; i < selectors.length; i++) {
                 var list = queryAllDeep(document, selectors[i]);
                 for (var j = 0; j < list.length; j++) {
-                    var r = list[j].getBoundingClientRect();
-                    if (r.width > 80 && r.height > 20 && !list[j].disabled) return list[j];
+                    var el = list[j];
+                    if (el.closest && el.closest('[role="dialog"], [role="listbox"], [role="menu"]')) continue;
+                    var r = el.getBoundingClientRect();
+                    if (r.width > 80 && r.height > 20 && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
+                        return el;
+                    }
                 }
+            }
+            return null;
+        }
+        function findArenaSendButton(inp) {
+            var explicitBtns = queryAllDeep(document, 'button[type="submit"], button[data-testid*="send" i], button[aria-label*="Send" i], button[aria-label*="Submit" i], [role="button"][aria-label*="Send" i]');
+            for (var i = 0; i < explicitBtns.length; i++) {
+                var b = explicitBtns[i];
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                if (b.closest && b.closest('nav, [role="dialog"], [role="menu"], [role="listbox"]')) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12) continue;
+                var aria = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+                if (/stop|attach|upload|skip|direct|battle|model|haiku|max|mic|voice|record|image|photo/.test(aria)) continue;
+                return b;
+            }
+            if (!inp) return null;
+            var ir = inp.getBoundingClientRect();
+            var container = inp.parentElement;
+            for (var step = 0; step < 5 && container; step++) {
+                var tag = (container.tagName || '').toLowerCase();
+                if (tag === 'body' || tag === 'main' || tag === 'html') break;
+                var cr = container.getBoundingClientRect();
+                if (cr.height > window.innerHeight * 0.6) break;
+                var btns = queryAllDeep(container, 'button, [role="button"]');
+                var bestSend = null;
+                var bestScore = -100000;
+                for (var f = 0; f < btns.length; f++) {
+                    var fb = btns[f];
+                    if (fb.disabled || fb.getAttribute('aria-disabled') === 'true') continue;
+                    var fr = fb.getBoundingClientRect();
+                    if (fr.width < 16 || fr.height < 16 || fr.width > 96 || fr.height > 72) continue;
+                    var txt = ((fb.innerText || '') + ' ' + (fb.getAttribute('aria-label') || '') + ' ' + (fb.getAttribute('title') || '')).trim().toLowerCase();
+                    if (txt.length > 0 && /direct|battle|haiku|claude|max|router|attach|upload|add|plus|mic|voice|record|stop|skip|search|web|image|photo|high|reasoning|^t$/.test(txt)) continue;
+                    var hasSvg = fb.querySelector && !!fb.querySelector('svg');
+                    if (!hasSvg && txt.indexOf('send') === -1 && txt.indexOf('submit') === -1) continue;
+                    var score = fr.right + (hasSvg ? 80 : 0) + (fr.left >= ir.left + ir.width * 0.35 ? 120 : 0);
+                    if (fb.getAttribute('type') === 'submit') score += 200;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestSend = fb;
+                    }
+                }
+                if (bestSend) return bestSend;
+                container = container.parentElement;
             }
             return null;
         }
@@ -909,6 +1098,9 @@ object ArenaWebBridge {
                 if (r.width > 30 && r.height > 12) {
                     inp.focus();
                     var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                    if (inp._valueTracker) {
+                        try { inp._valueTracker.setValue(''); } catch (e) {}
+                    }
                     if (setter) setter.call(inp, queryText); else inp.value = queryText;
                     inp.dispatchEvent(new Event('input', { bubbles: true }));
                     inp.dispatchEvent(new Event('change', { bubbles: true }));
@@ -997,7 +1189,7 @@ object ArenaWebBridge {
             for (var i = 0; i < candidates.length; i++) {
                 var el = candidates[i];
                 if (tr && el === tr) continue;
-                if (el.closest && el.closest('nav, header')) continue;
+                if (el.closest && el.closest('nav, .prose, .markdown-body')) continue;
                 var rect = el.getBoundingClientRect();
                 if (rect.width < 20 || rect.height < 14) continue;
                 var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -1052,12 +1244,12 @@ object ArenaWebBridge {
             );
             for (var i = 0; i < triggers.length; i++) {
                 var tr = triggers[i];
-                if (tr.closest && tr.closest('[role="menu"], [role="listbox"], [role="dialog"]')) continue;
+                if (tr.closest && tr.closest('nav, aside, footer, .prose, .markdown-body, [role="menu"], [role="listbox"], [role="dialog"]')) continue;
                 var rect = tr.getBoundingClientRect();
                 if (rect.width < 32 || rect.height < 16) continue;
                 var label = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim();
                 var low = label.toLowerCase();
-                if (!low) continue;
+                if (!low || low.length > 80) continue;
                 if (low === 'direct' || low === 'direct chat' || low === 'battle' || low === 'random battle' || low === 'side-by-side' ||
                     low === 't' || low === 'deselect all' || low === 'skip' || low === 'send' ||
                     low === 'submit' || low === 'stop' || low === 'attach' || low === 'upload') continue;
@@ -1065,13 +1257,11 @@ object ArenaWebBridge {
                     low.indexOf('haiku') !== -1 ||
                     low.indexOf('select a model') !== -1 ||
                     low.indexOf('choose a model') !== -1 ||
-                    /\b(max|router|gpt|claude|haiku|sonnet|gemini|deepseek|mimo|llama|qwen|kimi|mistral|grok|o3|o4)\b/i.test(low)) {
-                    if (rect.top >= window.innerHeight * 0.25 ||
-                        tr.getAttribute('role') === 'combobox' ||
-                        tr.getAttribute('aria-haspopup') === 'listbox' ||
-                        tr.getAttribute('aria-haspopup') === 'dialog') {
-                        return tr;
-                    }
+                    /\b(max|router|gpt|claude|haiku|sonnet|gemini|deepseek|mimo|llama|qwen|kimi|mistral|grok|o3|o4)\b/i.test(low) ||
+                    tr.getAttribute('role') === 'combobox' ||
+                    tr.getAttribute('aria-haspopup') === 'listbox' ||
+                    tr.getAttribute('aria-haspopup') === 'dialog') {
+                    return tr;
                 }
             }
             return null;
@@ -1119,8 +1309,8 @@ object ArenaWebBridge {
             if (tr) {
                 selectedModel = (tr.innerText || tr.textContent || '').replace(/\s+/g, ' ').trim();
             }
-            var turns = queryAllDeep(document, '[data-testid*="message" i], [data-message-author-role], .prose, .markdown-body, article').length;
-            return JSON.stringify({ status: 'READY', url: url, selectedModel: selectedModel, turnCount: turns });
+            var turnInfo = collectArenaTurnInfo('');
+            return JSON.stringify({ status: 'READY', url: url, selectedModel: selectedModel, turnCount: turnInfo.turnCount });
         })();
     """.trimIndent()
 }

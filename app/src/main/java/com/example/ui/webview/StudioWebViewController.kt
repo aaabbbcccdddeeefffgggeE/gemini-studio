@@ -320,19 +320,20 @@ class StudioWebViewController {
                     return out;
                 }
 
+                ${PlaygroundWebBridge.DOM_EXTRACT_MARKDOWN_JS}
+
                 function isInsideComposerOrChrome(el) {
                     if (!el) return true;
                     if (el.closest(
                         'nav, aside, header, footer, ' +
                         'ms-prompt-input-wrapper, ms-system-instructions, ms-composer, ' +
-                        'pre.xterm, .xterm, mat-expansion-panel, ' +
+                        'pre.xterm, .xterm, ' +
                         '[class*="terminal" i], [class*="console" i], [class*="build-log" i], ' +
                         '[class*="file-tree" i], [class*="file-explorer" i], [class*="preview-pane" i], ' +
-                        '[class*="artifact" i], [class*="checkpoint" i], [class*="tool-call" i], ' +
-                        '[class*="tool-result" i], [class*="tool-output" i], iframe'
+                        '[class*="artifact" i], [class*="checkpoint" i], iframe'
                     )) return true;
                     var inTurn = !!(el.closest && el.closest('ms-chat-turn, [data-turn-role], [data-message-author-role]'));
-                    if (!inTurn && el.closest && el.closest('form, [contenteditable="true"]')) return true;
+                    if (!inTurn && el.closest && el.closest('mat-expansion-panel, [class*="tool-call" i], [class*="tool-result" i], [class*="tool-output" i], form, [contenteditable="true"]')) return true;
                     if (!inTurn && el.querySelector && el.querySelector('textarea[aria-label*="Type something" i], textarea[aria-label*="prompt" i], textarea[placeholder*="prompt" i]')) {
                         return true;
                     }
@@ -367,11 +368,14 @@ class StudioWebViewController {
                     var lines = text.split(/\r?\n/);
                     var kept = [];
                     var skippedCount = 0;
+                    var inFence = false;
                     for (var i = 0; i < lines.length; i++) {
-                        if (isBuildTelemetryLine(lines[i])) {
+                        var ln = lines[i];
+                        if (/^\s*```/.test(ln)) inFence = !inFence;
+                        if (!inFence && isBuildTelemetryLine(ln)) {
                             skippedCount++;
                         } else {
-                            kept.push(lines[i]);
+                            kept.push(ln);
                         }
                     }
                     var joined = kept.join('\n').trim();
@@ -426,53 +430,109 @@ class StudioWebViewController {
                     return rawParts.join('\n\n');
                 }
 
-                function cleanText(el) {
+                function isThoughtPanelHeader(hdr) {
+                    if (!hdr) return false;
+                    var txt = (hdr.innerText || hdr.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (!txt || txt.length > 90) return false;
+                    return /\b(thoughts?|thinking(\s+process)?|размышления)\b/i.test(txt) ||
+                        txt.indexOf('expand to view model thoughts') !== -1;
+                }
+
+                function isTurnNodeExcluded(node) {
+                    if (!node || node.nodeType !== 1) return false;
+                    var tag = (node.tagName || '').toUpperCase();
+                    if (tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'TEXTAREA' || tag === 'INPUT' ||
+                        tag === 'SELECT' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SUP' ||
+                        tag === 'MS-THOUGHT-CHUNK' || tag === 'MS-THINKING-CHUNK' || tag === 'MS-MODEL-THOUGHT' ||
+                        tag === 'MS-GROUNDING-SOURCES' || tag === 'MS-SEARCH-ENTRY-POINT' || tag === 'MS-TURN-HEADER') {
+                        return true;
+                    }
+                    if (tag === 'MAT-EXPANSION-PANEL') {
+                        var hdr = node.querySelector('mat-expansion-panel-header');
+                        if (isThoughtPanelHeader(hdr)) return true;
+                    }
+                    if (tag === 'MAT-EXPANSION-PANEL-HEADER') {
+                        return true;
+                    }
+                    var role = (node.getAttribute('role') || '').toLowerCase();
+                    if (role === 'button') return true;
+                    if (tag === 'A') {
+                        var href = (node.getAttribute('href') || '').toLowerCase();
+                        if (href.indexOf('google.com/search') !== -1 || href.indexOf('/search?') !== -1) return true;
+                        if (node.closest && node.closest('ms-grounding-sources, ms-search-entry-point, [class*="grounding" i], [class*="search-entry" i]')) {
+                            return true;
+                        }
+                    }
+                    var cls = (node.className || '').toString().toLowerCase();
+                    if (cls.indexOf('turn-actions') !== -1 || cls.indexOf('actions-container') !== -1 ||
+                        cls.indexOf('turn-footer') !== -1 || cls.indexOf('turn-header') !== -1 ||
+                        cls.indexOf('author') !== -1 || cls.indexOf('timestamp') !== -1 ||
+                        cls.indexOf('role-label') !== -1 || cls.indexOf('thought') !== -1 ||
+                        cls.indexOf('thinking') !== -1 || cls.indexOf('grounding') !== -1 ||
+                        cls.indexOf('search-entry') !== -1 || cls.indexOf('search-chip') !== -1 ||
+                        cls.indexOf('source-chip') !== -1 || cls.indexOf('citation') !== -1 ||
+                        cls.indexOf('terminal') !== -1 || cls.indexOf('console') !== -1 ||
+                        cls.indexOf('checkpoint') !== -1 || cls.indexOf('build-log') !== -1 ||
+                        cls.indexOf('status-badge') !== -1 || cls.indexOf('material-icons') !== -1 ||
+                        cls.indexOf('material-symbols') !== -1) {
+                        return true;
+                    }
+                    return false;
+                }
+
+                function cleanTurnContent(el, turnImages) {
                     if (!el) return '';
-                    // In AI Studio Raw Mode, turn content lives inside <textarea> / CodeMirror / ms-raw-chunk
                     var rawModeTxt = extractRawEditorText(el);
                     if (rawModeTxt && rawModeTxt.length > 0) {
                         return stripBuildNoiseLines(rawModeTxt);
                     }
 
-                    var clone = el.cloneNode(true);
-                    var noise = clone.querySelectorAll(
-                        'button, mat-icon, [role="button"], textarea, input, select, ' +
-                        '.turn-actions, .actions-container, .turn-footer, .turn-header, ms-turn-header, ' +
-                        '[class*="turn-header" i], [class*="author" i], [class*="timestamp" i], [class*="role-label" i], ' +
-                        'ms-thought-chunk, ms-thinking-chunk, .thought-container, .thinking-panel, ' +
-                        'ms-grounding-sources, ms-search-entry-point, [class*="grounding" i], [class*="search-entry" i], ' +
-                        'mat-expansion-panel, mat-expansion-panel-header, ' +
-                        '[class*="tool-call" i], [class*="tool-result" i], [class*="tool-use" i], ' +
-                        '[class*="terminal" i], [class*="console" i], [class*="checkpoint" i], ' +
-                        '[class*="build-log" i], [class*="status-badge" i], ' +
-                        '.mat-mdc-button-touch-target, svg, script, style'
-                    );
-                    for (var n = 0; n < noise.length; n++) {
-                        if (noise[n] && noise[n].parentNode) {
-                            noise[n].parentNode.removeChild(noise[n]);
-                        }
-                    }
-                    var innerSelector = '.user-prompt-container, .model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .markdown, pre';
-                    var contentBlocks = clone.querySelectorAll(innerSelector);
+                    var innerSelector = '.user-prompt-container, .model-prompt-container, ms-prompt-chunk, ms-text-chunk, ms-code-execution-chunk, ms-executable-code, ms-code-execution-result, ms-code-block, ms-image-chunk, [class*="code-execution" i], ms-cmark-node, .markdown-body, .prose, .markdown';
+                    var contentBlocks = queryAllDeep(el, innerSelector);
                     if (!contentBlocks || contentBlocks.length === 0) {
-                        contentBlocks = clone.querySelectorAll('.turn-content');
+                        contentBlocks = queryAllDeep(el, '.turn-content');
                     }
                     if (contentBlocks && contentBlocks.length > 0) {
                         var parts = [];
                         for (var c = 0; c < contentBlocks.length; c++) {
                             var blk = contentBlocks[c];
+                            if (blk.closest && blk.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .thought-container, .thinking-panel')) continue;
                             var parentMatched = blk.parentElement && blk.parentElement.closest(innerSelector);
                             if (parentMatched) continue;
-                            var rawBlock = (blk.innerText || blk.textContent || '').trim();
-                            var cleanedBlock = stripBuildNoiseLines(rawBlock);
+                            var mdBlock = extractMarkdownFromDom(blk, isTurnNodeExcluded, turnImages);
+                            var cleanedBlock = stripBuildNoiseLines(mdBlock);
                             if (cleanedBlock.length > 0 && !isUiNoiseText(cleanedBlock)) parts.push(cleanedBlock);
                         }
                         if (parts.length > 0) {
                             return parts.join('\n\n').trim();
                         }
                     }
-                    var rawFallback = (clone.innerText || clone.textContent || '').trim();
-                    return stripBuildNoiseLines(rawFallback);
+                    var fallbackMd = extractMarkdownFromDom(el, isTurnNodeExcluded, turnImages);
+                    return stripBuildNoiseLines(fallbackMd);
+                }
+
+                function extractThoughtContent(el, turnImages) {
+                    if (!el) return '';
+                    function isThoughtChrome(node) {
+                        if (!node || node.nodeType !== 1) return false;
+                        var tag = (node.tagName || '').toUpperCase();
+                        if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' ||
+                            tag === 'MAT-EXPANSION-PANEL-HEADER' || tag === 'SUMMARY' || tag === 'BUTTON') return true;
+                        var role = (node.getAttribute('role') || '').toLowerCase();
+                        if (role === 'button') return true;
+                        var cls = (node.className || '').toString().toLowerCase();
+                        return cls.indexOf('thought-header') !== -1 || cls.indexOf('panel-header') !== -1 ||
+                            cls.indexOf('material-icons') !== -1 || cls.indexOf('material-symbols') !== -1;
+                    }
+                    var explicit = queryAllDeep(el, 'ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .thought-container, .thinking-panel');
+                    var parts = [];
+                    for (var i = 0; i < explicit.length; i++) {
+                        var t = extractMarkdownFromDom(explicit[i], isThoughtChrome, turnImages)
+                            .replace(/^(Thoughts?|Thinking(\s+Process)?|Expand to view model thoughts|Размышления)\s*\n*/i, '')
+                            .trim();
+                        if (t) parts.push(t);
+                    }
+                    return parts.join('\n\n').trim();
                 }
 
                 function detectRole(el, allowIndexFallback, index) {
@@ -510,8 +570,10 @@ class StudioWebViewController {
                     if (!el || isInsideComposerOrChrome(el)) return;
                     var role = detectRole(el, allowIndexFallback, index);
                     if (!role) return;
-                    var text = cleanText(el);
-                    if (!text || text.length === 0 || isUiNoiseText(text)) return;
+                    var turnImages = [];
+                    var thoughtText = (role === 'model') ? extractThoughtContent(el, turnImages) : '';
+                    var text = cleanTurnContent(el, turnImages);
+                    if ((!text || isUiNoiseText(text)) && turnImages.length === 0) return;
                     if (!preserveRaw) {
                         text = text
                             .replace(/^\s*(?:User|Model|Gemini|Assistant|You|Вы|Пользователь)(?:\s*[•·]?\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*/i, '')
@@ -519,11 +581,14 @@ class StudioWebViewController {
                             .trim();
                     }
                     text = stripBuildNoiseLines(text);
-                    if (!text || isUiNoiseText(text)) return;
-                    var sig = text.slice(0, 180) + '|' + text.length;
+                    if ((!text || isUiNoiseText(text)) && turnImages.length === 0) return;
+                    var sig = text.slice(0, 180) + '|' + text.length + '|' + turnImages.length;
                     if (seenTexts[sig]) return;
                     seenTexts[sig] = true;
-                    turns.push({ role: role, text: text });
+                    var turnObj = { role: role, text: text };
+                    if (thoughtText) turnObj.thoughtText = thoughtText;
+                    if (turnImages.length > 0) turnObj.images = turnImages;
+                    turns.push(turnObj);
                 }
 
                 // 1. Google AI Studio primary turn elements (including inside Shadow DOM)

@@ -397,37 +397,13 @@ fun TaskAgentLiveCard(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = phaseTitle,
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                if (taskState.hasResumableCheckpoint && taskState.isPaused) {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
-                                        modifier = Modifier.testTag("task_checkpoint_badge")
-                                    ) {
-                                        Text(
-                                            text = stringResource(
-                                                R.string.task_checkpoint_badge,
-                                                taskState.stepCount.coerceAtLeast(1)
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            maxLines = 1,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = phaseTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             val subtitleText = when {
                                 taskState.isCardMinimized && taskState.liveActivityText.isNotBlank() && taskState.isRunning ->
                                     taskState.liveActivityText
@@ -487,6 +463,25 @@ fun TaskAgentLiveCard(
                                 )
                             }
                         }
+                    }
+                }
+
+                if (taskState.hasResumableCheckpoint && taskState.isPaused) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                        modifier = Modifier.testTag("task_checkpoint_badge")
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.task_checkpoint_badge,
+                                taskState.stepCount.coerceAtLeast(1)
+                            ),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        )
                     }
                 }
 

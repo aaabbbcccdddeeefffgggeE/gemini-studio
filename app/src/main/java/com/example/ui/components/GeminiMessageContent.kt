@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +33,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -40,6 +44,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -47,12 +52,14 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.export.ExportedDocument
 import com.example.export.OfficeExportEngine
+import com.example.model.ChatAttachmentMeta
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
 sealed interface MessageSegment {
     data class MarkdownText(val text: String) : MessageSegment
     data class CodeBlock(val language: String, val code: String) : MessageSegment
     data class DisplayMath(val latex: String) : MessageSegment
+    data class InlineImage(val index: Int?, val ref: String, val alt: String) : MessageSegment
 }
 
 sealed interface MarkdownBlock {
@@ -68,6 +75,15 @@ data class DetectedExportModule(
     val label: String,
     val buildDocument: () -> ExportedDocument?
 )
+
+fun stripInlineImagePlaceholders(raw: String): String {
+    if (raw.isEmpty()) return ""
+    return raw
+        .replace(Regex("(?m)^[ \\t]*!\\[[^\\]]*\\]\\(studio-image://\\d+\\)[ \\t]*\\n?"), "")
+        .replace(Regex("!\\[[^\\]]*\\]\\(studio-image://\\d+\\)"), "")
+        .replace(Regex("\\n{3,}"), "\n\n")
+        .trim()
+}
 
 fun parseMessageSegments(raw: String): List<MessageSegment> {
     if (raw.isEmpty()) return emptyList()
@@ -85,29 +101,49 @@ fun parseMessageSegments(raw: String): List<MessageSegment> {
         cursor = match.range.last + 1
     }
     if (cursor < raw.length) {
-        appendNonCodeSegments(raw.substring(cursor), segments)
+        val tail = raw.substring(cursor)
+        val openFence = Regex("(?m)^[ \\t]*```([a-zA-Z0-9_+-]*)\\s*\\n([\\s\\S]*)\$").find(tail)
+        if (openFence != null) {
+            if (openFence.range.first > 0) {
+                appendNonCodeSegments(tail.substring(0, openFence.range.first), segments)
+            }
+            val lang = openFence.groupValues[1].trim().ifEmpty { "code" }
+            val code = openFence.groupValues[2].trimEnd()
+            segments += MessageSegment.CodeBlock(lang, code)
+        } else {
+            appendNonCodeSegments(tail, segments)
+        }
     }
     return segments
 }
 
 private fun appendNonCodeSegments(rawText: String, out: MutableList<MessageSegment>) {
-    val trimmed = rawText.trim()
-    if (trimmed.isEmpty()) return
+    if (rawText.isBlank()) return
 
-    // Match standalone block-level $$...$$ or \[...\] on its own line(s)
-    val displayMathRegex = Regex(
-        "(?m)(?:^|\\n)[ \\t]*(?:\\$\\$([\\s\\S]+?)\\$\\$|\\\\\\[([\\s\\S]+?)\\\\\\])[ \\t]*(?=\\n|\$)"
+    // Match standalone block-level $$...$$ / \[...\] or inline/extracted image markers in order
+    val tokenRegex = Regex(
+        "(?m)(?:^|\\n)[ \\t]*(?:\\$\\$([\\s\\S]+?)\\$\\$|\\\\\\[([\\s\\S]+?)\\\\\\])[ \\t]*(?=\\n|\$)" +
+            "|!\\[([^\\]]*)\\]\\((studio-image://(\\d+)|https?://[^\\s)]+|data:image/[^\\s)]+)\\)"
     )
 
     var cursor = 0
-    for (match in displayMathRegex.findAll(rawText)) {
+    for (match in tokenRegex.findAll(rawText)) {
         if (match.range.first > cursor) {
             val textPart = rawText.substring(cursor, match.range.first).trim()
             if (textPart.isNotEmpty()) out += MessageSegment.MarkdownText(textPart)
         }
-        val latex = (match.groupValues[1].ifEmpty { match.groupValues[2] }).trim()
-        if (latex.isNotEmpty()) {
-            out += MessageSegment.DisplayMath(latex)
+        val displayDollar = match.groupValues[1]
+        val displayBracket = match.groupValues[2]
+        val imageRef = match.groupValues[4]
+        if (imageRef.isNotEmpty()) {
+            val alt = match.groupValues[3].trim()
+            val idx = match.groupValues[5].toIntOrNull()
+            out += MessageSegment.InlineImage(index = idx, ref = imageRef, alt = alt)
+        } else {
+            val latex = (displayDollar.ifEmpty { displayBracket }).trim()
+            if (latex.isNotEmpty()) {
+                out += MessageSegment.DisplayMath(latex)
+            }
         }
         cursor = match.range.last + 1
     }
@@ -283,9 +319,12 @@ fun GeminiFormattedResponse(
     text: String,
     isError: Boolean,
     onCopyCode: (String) -> Unit,
+    attachments: List<ChatAttachmentMeta> = emptyList(),
+    onPreviewImage: ((PreviewImagePayload) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val segments = remember(text) { parseMessageSegments(text) }
+    val imageAttachments = remember(attachments) { attachments.filter { it.isImage } }
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val accentColor = MaterialTheme.colorScheme.primary
@@ -405,8 +444,108 @@ fun GeminiFormattedResponse(
                                 }
                             }
                         }
+
+                        is MessageSegment.InlineImage -> {
+                            val matchedAttachment = segment.index?.let { idx -> imageAttachments.getOrNull(idx) }
+                            val inlineBase64 = if (
+                                matchedAttachment == null &&
+                                segment.ref.startsWith("data:image/", ignoreCase = true)
+                            ) {
+                                segment.ref.substringAfter(",", "")
+                            } else {
+                                ""
+                            }
+                            if (matchedAttachment != null || inlineBase64.isNotBlank()) {
+                                InlineMessageImageCard(
+                                    attachment = matchedAttachment,
+                                    inlineBase64 = inlineBase64,
+                                    alt = segment.alt,
+                                    tagSuffix = (segment.index ?: 0).toString(),
+                                    onPreviewImage = onPreviewImage
+                                )
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineMessageImageCard(
+    attachment: ChatAttachmentMeta?,
+    inlineBase64: String,
+    alt: String,
+    tagSuffix: String,
+    onPreviewImage: ((PreviewImagePayload) -> Unit)?
+) {
+    val meaningfulAlt = alt.takeIf {
+        it.isNotBlank() &&
+            !it.equals("crop", ignoreCase = true) &&
+            !it.equals("image", ignoreCase = true)
+    }
+    val title = meaningfulAlt ?: attachment?.fileName ?: "Изображение"
+    val bitmap = rememberHighResImageBitmap(
+        localPath = attachment?.localPath,
+        base64Data = inlineBase64
+    )
+
+    Surface(
+        onClick = {
+            onPreviewImage?.invoke(
+                PreviewImagePayload(
+                    title = title,
+                    localPath = attachment?.localPath,
+                    base64Data = inlineBase64
+                )
+            )
+        },
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("message_inline_image_$tagSuffix")
+    ) {
+        Column {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 110.dp, max = 360.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                }
+            }
+            if (meaningfulAlt != null) {
+                Text(
+                    text = meaningfulAlt,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
             }
         }
     }

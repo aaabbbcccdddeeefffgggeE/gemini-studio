@@ -75,6 +75,14 @@ data class PlaygroundSendResult(
     val toolsStatus: PlaygroundToolsStatus = PlaygroundToolsStatus()
 )
 
+data class PlaygroundExtractedImage(
+    val fileName: String,
+    val mimeType: String,
+    val dataUrl: String = "",
+    val remoteUrl: String = "",
+    val alt: String = ""
+)
+
 data class PlaygroundPollSnapshot(
     val status: String = "WAITING",
     val thoughtText: String = "",
@@ -84,7 +92,8 @@ data class PlaygroundPollSnapshot(
     val turnCount: Int = 0,
     val chatUrl: String = "",
     val sources: List<GroundingSource> = emptyList(),
-    val searchQueries: List<String> = emptyList()
+    val searchQueries: List<String> = emptyList(),
+    val outputImages: List<PlaygroundExtractedImage> = emptyList()
 )
 
 object PlaygroundWebBridge {
@@ -1493,6 +1502,30 @@ object PlaygroundWebBridge {
                     if (qTxt.isNotBlank()) searchQueries += qTxt
                 }
             }
+            val imagesArr = obj.optJSONArray("images")
+            val outputImages = mutableListOf<PlaygroundExtractedImage>()
+            if (imagesArr != null) {
+                for (i in 0 until imagesArr.length()) {
+                    val imgObj = imagesArr.optJSONObject(i) ?: continue
+                    val dataUrl = imgObj.optString("dataUrl").trim()
+                    val remoteUrl = imgObj.optString("remoteUrl").trim()
+                    if (dataUrl.isBlank() && remoteUrl.isBlank()) continue
+                    val mime = imgObj.optString("mimeType").trim().ifBlank { "image/png" }
+                    val ext = when {
+                        mime.contains("jpeg", ignoreCase = true) || mime.contains("jpg", ignoreCase = true) -> "jpg"
+                        mime.contains("webp", ignoreCase = true) -> "webp"
+                        else -> "png"
+                    }
+                    val fileName = imgObj.optString("fileName").trim().ifBlank { "crop_${i + 1}.$ext" }
+                    outputImages += PlaygroundExtractedImage(
+                        fileName = fileName,
+                        mimeType = mime,
+                        dataUrl = dataUrl,
+                        remoteUrl = remoteUrl,
+                        alt = imgObj.optString("alt").trim()
+                    )
+                }
+            }
             PlaygroundPollSnapshot(
                 status = obj.optString("status", "WAITING"),
                 thoughtText = obj.optString("thoughtText"),
@@ -1502,7 +1535,8 @@ object PlaygroundWebBridge {
                 turnCount = obj.optInt("turnCount", 0),
                 chatUrl = obj.optString("chatUrl"),
                 sources = sources,
-                searchQueries = searchQueries
+                searchQueries = searchQueries,
+                outputImages = outputImages
             )
         }.getOrDefault(PlaygroundPollSnapshot())
     }
@@ -1615,59 +1649,7 @@ object PlaygroundWebBridge {
                 return false;
             }
 
-            function isBlockTag(tag) {
-                return tag === 'P' || tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' ||
-                    tag === 'LI' || tag === 'H1' || tag === 'H2' || tag === 'H3' ||
-                    tag === 'H4' || tag === 'H5' || tag === 'H6' || tag === 'BLOCKQUOTE' ||
-                    tag === 'TR' || tag === 'PRE';
-            }
-
-            function extractReadableText(root, isExcludedFn) {
-                if (!root) return '';
-                var parts = [];
-                function walk(node) {
-                    if (!node) return;
-                    if (node.nodeType === 3) {
-                        var t = (node.nodeValue || '').replace(/[\t\r\n]+/g, ' ');
-                        if (t) parts.push(t);
-                        return;
-                    }
-                    if (node.nodeType !== 1) return;
-                    if (isExcludedFn && isExcludedFn(node)) return;
-
-                    var tag = (node.tagName || '').toUpperCase();
-                    if (tag === 'BR') {
-                        parts.push('\n');
-                        return;
-                    }
-                    if (tag === 'PRE') {
-                        var preText = (node.textContent || '').trim();
-                        if (preText) {
-                            parts.push('\n\n```\n' + preText + '\n```\n\n');
-                        }
-                        return;
-                    }
-                    var block = isBlockTag(tag);
-                    if (block) parts.push('\n');
-                    var children = node.childNodes;
-                    for (var i = 0; i < children.length; i++) {
-                        walk(children[i]);
-                    }
-                    if (node.shadowRoot) {
-                        var sKids = node.shadowRoot.childNodes;
-                        for (var j = 0; j < sKids.length; j++) {
-                            walk(sKids[j]);
-                        }
-                    }
-                    if (block) parts.push('\n');
-                }
-                walk(root);
-                return parts.join('')
-                    .replace(/[ \u00A0]{2,}/g, ' ')
-                    .replace(/ *\n */g, '\n')
-                    .replace(/\n{3,}/g, '\n\n')
-                    .trim();
-            }
+            $DOM_EXTRACT_MARKDOWN_JS
 
             function cleanControlText(el) {
                 if (!el) return '';
@@ -1700,6 +1682,14 @@ object PlaygroundWebBridge {
                 if (!txt || txt.length > 90) return false;
                 return /\b(thoughts?|thinking(\s+process)?|размышления)\b/i.test(txt) ||
                     txt.indexOf('expand to view model thoughts') !== -1;
+            }
+
+            function isCodeExecutionHeader(el) {
+                if (!el) return false;
+                var txt = cleanControlText(el);
+                if (!txt || txt.length > 110) return false;
+                if (isThoughtHeaderButton(el)) return false;
+                return /\b(code\s*execution|executable\s*code|execution\s*result|ran\s*code|python|stdout|code\s*output|tool\s*call|tool\s*result|выполнени[ея]\s*кода|результат\s*кода)\b/i.test(txt);
             }
 
             function findThoughtWrapper(el) {
@@ -1775,7 +1765,6 @@ object PlaygroundWebBridge {
             }
 
             function expandThoughtToggles(turnRoot) {
-                // 0. Native HTML <details> if used
                 var detailsEls = queryAllDeep(turnRoot, 'details');
                 for (var d = 0; d < detailsEls.length; d++) {
                     if (!detailsEls[d].open && (isThoughtHeaderButton(detailsEls[d].querySelector('summary')) ||
@@ -1784,7 +1773,6 @@ object PlaygroundWebBridge {
                     }
                 }
 
-                // 1. Standard Material expansion panel headers
                 var matHeaders = queryAllDeep(turnRoot, 'mat-expansion-panel-header');
                 for (var i = 0; i < matHeaders.length; i++) {
                     var hdr = matHeaders[i];
@@ -1795,7 +1783,6 @@ object PlaygroundWebBridge {
                     markAndClickThoughtToggle(hdr, panel);
                 }
 
-                // 2. Custom Angular buttons/toggles labeled "Thought" or accordion triggers inside thought chunks
                 var toggles = queryAllDeep(turnRoot, 'button, [role="button"], summary');
                 for (var j = 0; j < toggles.length; j++) {
                     var tg = toggles[j];
@@ -1815,6 +1802,32 @@ object PlaygroundWebBridge {
                 }
             }
 
+            function expandCodeExecutionToggles(turnRoot) {
+                var detailsEls = queryAllDeep(turnRoot, 'details');
+                for (var d = 0; d < detailsEls.length; d++) {
+                    if (!detailsEls[d].open && (isCodeExecutionHeader(detailsEls[d].querySelector('summary')) ||
+                        !!detailsEls[d].closest('ms-code-execution-chunk, ms-executable-code, ms-code-execution-result, [class*="code-execution" i]'))) {
+                        detailsEls[d].open = true;
+                    }
+                }
+                var headers = queryAllDeep(turnRoot, 'mat-expansion-panel-header, ms-code-execution-chunk button[aria-expanded], ms-executable-code button[aria-expanded], ms-code-execution-result button[aria-expanded], [class*="code-execution" i] button[aria-expanded]');
+                for (var i = 0; i < headers.length; i++) {
+                    var hdr = headers[i];
+                    var panel = hdr.closest ? hdr.closest('mat-expansion-panel, ms-code-execution-chunk, ms-executable-code, ms-code-execution-result') : null;
+                    var inCodeExec = !!(hdr.closest && hdr.closest('ms-code-execution-chunk, ms-executable-code, ms-code-execution-result, [class*="code-execution" i]'));
+                    if (!inCodeExec && !isCodeExecutionHeader(hdr)) continue;
+                    if (hdr.getAttribute('aria-expanded') === 'true') continue;
+                    if (panel && panel.classList && panel.classList.contains('mat-expanded')) continue;
+                    var now = Date.now();
+                    var lastTs = Number(hdr.getAttribute('data-studio-code-ts') || '0');
+                    var clicks = Number(hdr.getAttribute('data-studio-code-clicks') || '0');
+                    if (clicks >= 3 || (lastTs > 0 && (now - lastTs) < 850)) continue;
+                    hdr.setAttribute('data-studio-code-ts', String(now));
+                    hdr.setAttribute('data-studio-code-clicks', String(clicks + 1));
+                    try { hdr.click(); } catch (e) {}
+                }
+            }
+
             var isGenerating = isStopBtnActive();
             var turns = queryAllDeep(document, 'ms-chat-turn');
             var targetTurn = null;
@@ -1823,7 +1836,7 @@ object PlaygroundWebBridge {
                 var roleAttr = (turn.getAttribute('data-turn-role') || '').toLowerCase();
                 if (roleAttr.indexOf('user') !== -1) continue;
                 var hasModelSignal = roleAttr.indexOf('model') !== -1 ||
-                    queryAllDeep(turn, '.model-prompt-container, ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .markdown-body, .prose, ms-cmark-node').length > 0;
+                    queryAllDeep(turn, '.model-prompt-container, ms-thought-chunk, ms-thinking-chunk, ms-model-thought, ms-code-execution-chunk, ms-executable-code, ms-code-execution-result, ms-image-chunk, .markdown-body, .prose, ms-cmark-node').length > 0;
                 if (!hasModelSignal) {
                     var headTxt = (turn.innerText || turn.textContent || '').trim();
                     if (/^Model(?:\s*[•·]\s*\d{1,2}:\d{2}|$)/im.test(headTxt) &&
@@ -1847,7 +1860,8 @@ object PlaygroundWebBridge {
                     answerText: '',
                     isGenerating: isGenerating,
                     turnCount: turns.length,
-                    chatUrl: currentUrl
+                    chatUrl: currentUrl,
+                    images: []
                 });
             }
 
@@ -1855,8 +1869,11 @@ object PlaygroundWebBridge {
                 isGenerating = true;
             }
 
-            // Expand collapsed Thought toggle if needed (never collapses already expanded thoughts)
+            // Expand collapsed Thought and Code Execution toggles if needed
             expandThoughtToggles(targetTurn);
+            expandCodeExecutionToggles(targetTurn);
+
+            var turnImages = [];
 
             // Extract model thoughts cleanly without UI chrome/header labels
             function isThoughtChrome(node) {
@@ -1865,10 +1882,6 @@ object PlaygroundWebBridge {
                 if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' ||
                     tag === 'MAT-EXPANSION-PANEL-HEADER' || tag === 'SUMMARY') return true;
                 if (tag === 'BUTTON' || (node.getAttribute('role') || '').toLowerCase() === 'button') {
-                    // Skip "Thought" pill button, keep inner sub-step labels if useful
-                    if (isThoughtHeaderButton(node)) return true;
-                    var btnTxt = cleanControlText(node);
-                    if (/^(expand_more|expand_less|keyboard_arrow_down|keyboard_arrow_up|auto_awesome|check|close)$/.test(btnTxt)) return true;
                     return true;
                 }
                 var cls = (node.className || '').toString().toLowerCase();
@@ -1940,12 +1953,12 @@ object PlaygroundWebBridge {
                             bn.parentElement.closest('.mat-expansion-panel-body, .mat-expansion-panel-content, .thought-body, [class*="thought-content" i], [class*="thought-text" i], ms-cmark-node, .markdown-body, .prose')) {
                             continue;
                         }
-                        var txtB = extractReadableText(bn, isThoughtChrome);
+                        var txtB = extractMarkdownFromDom(bn, isThoughtChrome, turnImages);
                         if (txtB) sub.push(txtB);
                     }
                     tcText = sub.join('\n\n').trim();
                 } else {
-                    tcText = extractReadableText(tc, isThoughtChrome);
+                    tcText = extractMarkdownFromDom(tc, isThoughtChrome, turnImages);
                 }
                 tcText = tcText
                     .replace(/^(Thoughts?|Thinking(\s+Process)?|Expand to view model thoughts|Размышления)\s*\n*/i, '')
@@ -1955,11 +1968,12 @@ object PlaygroundWebBridge {
             }
             var thoughtText = thoughtParts.join('\n\n').trim();
 
-            // Extract main answer from live DOM preserving paragraph breaks and excluding thoughts, citations & search suggestion chips
+            // Extract main answer from live DOM preserving Markdown, KaTeX, blockquotes, all code execution stages, and images
             function isAnswerExcluded(node) {
                 if (!node || node.nodeType !== 1) return false;
                 var tag = (node.tagName || '').toUpperCase();
-                if (tag === 'MS-THOUGHT-CHUNK' || tag === 'MS-GROUNDING-SOURCES' || tag === 'MS-SEARCH-ENTRY-POINT' ||
+                if (tag === 'MS-THOUGHT-CHUNK' || tag === 'MS-THINKING-CHUNK' || tag === 'MS-MODEL-THOUGHT' ||
+                    tag === 'MS-GROUNDING-SOURCES' || tag === 'MS-SEARCH-ENTRY-POINT' ||
                     tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SUP') {
                     return true;
                 }
@@ -1974,6 +1988,9 @@ object PlaygroundWebBridge {
                     var hdr = node.querySelector('mat-expansion-panel-header');
                     if (isThoughtHeaderButton(hdr)) return true;
                 }
+                if (tag === 'MAT-EXPANSION-PANEL-HEADER') {
+                    if (isThoughtHeaderButton(node) || isCodeExecutionHeader(node)) return true;
+                }
                 var role = (node.getAttribute('role') || '').toLowerCase();
                 if (role === 'button') return true;
 
@@ -1984,25 +2001,26 @@ object PlaygroundWebBridge {
                     cls.indexOf('source-chip') !== -1 || cls.indexOf('citation') !== -1 ||
                     cls.indexOf('turn-actions') !== -1 || cls.indexOf('actions-container') !== -1 ||
                     cls.indexOf('turn-footer') !== -1 || cls.indexOf('turn-header') !== -1 ||
-                    cls.indexOf('author') !== -1 || cls.indexOf('timestamp') !== -1) {
+                    cls.indexOf('author') !== -1 || cls.indexOf('timestamp') !== -1 ||
+                    cls.indexOf('material-icons') !== -1 || cls.indexOf('material-symbols') !== -1) {
                     return true;
                 }
                 return false;
             }
 
-            var contentNodes = queryAllDeep(targetTurn, '.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content');
+            var contentSelector = '.model-prompt-container, ms-prompt-chunk, ms-text-chunk, ms-code-execution-chunk, ms-executable-code, ms-code-execution-result, ms-code-block, ms-image-chunk, [class*="code-execution" i], ms-cmark-node, .markdown-body, .prose, .turn-content';
+            var contentNodes = queryAllDeep(targetTurn, contentSelector);
             var answerParts = [];
             for (var k = 0; k < contentNodes.length; k++) {
                 var cn = contentNodes[k];
-                if (cn.closest && cn.closest('ms-thought-chunk, .thought-container, .thinking-panel')) continue;
-                if (cn.parentElement && cn.parentElement.closest &&
-                    cn.parentElement.closest('.model-prompt-container, ms-text-chunk, ms-cmark-node, .markdown-body, .prose, .turn-content')) {
+                if (cn.closest && cn.closest('ms-thought-chunk, ms-thinking-chunk, ms-model-thought, .thought-container, .thinking-panel')) continue;
+                if (cn.parentElement && cn.parentElement.closest && cn.parentElement.closest(contentSelector)) {
                     continue;
                 }
-                var partTxt = extractReadableText(cn, isAnswerExcluded);
+                var partTxt = extractMarkdownFromDom(cn, isAnswerExcluded, turnImages);
                 if (partTxt) answerParts.push(partTxt);
             }
-            var answerText = (answerParts.length > 0 ? answerParts.join('\n\n') : extractReadableText(targetTurn, isAnswerExcluded))
+            var answerText = (answerParts.length > 0 ? answerParts.join('\n\n') : extractMarkdownFromDom(targetTurn, isAnswerExcluded, turnImages))
                 .replace(/^\s*Model(?:\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?)?\s*\n*/i, '')
                 .replace(/^\s*[•·]\s*\d{1,2}:\d{2}(?:\s*[AP]M)?\s*\n*/i, '')
                 .trim();
@@ -2011,7 +2029,7 @@ object PlaygroundWebBridge {
             var errNodes = queryAllDeep(targetTurn, '.error-container, [class*="error-message" i], [class*="error-banner" i], [role="alert"]');
             var errorText = '';
             for (var en = 0; en < errNodes.length; en++) {
-                var rawTurnErr = extractReadableText(errNodes[en], isAnswerExcluded)
+                var rawTurnErr = extractMarkdownFromDom(errNodes[en], isAnswerExcluded, null)
                     .replace(/^(?:error|warning|info|close|clear)\s+/i, '')
                     .replace(/\s+(?:close|dismiss|x)$/i, '')
                     .trim();
@@ -2080,7 +2098,8 @@ object PlaygroundWebBridge {
                 turnCount: turns.length,
                 chatUrl: currentUrl,
                 sources: sources,
-                searchQueries: searchQueries
+                searchQueries: searchQueries,
+                images: turnImages
             });
         })();
     """.trimIndent()
@@ -2099,6 +2118,460 @@ object PlaygroundWebBridge {
                 if (all[j].shadowRoot) queryAllDeep(all[j].shadowRoot, selector, out);
             }
             return out;
+        }
+    """
+
+    internal const val DOM_EXTRACT_MARKDOWN_JS = """
+        function hasClassToken(el, re) {
+            if (!el) return false;
+            var cls = (el.className || '').toString();
+            return re.test(cls);
+        }
+
+        function isMathContainer(node) {
+            if (!node || node.nodeType !== 1) return false;
+            var tag = (node.tagName || '').toUpperCase();
+            if (tag === 'MS-KATEX' || tag === 'MS-MATH' || tag === 'MATH' || tag === 'MJX-CONTAINER') return true;
+            if (hasClassToken(node, /(?:^|\s)(?:katex|katex-display|math-display|math-inline|ms-katex|mjx-container|mjx-chtml)(?:\s|$)/i)) {
+                return true;
+            }
+            return false;
+        }
+
+        function extractMathMarkdown(node) {
+            if (!node || node.nodeType !== 1) return '';
+            var tag = (node.tagName || '').toUpperCase();
+            var cls = (node.className || '').toString().toLowerCase();
+
+            var annList = queryAllDeep(node, 'annotation[encoding*="tex" i], annotation, script[type*="math/tex" i]');
+            var tex = '';
+            for (var a = 0; a < annList.length; a++) {
+                var cand = (annList[a].textContent || '').trim();
+                if (cand) { tex = cand; break; }
+            }
+            if (!tex) {
+                tex = (
+                    node.getAttribute('data-tex') ||
+                    node.getAttribute('data-latex') ||
+                    node.getAttribute('tex') ||
+                    node.getAttribute('latex') ||
+                    ''
+                ).trim();
+            }
+            if (!tex) {
+                var htmlEls = queryAllDeep(node, '.katex-html');
+                if (htmlEls.length > 0) {
+                    tex = (htmlEls[0].innerText || htmlEls[0].textContent || '').replace(/\s+/g, ' ').trim();
+                } else {
+                    var mathmlEls = queryAllDeep(node, '.katex-mathml mrow, mrow');
+                    if (mathmlEls.length > 0) {
+                        tex = (mathmlEls[0].textContent || '').replace(/\s+/g, ' ').trim();
+                    } else {
+                        var cloned = node.cloneNode(true);
+                        var badAnn = cloned.querySelectorAll ? cloned.querySelectorAll('annotation, .katex-mathml') : [];
+                        for (var b = 0; b < badAnn.length; b++) {
+                            if (badAnn[b].parentNode) badAnn[b].parentNode.removeChild(badAnn[b]);
+                        }
+                        tex = (cloned.innerText || cloned.textContent || '').replace(/\s+/g, ' ').trim();
+                    }
+                }
+                return tex;
+            }
+
+            // Strip any accidental outer delimiters from annotation
+            if (tex.length >= 4 && tex.slice(0, 2) === '\$\$' && tex.slice(-2) === '\$\$') {
+                tex = tex.slice(2, -2).trim();
+            } else if (tex.length >= 4 && tex.slice(0, 2) === '\\[' && tex.slice(-2) === '\\]') {
+                tex = tex.slice(2, -2).trim();
+            } else if (tex.length >= 4 && tex.slice(0, 2) === '\\(' && tex.slice(-2) === '\\)') {
+                tex = tex.slice(2, -2).trim();
+            } else if (tex.length >= 2 && tex.charAt(0) === '\$' && tex.charAt(tex.length - 1) === '\$' && tex.indexOf('\$', 1) === tex.length - 1) {
+                tex = tex.slice(1, -1).trim();
+            }
+            if (!tex) return '';
+
+            var parentCls = (node.parentElement && node.parentElement.className)
+                ? node.parentElement.className.toString().toLowerCase()
+                : '';
+            var isDisplay = /(?:^|\s)(?:katex-display|math-display)(?:\s|$)/.test(cls) ||
+                /(?:^|\s)(?:katex-display|math-display)(?:\s|$)/.test(parentCls) ||
+                (node.getAttribute('display') || '').toLowerCase() === 'block' ||
+                queryAllDeep(node, '.katex-display, math[display="block"]').length > 0 ||
+                (tag === 'DIV' && tex.indexOf('\n') !== -1);
+
+            if (isDisplay) {
+                return '\n\n\$\$\n' + tex + '\n\$\$\n\n';
+            }
+            var inlineTex = tex.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+            return '\$' + inlineTex + '\$';
+        }
+
+        function detectCodeLanguage(container, codeEl) {
+            var sources = [];
+            if (codeEl && codeEl.className) sources.push(String(codeEl.className));
+            if (container && container.className) sources.push(String(container.className));
+            if (container && container.getAttribute) {
+                var dl = container.getAttribute('data-language') || container.getAttribute('language') || '';
+                if (dl) return dl.trim().toLowerCase();
+            }
+            for (var s = 0; s < sources.length; s++) {
+                var m = sources[s].match(/(?:language|lang)-([a-z0-9_+-]+)/i);
+                if (m && m[1]) return m[1].toLowerCase();
+            }
+            if (container) {
+                var hdrs = queryAllDeep(container, '.code-block-header, .code-header, .language-label, [class*="lang" i], mat-expansion-panel-header');
+                for (var h = 0; h < hdrs.length; h++) {
+                    var hTxt = (hdrs[h].innerText || hdrs[h].textContent || '')
+                        .replace(/content_copy|copy|play_arrow|run|expand_more|expand_less|code|close/gi, '')
+                        .trim()
+                        .toLowerCase();
+                    if (/^[a-z0-9_+-]{1,18}$/.test(hTxt)) {
+                        return hTxt;
+                    }
+                }
+                var tag = (container.tagName || '').toUpperCase();
+                if (tag === 'MS-EXECUTABLE-CODE' || hasClassToken(container, /executable-code|code-execution/i)) {
+                    return 'python';
+                }
+            }
+            return '';
+        }
+
+        function extractCleanPreCodeText(preNode) {
+            if (!preNode) return '';
+            var codeEl = (preNode.querySelector && (preNode.querySelector('code') || preNode.querySelector('.cm-content'))) || preNode;
+            var clone = codeEl.cloneNode(true);
+            var junk = clone.querySelectorAll
+                ? clone.querySelectorAll('button, mat-icon, [role="button"], .code-block-header, .code-header, .line-number, .hljs-ln-numbers, [class*="copy-button" i], [aria-hidden="true"].gutter')
+                : [];
+            for (var j = 0; j < junk.length; j++) {
+                if (junk[j].parentNode) junk[j].parentNode.removeChild(junk[j]);
+            }
+            return (clone.textContent || '').replace(/\r\n/g, '\n').replace(/^\n+|\n+$/g, '');
+        }
+
+        function captureImageIntoCollector(node, imageCollector) {
+            if (!node || !imageCollector) return null;
+            if (node.closest && node.closest('button, mat-icon, .turn-header, .turn-actions, ms-grounding-sources, ms-search-entry-point, [class*="avatar" i], [class*="favicon" i]')) {
+                return null;
+            }
+            var tag = (node.tagName || '').toUpperCase();
+            var rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+            var w = (tag === 'IMG') ? (node.naturalWidth || node.width || (rect ? rect.width : 0)) : (node.width || (rect ? rect.width : 0));
+            var h = (tag === 'IMG') ? (node.naturalHeight || node.height || (rect ? rect.height : 0)) : (node.height || (rect ? rect.height : 0));
+            if (w > 0 && h > 0 && w <= 36 && h <= 36) return null;
+
+            var src = (tag === 'IMG') ? (node.currentSrc || node.getAttribute('src') || node.src || '').trim() : '';
+            if (tag === 'IMG' && !src && w === 0) return null;
+
+            var dataUrl = '';
+            var remoteUrl = '';
+            var mimeType = 'image/png';
+            if (tag === 'CANVAS') {
+                try { dataUrl = node.toDataURL('image/png'); } catch (e) {}
+            } else if (src.indexOf('data:image/') === 0) {
+                dataUrl = src;
+                var mMime = src.match(/^data:(image\/[a-zA-Z0-9.+-]+);/i);
+                if (mMime && mMime[1]) mimeType = mMime[1].toLowerCase();
+            } else {
+                if (node.complete && node.naturalWidth > 0 && node.naturalHeight > 0) {
+                    try {
+                        var maxSide = 1600;
+                        var nw = node.naturalWidth;
+                        var nh = node.naturalHeight;
+                        var scale = (nw > maxSide || nh > maxSide) ? (maxSide / Math.max(nw, nh)) : 1;
+                        var c = document.createElement('canvas');
+                        c.width = Math.max(1, Math.round(nw * scale));
+                        c.height = Math.max(1, Math.round(nh * scale));
+                        var ctx = c.getContext('2d');
+                        if (ctx) {
+                            ctx.drawImage(node, 0, 0, c.width, c.height);
+                            dataUrl = c.toDataURL('image/png');
+                        }
+                    } catch (e) {}
+                }
+                if (!dataUrl && /^https?:\/\//i.test(src)) {
+                    remoteUrl = src;
+                }
+            }
+            if (!dataUrl && !remoteUrl) return null;
+
+            for (var i = 0; i < imageCollector.length; i++) {
+                if ((dataUrl && imageCollector[i].dataUrl === dataUrl) ||
+                    (remoteUrl && !dataUrl && imageCollector[i].remoteUrl === remoteUrl)) {
+                    return i;
+                }
+            }
+            var idx = imageCollector.length;
+            var alt = (node.getAttribute && (node.getAttribute('alt') || node.getAttribute('aria-label'))) || '';
+            alt = alt.replace(/[\r\n\[\]()]+/g, ' ').trim();
+            var ext = (mimeType.indexOf('jpeg') !== -1 || mimeType.indexOf('jpg') !== -1) ? 'jpg' : 'png';
+            imageCollector.push({
+                fileName: 'crop_' + (idx + 1) + '.' + ext,
+                mimeType: mimeType,
+                dataUrl: dataUrl,
+                remoteUrl: remoteUrl,
+                alt: alt
+            });
+            return idx;
+        }
+
+        function extractMarkdownFromDom(root, isExcludedFn, imageCollector) {
+            if (!root) return '';
+
+            function serializeNode(node, state) {
+                if (!node) return '';
+                if (node.nodeType === 3) {
+                    return (node.nodeValue || '').replace(/[\t\r\n]+/g, ' ');
+                }
+                if (node.nodeType !== 1) return '';
+                if (isExcludedFn && isExcludedFn(node)) return '';
+
+                var tag = (node.tagName || '').toUpperCase();
+                var cls = (node.className || '').toString().toLowerCase();
+
+                // 1. KaTeX / MathML / MathJax — MUST run before PRE / SPAN / DIV checks!
+                if (isMathContainer(node)) {
+                    return extractMathMarkdown(node);
+                }
+
+                // 2. Images & Canvases (including cropped images from Code Execution / Agentic Vision)
+                if (tag === 'IMG' || tag === 'CANVAS') {
+                    var imgIdx = captureImageIntoCollector(node, imageCollector);
+                    if (imgIdx !== null) {
+                        var imgAlt = imageCollector[imgIdx].alt || 'crop';
+                        return '\n\n![' + imgAlt + '](studio-image://' + imgIdx + ')\n\n';
+                    }
+                    return '';
+                }
+
+                if (tag === 'BR') return '\n';
+                if (tag === 'HR') return '\n\n---\n\n';
+
+                // 3. Code execution result blocks (stdout/text + cropped/plotted images)
+                var isExecResult = tag === 'MS-CODE-EXECUTION-RESULT' ||
+                    cls.indexOf('code-execution-result') !== -1 ||
+                    cls.indexOf('execution-result') !== -1 ||
+                    cls.indexOf('code-output') !== -1;
+                if (isExecResult) {
+                    var resParts = [];
+                    var imgs = queryAllDeep(node, 'img, canvas');
+                    for (var ri = 0; ri < imgs.length; ri++) {
+                        var rIdx = captureImageIntoCollector(imgs[ri], imageCollector);
+                        if (rIdx !== null) {
+                            var rAlt = imageCollector[rIdx].alt || 'crop';
+                            resParts.push('![' + rAlt + '](studio-image://' + rIdx + ')');
+                        }
+                    }
+                    var pres = queryAllDeep(node, 'pre');
+                    var outText = '';
+                    if (pres.length > 0) {
+                        var outBuf = [];
+                        for (var rp = 0; rp < pres.length; rp++) {
+                            var pt = extractCleanPreCodeText(pres[rp]);
+                            if (pt) outBuf.push(pt);
+                        }
+                        outText = outBuf.join('\n').trim();
+                    } else {
+                        var cloneRes = node.cloneNode(true);
+                        var resJunk = cloneRes.querySelectorAll
+                            ? cloneRes.querySelectorAll('button, mat-icon, mat-expansion-panel-header, .code-block-header, .code-header, img, canvas')
+                            : [];
+                        for (var rj = 0; rj < resJunk.length; rj++) {
+                            if (resJunk[rj].parentNode) resJunk[rj].parentNode.removeChild(resJunk[rj]);
+                        }
+                        outText = (cloneRes.innerText || cloneRes.textContent || '')
+                            .replace(/^(?:output|execution\s*result|результат(?:\s*выполнения)?)\s*:?\s*/i, '')
+                            .trim();
+                    }
+                    if (outText) {
+                        resParts.unshift('> **Результат выполнения:**\n```text\n' + outText + '\n```');
+                    }
+                    return resParts.length > 0 ? ('\n\n' + resParts.join('\n\n') + '\n\n') : '';
+                }
+
+                // 4. Executable code blocks & PRE blocks (guard against PRE wrapping KaTeX!)
+                var isCodeWrapper = tag === 'PRE' || tag === 'MS-EXECUTABLE-CODE' || tag === 'MS-CODE-BLOCK' ||
+                    cls.indexOf('code-block-container') !== -1 || cls === 'code-block';
+                if (isCodeWrapper) {
+                    var nestedMath = queryAllDeep(node, '.katex, .katex-display, ms-katex, math, annotation[encoding*="tex" i]');
+                    if (nestedMath.length > 0) {
+                        var nestedPreChildren = node.childNodes;
+                        var mOut = [];
+                        for (var mc = 0; mc < nestedPreChildren.length; mc++) {
+                            mOut.push(serializeNode(nestedPreChildren[mc], state));
+                        }
+                        return mOut.join('');
+                    }
+                    var codeEl = (node.querySelector && (node.querySelector('pre code') || node.querySelector('code') || node.querySelector('pre'))) || node;
+                    var preEl = (tag === 'PRE') ? node : ((node.querySelector && node.querySelector('pre')) || codeEl);
+                    var codeText = extractCleanPreCodeText(preEl);
+                    if (!codeText) return '';
+                    var lang = detectCodeLanguage(node, codeEl);
+                    return '\n\n```' + lang + '\n' + codeText + '\n```\n\n';
+                }
+
+                // 5. Blockquotes -> prefix every line with '> '
+                if (tag === 'BLOCKQUOTE') {
+                    var qInner = walkChildren(node, state)
+                        .replace(/[ \u00A0]{2,}/g, ' ')
+                        .replace(/ *\n */g, '\n')
+                        .replace(/\n{3,}/g, '\n\n')
+                        .trim();
+                    if (!qInner) return '';
+                    var qLines = qInner.split('\n');
+                    var qOut = [];
+                    for (var ql = 0; ql < qLines.length; ql++) {
+                        qOut.push(qLines[ql].length > 0 ? ('> ' + qLines[ql]) : '>');
+                    }
+                    return '\n\n' + qOut.join('\n') + '\n\n';
+                }
+
+                // 6. Headings H1..H6
+                if (/^H[1-6]$/.test(tag)) {
+                    var lvl = Math.min(4, Number(tag.charAt(1)) || 2);
+                    var hTxt = walkChildren(node, state).replace(/\s+/g, ' ').trim();
+                    if (!hTxt) return '';
+                    var hashes = '';
+                    for (var hi = 0; hi < lvl; hi++) hashes += '#';
+                    return '\n\n' + hashes + ' ' + hTxt + '\n\n';
+                }
+
+                // 7. Tables -> Markdown pipe tables
+                if (tag === 'TABLE') {
+                    var rows = queryAllDeep(node, 'tr');
+                    var mdRows = [];
+                    for (var trI = 0; trI < rows.length; trI++) {
+                        var cells = rows[trI].querySelectorAll('th, td');
+                        if (!cells || cells.length === 0) continue;
+                        var rowVals = [];
+                        for (var ci = 0; ci < cells.length; ci++) {
+                            var cellTxt = walkChildren(cells[ci], state).replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
+                            rowVals.push(cellTxt);
+                        }
+                        mdRows.push(rowVals);
+                    }
+                    if (mdRows.length === 0) return '';
+                    var colCount = 0;
+                    for (var r0 = 0; r0 < mdRows.length; r0++) {
+                        if (mdRows[r0].length > colCount) colCount = mdRows[r0].length;
+                    }
+                    if (colCount === 0) return '';
+                    var tableOut = [];
+                    for (var r1 = 0; r1 < mdRows.length; r1++) {
+                        while (mdRows[r1].length < colCount) mdRows[r1].push('');
+                        tableOut.push('| ' + mdRows[r1].join(' | ') + ' |');
+                        if (r1 === 0) {
+                            var sep = [];
+                            for (var sc = 0; sc < colCount; sc++) sep.push('---');
+                            tableOut.push('| ' + sep.join(' | ') + ' |');
+                        }
+                    }
+                    return '\n\n' + tableOut.join('\n') + '\n\n';
+                }
+
+                // 8. Lists UL / OL / LI
+                if (tag === 'UL' || tag === 'OL') {
+                    var listDepth = state.listDepth || 0;
+                    var olStart = Number(node.getAttribute('start') || '1') || 1;
+                    var nextState = { listDepth: listDepth + 1, listType: tag, olIndex: olStart };
+                    var itemsOut = [];
+                    var kids = node.childNodes;
+                    for (var li = 0; li < kids.length; li++) {
+                        var itemRes = serializeNode(kids[li], nextState);
+                        if (itemRes) itemsOut.push(itemRes);
+                    }
+                    var joinedList = itemsOut.join('').replace(/\n{3,}/g, '\n\n').trim();
+                    if (!joinedList) return '';
+                    return (listDepth === 0 ? '\n\n' : '\n') + joinedList + (listDepth === 0 ? '\n\n' : '');
+                }
+
+                if (tag === 'LI') {
+                    var depth = Math.max(0, (state.listDepth || 1) - 1);
+                    var indent = '';
+                    for (var di = 0; di < depth; di++) indent += '  ';
+                    var marker = (state.listType === 'OL') ? ((state.olIndex++) + '. ') : '- ';
+                    var liBody = walkChildren(node, state)
+                        .replace(/^\n+/, '')
+                        .replace(/\n{3,}/g, '\n\n')
+                        .trim();
+                    if (!liBody) return '';
+                    var liLines = liBody.split('\n');
+                    var firstLine = indent + marker + liLines[0].trim();
+                    var rest = [];
+                    for (var rl = 1; rl < liLines.length; rl++) {
+                        rest.push(liLines[rl].trim().length > 0 ? (indent + '  ' + liLines[rl]) : '');
+                    }
+                    return firstLine + (rest.length > 0 ? ('\n' + rest.join('\n')) : '') + '\n';
+                }
+
+                // 9. Inline formatting
+                if (tag === 'STRONG' || tag === 'B') {
+                    return wrapInlineMarker(walkChildren(node, state), '**');
+                }
+                if (tag === 'EM' || tag === 'I') {
+                    return wrapInlineMarker(walkChildren(node, state), '*');
+                }
+                if (tag === 'DEL' || tag === 'S' || tag === 'STRIKE') {
+                    return wrapInlineMarker(walkChildren(node, state), '~~');
+                }
+                if (tag === 'CODE') {
+                    var cTxt = (node.textContent || '').replace(/[\r\n]+/g, ' ').trim();
+                    if (!cTxt) return '';
+                    return '`' + cTxt + '`';
+                }
+                if (tag === 'A') {
+                    var aTxt = walkChildren(node, state).replace(/\s+/g, ' ').trim();
+                    var href = (node.getAttribute('href') || '').trim();
+                    if (!aTxt) return '';
+                    if (href && /^https?:\/\//i.test(href) && aTxt !== href) {
+                        return '[' + aTxt + '](' + href + ')';
+                    }
+                    return aTxt;
+                }
+
+                var isBlock = tag === 'P' || tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE' ||
+                    tag === 'MS-CODE-EXECUTION-CHUNK' || tag === 'MS-IMAGE-CHUNK' ||
+                    tag === 'MS-TEXT-CHUNK' || tag === 'MS-CMARK-NODE';
+                var innerContent = walkChildren(node, state);
+                if (!innerContent) return '';
+                return isBlock ? ('\n' + innerContent + '\n') : innerContent;
+            }
+
+            function wrapInlineMarker(raw, marker) {
+                if (!raw) return '';
+                var leadMatch = raw.match(/^\s*/);
+                var trailMatch = raw.match(/\s*$/);
+                var lead = leadMatch ? leadMatch[0] : '';
+                var trail = trailMatch ? trailMatch[0] : '';
+                var core = raw.trim();
+                if (!core) return raw;
+                if (core.indexOf('\n') !== -1) return raw;
+                return lead + marker + core + marker + trail;
+            }
+
+            function walkChildren(el, state) {
+                var buf = [];
+                var ch = el.childNodes;
+                if (ch) {
+                    for (var i = 0; i < ch.length; i++) {
+                        buf.push(serializeNode(ch[i], state));
+                    }
+                }
+                if (el.shadowRoot && el.shadowRoot.childNodes) {
+                    var sc = el.shadowRoot.childNodes;
+                    for (var j = 0; j < sc.length; j++) {
+                        buf.push(serializeNode(sc[j], state));
+                    }
+                }
+                return buf.join('');
+            }
+
+            return serializeNode(root, { listDepth: 0, listType: null, olIndex: 1 })
+                .replace(/[ \u00A0]{2,}/g, ' ')
+                .replace(/ *\n */g, '\n')
+                .replace(/\n{3,}/g, '\n\n')
+                .trim();
         }
     """
 

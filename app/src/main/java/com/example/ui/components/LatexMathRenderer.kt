@@ -432,6 +432,14 @@ object LatexMathRenderer {
                 return afterArg
             }
 
+            cmd == "boxed" || cmd == "fbox" -> {
+                val (arg, afterArg) = readArgument(expr, afterCmd)
+                builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    renderExpression(arg, builder, baseFontSize, inScript)
+                }
+                return afterArg
+            }
+
             cmd == "overline" || cmd == "bar" -> {
                 val (arg, afterArg) = readArgument(expr, afterCmd)
                 renderExpression(arg, builder, baseFontSize, inScript)
@@ -443,6 +451,20 @@ object LatexMathRenderer {
                 val (arg, afterArg) = readArgument(expr, afterCmd)
                 renderExpression(arg, builder, baseFontSize, inScript)
                 if (arg.trim().length == 1) builder.append('\u0302')
+                return afterArg
+            }
+
+            cmd == "dot" -> {
+                val (arg, afterArg) = readArgument(expr, afterCmd)
+                renderExpression(arg, builder, baseFontSize, inScript)
+                if (arg.trim().length == 1) builder.append('\u0307')
+                return afterArg
+            }
+
+            cmd == "ddot" -> {
+                val (arg, afterArg) = readArgument(expr, afterCmd)
+                renderExpression(arg, builder, baseFontSize, inScript)
+                if (arg.trim().length == 1) builder.append('\u0308')
                 return afterArg
             }
 

@@ -36,6 +36,7 @@ import com.example.model.VisitedPage
 import com.example.R
 import com.example.service.TaskBackgroundKeepAliveService
 import com.example.ui.components.MediaAttachmentHelper
+import com.example.ui.webview.PlaygroundExtractedImage
 import com.example.ui.webview.PlaygroundPollSnapshot
 import com.example.ui.webview.PlaygroundSendConfig
 import com.example.ui.webview.PlaygroundStatus
@@ -93,6 +94,7 @@ data class StudioUiState(
     val playgroundStatus: PlaygroundStatus = PlaygroundStatus.LOADING,
     val isBuildMode: Boolean = false,
     val taskAgentState: TaskAgentState = TaskAgentState(),
+    val hasSavedAccountBrowserSession: Boolean = false,
     val isInitialized: Boolean = false
 )
 
@@ -117,6 +119,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var preUploadedBatchSignature: String? = null
     private var lastUserAttachments: List<ChatAttachment> = emptyList()
     private var lastKeepAliveKey: String? = null
+    private val savedAccountTaskStates = mutableMapOf<String, TaskAgentState>()
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -162,10 +165,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             val initialPrefs = resolveColdLaunchPreferences(rawPrefs)
             val savedSessions = chatHistoryRepository.loadSessions()
-            val savedCheckpoint = taskCheckpointStore.load()
             val initialAuthUser = PlaygroundWebBridge.normalizeAuthUserValue(initialPrefs.preferredGoogleAuthUser)
+            val savedCheckpoint = taskCheckpointStore.load(initialAuthUser)
+            val savedBrowser = taskCheckpointStore.loadBrowserSession(initialAuthUser)
             webViewController.preferredGoogleAuthUser = initialAuthUser
             taskPoolController.setPreferredGoogleAuthUser(initialAuthUser)
+            taskBrowserController.switchAccountSession(initialAuthUser)
+            if (savedBrowser != null) {
+                taskBrowserController.importPersistedSession(initialAuthUser, savedBrowser)
+            }
             val startUrl = PlaygroundWebBridge.applyGoogleAuthUser(
                 PlaygroundWebBridge.stripTemporaryChatParam(
                     StudioCatalog.sectionById(initialPrefs.startSectionId).url
@@ -180,26 +188,54 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
 
             _uiState.update {
-                val restoredTaskState = savedCheckpoint
-                    ?.takeIf { cp -> cp.goal.isNotBlank() && cp.isPaused }
-                    ?.copy(
-                        engineProfile = profile,
-                        commanderModelId = resolveCommanderModelId(profile),
-                        commanderThinking = initCmdThinking,
-                        executorModelId = resolveExecutorModelId(profile),
-                        executorThinking = initExecThinking,
-                        hasResumableCheckpoint = true,
-                        poolState = taskPoolController.poolState.value
-                    )
-                    ?: it.taskAgentState.copy(
-                        engineProfile = profile,
-                        commanderModelId = resolveCommanderModelId(profile),
-                        commanderThinking = initCmdThinking,
-                        executorModelId = resolveExecutorModelId(profile),
-                        executorThinking = initExecThinking,
-                        hasActiveBrowserSession = false,
-                        poolState = taskPoolController.poolState.value
-                    )
+                val restoredTaskState = when {
+                    savedCheckpoint != null && savedCheckpoint.goal.isNotBlank() && savedCheckpoint.isPaused -> {
+                        val resolvedUrl = if (savedCheckpoint.currentUrl.startsWith("http")) {
+                            savedCheckpoint.currentUrl
+                        } else {
+                            savedBrowser?.currentUrl?.takeIf { it.startsWith("http") }
+                                ?: savedCheckpoint.currentUrl
+                        }
+                        savedCheckpoint.copy(
+                            engineProfile = profile,
+                            commanderModelId = resolveCommanderModelId(profile),
+                            commanderThinking = initCmdThinking,
+                            executorModelId = resolveExecutorModelId(profile),
+                            executorThinking = initExecThinking,
+                            currentUrl = resolvedUrl,
+                            pageTitle = savedCheckpoint.pageTitle.ifBlank { savedBrowser?.pageTitle.orEmpty() },
+                            hasResumableCheckpoint = true,
+                            poolState = taskPoolController.poolState.value
+                        )
+                    }
+                    savedBrowser != null && (savedBrowser.hasActiveBrowserSession || savedBrowser.currentUrl.startsWith("http")) -> {
+                        it.taskAgentState.copy(
+                            engineProfile = profile,
+                            commanderModelId = resolveCommanderModelId(profile),
+                            commanderThinking = initCmdThinking,
+                            executorModelId = resolveExecutorModelId(profile),
+                            executorThinking = initExecThinking,
+                            currentUrl = savedBrowser.currentUrl,
+                            pageTitle = savedBrowser.pageTitle,
+                            hasActiveBrowserSession = savedBrowser.hasActiveBrowserSession || savedBrowser.currentUrl.startsWith("http"),
+                            poolState = taskPoolController.poolState.value
+                        )
+                    }
+                    else -> {
+                        it.taskAgentState.copy(
+                            engineProfile = profile,
+                            commanderModelId = resolveCommanderModelId(profile),
+                            commanderThinking = initCmdThinking,
+                            executorModelId = resolveExecutorModelId(profile),
+                            executorThinking = initExecThinking,
+                            hasActiveBrowserSession = false,
+                            poolState = taskPoolController.poolState.value
+                        )
+                    }
+                }
+                if (restoredTaskState.hasActiveBrowserSession || restoredTaskState.goal.isNotBlank() || restoredTaskState.currentUrl.startsWith("http")) {
+                    savedAccountTaskStates[initialAuthUser] = restoredTaskState.copy(isBrowserVisible = false)
+                }
                 it.copy(
                     preferences = initialPrefs,
                     activeWorkspaceMode = StudioWorkspaceMode.GEMINI_APP,
@@ -209,6 +245,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     currentUrl = startUrl,
                     pageTitle = StudioWorkspaceMode.GEMINI_APP.label,
                     taskAgentState = restoredTaskState,
+                    hasSavedAccountBrowserSession = hasSavedBrowserSessions(),
                     isInitialized = true
                 )
             }
@@ -1172,10 +1209,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         val newSig = buildMessagesSignature(newMessages) + "|" + primary.session.title + "|" + (canonicalKey ?: "")
+        val pendingImagesTotal = primary.pendingImagesByMessageId.values.sumOf { it.size }
 
         var resultSession: ChatSession? = null
         var shouldPersist = false
         var updatedSessionsToSave: List<ChatSession> = emptyList()
+        var needsImageHydration = false
 
         _uiState.update { state ->
             val existing = findMatchingSession(
@@ -1187,7 +1226,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val existingSig = buildMessagesSignature(existing.messages) +
                     "|" + existing.title +
                     "|" + (ChatHistoryImporter.canonicalSourceKey(existing.sourceUrl) ?: "")
-                val contentChanged = existingSig != newSig || (resolvedUrl != null && existing.sourceUrl == null)
+                val existingImagesTotal = existing.messages.sumOf { m -> m.attachments.count { it.isImage } }
+                val imagesMissing = pendingImagesTotal > 0 && existingImagesTotal < pendingImagesTotal
+                val contentChanged = existingSig != newSig ||
+                    (resolvedUrl != null && existing.sourceUrl == null) ||
+                    imagesMissing
+                needsImageHydration = pendingImagesTotal > 0 && (contentChanged || existingImagesTotal == 0)
+
                 val mergedTitle = if (
                     primary.session.title.isNotBlank() &&
                     !primary.session.title.equals("Импортированный чат", ignoreCase = true)
@@ -1196,9 +1241,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     existing.title
                 }
+                val mergedMessages = if (pendingImagesTotal == 0) {
+                    newMessages.mapIndexed { idx, nm ->
+                        val prev = existing.messages.getOrNull(idx)
+                        if (prev != null && prev.role == nm.role && prev.text == nm.text && prev.attachments.isNotEmpty()) {
+                            nm.copy(attachments = prev.attachments)
+                        } else nm
+                    }
+                } else {
+                    newMessages
+                }
                 val updatedExisting = existing.copy(
                     title = mergedTitle,
-                    messages = newMessages,
+                    messages = mergedMessages,
                     isBuildMode = existing.isBuildMode || primary.session.isBuildMode,
                     sourceUrl = resolvedUrl ?: existing.sourceUrl,
                     updatedAtMillis = if (contentChanged) System.currentTimeMillis() else existing.updatedAtMillis
@@ -1236,6 +1291,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val created = primary.session.copy(sourceUrl = resolvedUrl)
                 resultSession = created
                 shouldPersist = true
+                needsImageHydration = pendingImagesTotal > 0
                 val updatedList = (listOf(created) + state.chatSessions)
                     .sortedByDescending { it.updatedAtMillis }
                 updatedSessionsToSave = updatedList
@@ -1273,7 +1329,69 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+        val targetSessionId = resultSession?.id
+        if (needsImageHydration && targetSessionId != null && primary.pendingImagesByMessageId.isNotEmpty()) {
+            hydrateImportedImages(targetSessionId, primary.pendingImagesByMessageId)
+        }
         return resultSession
+    }
+
+    private fun hydrateImportedImages(
+        sessionId: String,
+        imagesByMessageId: Map<String, List<PlaygroundExtractedImage>>
+    ) {
+        if (imagesByMessageId.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val materializedByMsg = withContext(Dispatchers.IO) {
+                imagesByMessageId.mapValues { (_, list) ->
+                    list.mapIndexedNotNull { idx, img ->
+                        MediaAttachmentHelper.saveExtractedImageToDisk(
+                            context = app,
+                            fileNameHint = img.fileName.ifBlank { "crop_${idx + 1}.png" },
+                            mimeType = img.mimeType,
+                            dataUrlOrBase64 = img.dataUrl,
+                            remoteUrl = img.remoteUrl
+                        )
+                    }
+                }.filterValues { it.isNotEmpty() }
+            }
+            if (materializedByMsg.isEmpty()) return@launch
+
+            var sessionsToSave: List<ChatSession> = emptyList()
+            _uiState.update { state ->
+                var anySessionChanged = false
+                val updatedSessions = state.chatSessions.map { session ->
+                    if (session.id != sessionId) return@map session
+                    var msgChanged = false
+                    val updatedMsgs = session.messages.map { msg ->
+                        val metas = materializedByMsg[msg.id]
+                        if (metas != null && metas != msg.attachments) {
+                            msgChanged = true
+                            msg.copy(attachments = metas)
+                        } else msg
+                    }
+                    if (msgChanged) {
+                        anySessionChanged = true
+                        session.copy(messages = updatedMsgs)
+                    } else session
+                }
+                if (!anySessionChanged) return@update state
+                sessionsToSave = updatedSessions
+                val activeUpdated = updatedSessions.firstOrNull { it.id == state.activeChatId }
+                if (activeUpdated != null) {
+                    state.copy(
+                        chatSessions = updatedSessions,
+                        chatMessages = activeUpdated.messages
+                    )
+                } else {
+                    state.copy(chatSessions = updatedSessions)
+                }
+            }
+            if (sessionsToSave.isNotEmpty()) {
+                chatHistoryRepository.saveSessions(sessionsToSave)
+            }
+        }
     }
 
     private fun findMatchingSession(
@@ -1300,7 +1418,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun buildMessagesSignature(messages: List<ChatMessage>): String =
-        messages.joinToString("\u0001") { "${it.role.name}:${it.text.trim()}" }
+        messages.joinToString("\u0001") { "${it.role.name}:${it.thinkingText.trim()}:${it.text.trim()}" }
 
     fun stopStreaming() {
         activeStreamJob?.cancel()
@@ -1496,11 +1614,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissTaskCard() {
+        val accountKey = currentAccountKey()
         _uiState.update { state ->
             val current = state.taskAgentState
             if (current.isRunning || current.needsUserAttention) state
-            else state.copy(
-                taskAgentState = current.copy(
+            else {
+                val nextTask = current.copy(
                     phase = TaskAgentPhase.IDLE,
                     isCardMinimized = false,
                     hasResumableCheckpoint = false,
@@ -1509,19 +1628,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     timerTotalSeconds = null,
                     timerLabel = null
                 )
-            )
+                if (nextTask.hasActiveBrowserSession || nextTask.currentUrl.startsWith("http")) {
+                    savedAccountTaskStates[accountKey] = nextTask.copy(isBrowserVisible = false)
+                } else {
+                    savedAccountTaskStates.remove(accountKey)
+                }
+                state.copy(
+                    taskAgentState = nextTask,
+                    hasSavedAccountBrowserSession = hasSavedBrowserSessions()
+                )
+            }
         }
-        clearTaskCheckpoint()
+        clearTaskCheckpoint(accountKey)
     }
 
     fun openTaskBrowser() {
         taskBrowserController.resumeDirectRouteIfNeeded()
+        val accountKey = currentAccountKey()
         _uiState.update { state ->
+            val nextTask = state.taskAgentState.copy(
+                hasActiveBrowserSession = true,
+                isBrowserVisible = true
+            )
+            savedAccountTaskStates[accountKey] = nextTask.copy(isBrowserVisible = false)
             state.copy(
-                taskAgentState = state.taskAgentState.copy(
-                    hasActiveBrowserSession = true,
-                    isBrowserVisible = true
-                )
+                taskAgentState = nextTask,
+                hasSavedAccountBrowserSession = true
             )
         }
     }
@@ -1531,21 +1663,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!_uiState.value.taskAgentState.isRunning) {
             taskBrowserController.restoreDefaultVpnRoute()
         }
+        val accountKey = currentAccountKey()
+        var closedTask: TaskAgentState? = null
         _uiState.update { state ->
+            val nextTask = state.taskAgentState.copy(isBrowserVisible = false)
+            closedTask = nextTask
+            if (nextTask.hasActiveBrowserSession || nextTask.currentUrl.startsWith("http") || nextTask.goal.isNotBlank()) {
+                savedAccountTaskStates[accountKey] = nextTask
+            }
             state.copy(
-                taskAgentState = state.taskAgentState.copy(isBrowserVisible = false)
+                taskAgentState = nextTask,
+                hasSavedAccountBrowserSession = hasSavedBrowserSessions()
             )
         }
+        closedTask?.let { persistAccountBrowserSession(accountKey, it) }
     }
 
     fun onTaskBrowserUrlOrTitleChanged(url: String, title: String) {
+        val accountKey = currentAccountKey()
         _uiState.update { state ->
             val current = state.taskAgentState
+            val nextUrl = url.ifBlank { current.currentUrl }
+            val nextTitle = title.ifBlank { current.pageTitle }
+            val nextTask = current.copy(
+                currentUrl = nextUrl,
+                pageTitle = nextTitle,
+                hasActiveBrowserSession = current.hasActiveBrowserSession || nextUrl.startsWith("http")
+            )
+            if (nextTask.hasActiveBrowserSession || nextTask.currentUrl.startsWith("http")) {
+                savedAccountTaskStates[accountKey] = nextTask.copy(isBrowserVisible = false)
+            }
             state.copy(
-                taskAgentState = current.copy(
-                    currentUrl = url.ifBlank { current.currentUrl },
-                    pageTitle = title.ifBlank { current.pageTitle }
-                )
+                taskAgentState = nextTask,
+                hasSavedAccountBrowserSession = hasSavedBrowserSessions()
             )
         }
     }
@@ -1748,6 +1898,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             taskPoolController.stopAllGeneration()
         }
+        val accountKey = currentAccountKey()
+        var stoppedTask: TaskAgentState? = null
         _uiState.update { state ->
             val currentTask = state.taskAgentState
             val updatedMsgs = state.chatMessages.map { msg ->
@@ -1760,25 +1912,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     msg
                 }
             }
+            val nextTask = currentTask.copy(
+                phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
+                isBrowserVisible = false,
+                hasResumableCheckpoint = false,
+                pauseReason = null,
+                liveActivityText = "",
+                rateLimitCooldownSeconds = null,
+                pendingConfirmation = null,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null
+            )
+            stoppedTask = nextTask
+            if (nextTask.hasActiveBrowserSession || nextTask.currentUrl.startsWith("http")) {
+                savedAccountTaskStates[accountKey] = nextTask
+            } else {
+                savedAccountTaskStates.remove(accountKey)
+            }
             state.copy(
                 chatMessages = updatedMsgs,
                 isStreaming = false,
                 statusNotice = null,
-                taskAgentState = currentTask.copy(
-                    phase = if (currentTask.stepCount > 0) TaskAgentPhase.COMPLETED else TaskAgentPhase.IDLE,
-                    isBrowserVisible = false,
-                    hasResumableCheckpoint = false,
-                    pauseReason = null,
-                    liveActivityText = "",
-                    rateLimitCooldownSeconds = null,
-                    pendingConfirmation = null,
-                    timerRemainingSeconds = null,
-                    timerTotalSeconds = null,
-                    timerLabel = null
-                )
+                taskAgentState = nextTask,
+                hasSavedAccountBrowserSession = hasSavedBrowserSessions()
             )
         }
-        clearTaskCheckpoint()
+        clearTaskCheckpoint(accountKey)
+        stoppedTask?.let { persistAccountBrowserSession(accountKey, it) }
         syncBackgroundKeepAliveService()
         persistActiveSession()
     }
@@ -1889,8 +2050,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val onTaskStatusNotice: (String?) -> Unit = { notice ->
             _uiState.update { it.copy(statusNotice = notice) }
         }
+        val taskAccountKey = currentAccountKey()
         val onTaskCompleted: (String, TaskAgentState) -> Unit = { finalAnswer, finalState ->
             taskBrowserController.restoreDefaultVpnRoute()
+            val completedTask = finalState.copy(
+                isBrowserVisible = false,
+                isCardMinimized = true,
+                hasResumableCheckpoint = false,
+                pendingConfirmation = null,
+                rateLimitCooldownSeconds = null,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null
+            )
             _uiState.update { state ->
                 val updated = state.chatMessages.map { msg ->
                     if (msg.id == targetMessageId) {
@@ -1899,28 +2071,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         msg
                     }
                 }
+                if (completedTask.hasActiveBrowserSession || completedTask.currentUrl.startsWith("http")) {
+                    savedAccountTaskStates[taskAccountKey] = completedTask
+                }
                 state.copy(
                     chatMessages = updated,
                     isStreaming = false,
                     statusNotice = null,
-                    taskAgentState = finalState.copy(
-                        isBrowserVisible = false,
-                        isCardMinimized = true,
-                        hasResumableCheckpoint = false,
-                        pendingConfirmation = null,
-                        rateLimitCooldownSeconds = null,
-                        timerRemainingSeconds = null,
-                        timerTotalSeconds = null,
-                        timerLabel = null
-                    )
+                    taskAgentState = completedTask,
+                    hasSavedAccountBrowserSession = hasSavedBrowserSessions()
                 )
             }
-            clearTaskCheckpoint()
+            clearTaskCheckpoint(taskAccountKey)
+            persistAccountBrowserSession(taskAccountKey, completedTask)
             syncBackgroundKeepAliveService()
             persistActiveSession()
         }
         val onTaskError: (String, TaskAgentState) -> Unit = { errMsg, finalState ->
             taskBrowserController.restoreDefaultVpnRoute()
+            val erroredTask = finalState.copy(
+                hasResumableCheckpoint = false,
+                rateLimitCooldownSeconds = null,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null
+            )
             _uiState.update { state ->
                 val updated = state.chatMessages.map { msg ->
                     if (msg.id == targetMessageId) {
@@ -1933,26 +2108,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         msg
                     }
                 }
+                if (erroredTask.hasActiveBrowserSession || erroredTask.currentUrl.startsWith("http")) {
+                    savedAccountTaskStates[taskAccountKey] = erroredTask.copy(isBrowserVisible = false)
+                }
                 state.copy(
                     chatMessages = updated,
                     isStreaming = false,
                     statusNotice = null,
-                    taskAgentState = finalState.copy(
-                        hasResumableCheckpoint = false,
-                        rateLimitCooldownSeconds = null,
-                        timerRemainingSeconds = null,
-                        timerTotalSeconds = null,
-                        timerLabel = null
-                    )
+                    taskAgentState = erroredTask,
+                    hasSavedAccountBrowserSession = hasSavedBrowserSessions()
                 )
             }
-            clearTaskCheckpoint()
+            clearTaskCheckpoint(taskAccountKey)
+            persistAccountBrowserSession(taskAccountKey, erroredTask)
             syncBackgroundKeepAliveService()
             persistActiveSession()
         }
 
         val onCheckpoint: (TaskAgentState) -> Unit = { checkpointState ->
-            saveTaskCheckpoint(checkpointState)
+            saveTaskCheckpoint(checkpointState, taskAccountKey)
         }
 
         activeTaskJob = viewModelScope.launch {
@@ -1991,15 +2165,55 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun saveTaskCheckpoint(state: TaskAgentState) {
+    private fun currentAccountKey(): String =
+        TaskBrowserController.normalizeAccountKey(_uiState.value.preferences.preferredGoogleAuthUser)
+
+    private fun hasSavedBrowserSessions(): Boolean =
+        savedAccountTaskStates.values.any {
+            it.hasActiveBrowserSession || it.currentUrl.startsWith("http") || it.goal.isNotBlank()
+        } || taskBrowserController.hasAnyAccountSessions()
+
+    private fun persistAccountBrowserSession(accountKey: String, taskState: TaskAgentState) {
+        val norm = TaskBrowserController.normalizeAccountKey(accountKey)
+        val persisted = taskBrowserController.exportPersistedSession(
+            accountKey = norm,
+            hasActiveBrowserSession = taskState.hasActiveBrowserSession,
+            fallbackUrl = taskState.currentUrl,
+            fallbackTitle = taskState.pageTitle
+        )
         viewModelScope.launch {
-            taskCheckpointStore.save(state)
+            if (persisted.hasActiveBrowserSession || persisted.currentUrl.startsWith("http")) {
+                taskCheckpointStore.saveBrowserSession(persisted, norm)
+            } else {
+                taskCheckpointStore.clearBrowserSession(norm)
+            }
         }
     }
 
-    private fun clearTaskCheckpoint() {
+    private fun saveTaskCheckpoint(
+        state: TaskAgentState,
+        accountKey: String = currentAccountKey()
+    ) {
+        val norm = TaskBrowserController.normalizeAccountKey(accountKey)
+        savedAccountTaskStates[norm] = state.copy(isBrowserVisible = false)
+        val persistedBrowser = taskBrowserController.exportPersistedSession(
+            accountKey = norm,
+            hasActiveBrowserSession = state.hasActiveBrowserSession,
+            fallbackUrl = state.currentUrl,
+            fallbackTitle = state.pageTitle
+        )
         viewModelScope.launch {
-            taskCheckpointStore.clear()
+            taskCheckpointStore.save(state, norm)
+            if (persistedBrowser.hasActiveBrowserSession || persistedBrowser.currentUrl.startsWith("http")) {
+                taskCheckpointStore.saveBrowserSession(persistedBrowser, norm)
+            }
+        }
+    }
+
+    private fun clearTaskCheckpoint(accountKey: String = currentAccountKey()) {
+        val norm = TaskBrowserController.normalizeAccountKey(accountKey)
+        viewModelScope.launch {
+            taskCheckpointStore.clear(norm)
         }
     }
 
@@ -2392,7 +2606,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     // 5. Stream thoughts + answer live from Playground DOM
                     var lastThought = ""
                     var lastAnswer = ""
+                    var lastImageCount = 0
                     var idleTicks = 0
+                    val savedOutputImagesCache = LinkedHashMap<String, ChatAttachmentMeta>()
                     val streamDeadline = System.currentTimeMillis() + 180_000L
                     var shouldRetryInternalError = false
                     var shouldRetryRateLimit = false
@@ -2428,17 +2644,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             break
                         }
 
+                        val materializedImages: List<ChatAttachmentMeta> = if (snap.outputImages.isNotEmpty()) {
+                            withContext(Dispatchers.IO) {
+                                snap.outputImages.mapIndexedNotNull { idx, img ->
+                                    val cacheKey = img.dataUrl.ifBlank { img.remoteUrl }
+                                    savedOutputImagesCache[cacheKey] ?: MediaAttachmentHelper.saveExtractedImageToDisk(
+                                        context = app,
+                                        fileNameHint = img.fileName.ifBlank { "crop_${idx + 1}.png" },
+                                        mimeType = img.mimeType,
+                                        dataUrlOrBase64 = img.dataUrl,
+                                        remoteUrl = img.remoteUrl
+                                    )?.also { saved ->
+                                        if (cacheKey.isNotBlank()) savedOutputImagesCache[cacheKey] = saved
+                                    }
+                                }
+                            }
+                        } else {
+                            emptyList()
+                        }
+
                         val thoughtChanged = snap.thoughtText != lastThought
                         val answerChanged = snap.answerText != lastAnswer
-                        if (thoughtChanged || answerChanged || snap.sources.isNotEmpty() || snap.searchQueries.isNotEmpty()) {
+                        val imagesChanged = materializedImages.size != lastImageCount
+                        if (thoughtChanged || answerChanged || imagesChanged || snap.sources.isNotEmpty() || snap.searchQueries.isNotEmpty()) {
                             lastThought = snap.thoughtText
                             lastAnswer = snap.answerText
+                            lastImageCount = materializedImages.size
                             _uiState.update { current ->
                                 val updated = current.chatMessages.map { msg ->
                                     if (msg.id == modelPlaceholderId) {
                                         msg.copy(
                                             thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
                                             text = if (snap.answerText.isNotBlank()) snap.answerText else msg.text,
+                                            attachments = if (materializedImages.isNotEmpty()) materializedImages else msg.attachments,
                                             searchQueries = if (snap.searchQueries.isNotEmpty()) {
                                                 (msg.searchQueries + snap.searchQueries).distinct()
                                             } else msg.searchQueries,
@@ -2454,8 +2692,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         }
 
-                        val readyToFinish = !snap.isGenerating && (snap.answerText.isNotBlank() || snap.errorText != null)
-                        if (readyToFinish && !thoughtChanged && !answerChanged) {
+                        val readyToFinish = !snap.isGenerating &&
+                            (snap.answerText.isNotBlank() || materializedImages.isNotEmpty() || snap.errorText != null)
+                        if (readyToFinish && !thoughtChanged && !answerChanged && !imagesChanged) {
                             idleTicks++
                         } else {
                             idleTicks = 0
@@ -2469,13 +2708,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 break
                             }
                             val finalAnswer = snap.answerText.ifBlank { snap.errorText.orEmpty() }
-                            val finalIsError = snap.answerText.isBlank() && !snap.errorText.isNullOrBlank()
+                            val finalIsError = snap.answerText.isBlank() &&
+                                materializedImages.isEmpty() &&
+                                !snap.errorText.isNullOrBlank()
                             _uiState.update { current ->
                                 val updated = current.chatMessages.map { msg ->
                                     if (msg.id == modelPlaceholderId) {
                                         msg.copy(
                                             thinkingText = if (snap.thoughtText.isNotBlank()) snap.thoughtText else msg.thinkingText,
                                             text = finalAnswer,
+                                            attachments = if (materializedImages.isNotEmpty()) materializedImages else msg.attachments,
                                             searchQueries = if (snap.searchQueries.isNotEmpty()) {
                                                 (msg.searchQueries + snap.searchQueries).distinct()
                                             } else msg.searchQueries,
@@ -2692,6 +2934,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     }
                                 }
                                 current.copy(chatMessages = updated, statusNotice = null)
+                            }
+                        }
+                        is GeminiStreamEvent.ImageDelta -> {
+                            val existingImgCount = _uiState.value.chatMessages
+                                .firstOrNull { it.id == modelPlaceholderId }
+                                ?.attachments?.count { it.isImage } ?: 0
+                            val savedMeta = withContext(Dispatchers.IO) {
+                                MediaAttachmentHelper.saveExtractedImageToDisk(
+                                    context = app,
+                                    fileNameHint = "output_${existingImgCount + 1}.png",
+                                    mimeType = event.mimeType,
+                                    dataUrlOrBase64 = event.base64Data
+                                )
+                            }
+                            if (savedMeta != null) {
+                                _uiState.update { current ->
+                                    val updated = current.chatMessages.map { msg ->
+                                        if (msg.id == modelPlaceholderId) {
+                                            val imgIdx = msg.attachments.count { it.isImage }
+                                            val marker = "\n\n![crop](studio-image://$imgIdx)\n\n"
+                                            msg.copy(
+                                                attachments = msg.attachments + savedMeta,
+                                                thinkingText = if (event.isThought) msg.thinkingText + marker else msg.thinkingText,
+                                                text = if (!event.isThought) msg.text + marker else msg.text
+                                            )
+                                        } else {
+                                            msg
+                                        }
+                                    }
+                                    current.copy(chatMessages = updated, statusNotice = null)
+                                }
                             }
                         }
                         is GeminiStreamEvent.StatusNotice -> {
@@ -3178,9 +3451,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         taskPoolController.setPreferredGoogleAuthUser(normalized)
         if (normalized == current) return
 
-        _uiState.update {
-            it.copy(preferences = it.preferences.copy(preferredGoogleAuthUser = normalized))
-        }
+        switchAccountBrowserSession(previousAuthUser = current, nextAuthUser = normalized)
         viewModelScope.launch {
             settingsRepository.setPreferredGoogleAuthUser(normalized)
             val stateSnap = _uiState.value
@@ -3191,6 +3462,224 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     profile = stateSnap.preferences.taskEngineProfile,
                     authUser = normalized
                 )
+            }
+        }
+    }
+
+    private fun switchAccountBrowserSession(previousAuthUser: String, nextAuthUser: String) {
+        val prevKey = TaskBrowserController.normalizeAccountKey(previousAuthUser)
+        val nextKey = TaskBrowserController.normalizeAccountKey(nextAuthUser)
+        val snapshot = _uiState.value
+        val prevTask = snapshot.taskAgentState
+        val wasTaskActive = activeTaskJob?.isActive == true || prevTask.isRunning
+        if (wasTaskActive) {
+            activeTaskJob?.cancel()
+            activeTaskJob = null
+            taskBrowserController.stopLoading()
+            viewModelScope.launch {
+                taskPoolController.stopAllGeneration()
+            }
+        }
+
+        val prevToSave = if (wasTaskActive) {
+            val updatedStages = prevTask.planStages.map { st ->
+                if (st.status == com.example.model.TaskPlanStageStatus.ACTIVE) {
+                    st.copy(status = com.example.model.TaskPlanStageStatus.PAUSED)
+                } else {
+                    st
+                }
+            }
+            val nextLogs = prevTask.stepLogs + TaskStepLog(
+                stepNumber = prevTask.stepCount,
+                actor = "Вы",
+                summary = "Пауза при смене аккаунта — сессия браузера сохранена",
+                url = prevTask.currentUrl,
+                isPauseOrError = true
+            )
+            prevTask.copy(
+                phase = TaskAgentPhase.PAUSED_BY_USER,
+                planStages = updatedStages,
+                isBrowserVisible = false,
+                hasActiveBrowserSession = true,
+                hasResumableCheckpoint = true,
+                pauseReason = "Пауза при смене аккаунта — вернитесь на этот аккаунт и нажмите «Продолжить».",
+                liveActivityText = "Сессия сохранена для аккаунта",
+                rateLimitCooldownSeconds = null,
+                timerRemainingSeconds = null,
+                timerTotalSeconds = null,
+                timerLabel = null,
+                stepLogs = nextLogs
+            )
+        } else {
+            prevTask.copy(isBrowserVisible = false)
+        }
+
+        val prevHasSession = prevToSave.hasActiveBrowserSession ||
+            prevToSave.goal.isNotBlank() ||
+            prevToSave.currentUrl.startsWith("http") ||
+            taskBrowserController.hasAccountSession(prevKey)
+        if (prevHasSession) {
+            savedAccountTaskStates[prevKey] = prevToSave
+        } else {
+            savedAccountTaskStates.remove(prevKey)
+        }
+
+        val restoredBrowser = taskBrowserController.switchAccountSession(nextKey)
+        val exportedPrevBrowser = taskBrowserController.exportPersistedSession(
+            accountKey = prevKey,
+            hasActiveBrowserSession = prevToSave.hasActiveBrowserSession,
+            fallbackUrl = prevToSave.currentUrl,
+            fallbackTitle = prevToSave.pageTitle
+        )
+        if (!prevToSave.currentUrl.startsWith("http") && exportedPrevBrowser.currentUrl.startsWith("http")) {
+            savedAccountTaskStates[prevKey] = prevToSave.copy(
+                currentUrl = exportedPrevBrowser.currentUrl,
+                pageTitle = prevToSave.pageTitle.ifBlank { exportedPrevBrowser.pageTitle },
+                hasActiveBrowserSession = true
+            )
+        }
+
+        val cachedNext = savedAccountTaskStates[nextKey]
+        val prefs = snapshot.preferences
+        val profile = prefs.taskEngineProfile
+        val (cmdThinking, execThinking) = resolveTaskThinkingLevels(
+            requested = prefs.thinkingLevel,
+            usePlayground = prefs.usePlaygroundBridge,
+            profile = profile
+        )
+        val poolState = taskPoolController.poolState.value
+        val nextTaskState = if (cachedNext != null) {
+            val resolvedUrl = if (cachedNext.currentUrl.startsWith("http")) {
+                cachedNext.currentUrl
+            } else {
+                restoredBrowser.currentUrl
+            }
+            cachedNext.copy(
+                engineProfile = profile,
+                commanderModelId = resolveCommanderModelId(profile),
+                commanderThinking = cmdThinking,
+                executorModelId = resolveExecutorModelId(profile),
+                executorThinking = execThinking,
+                currentUrl = resolvedUrl,
+                pageTitle = cachedNext.pageTitle.ifBlank { restoredBrowser.pageTitle },
+                hasActiveBrowserSession = cachedNext.hasActiveBrowserSession ||
+                    restoredBrowser.hasActiveBrowserSession ||
+                    prefs.taskModeEnabled,
+                isBrowserVisible = false,
+                poolState = poolState
+            )
+        } else {
+            TaskAgentState(
+                engineProfile = profile,
+                commanderModelId = resolveCommanderModelId(profile),
+                commanderThinking = cmdThinking,
+                executorModelId = resolveExecutorModelId(profile),
+                executorThinking = execThinking,
+                currentUrl = restoredBrowser.currentUrl,
+                pageTitle = restoredBrowser.pageTitle,
+                hasActiveBrowserSession = restoredBrowser.hasActiveBrowserSession || prefs.taskModeEnabled,
+                isBrowserVisible = false,
+                poolState = poolState
+            )
+        }
+
+        _uiState.update { state ->
+            val updatedMsgs = if (wasTaskActive) {
+                state.chatMessages.map { msg ->
+                    if (msg.isStreaming || msg.id == prevTask.targetMessageId) {
+                        msg.copy(
+                            text = msg.text.ifBlank {
+                                "Сессия поставлена на паузу при смене аккаунта."
+                            },
+                            isStreaming = false
+                        )
+                    } else {
+                        msg
+                    }
+                }
+            } else {
+                state.chatMessages
+            }
+            state.copy(
+                preferences = state.preferences.copy(preferredGoogleAuthUser = nextKey),
+                chatMessages = updatedMsgs,
+                isStreaming = if (wasTaskActive) false else state.isStreaming,
+                statusNotice = if (wasTaskActive) null else state.statusNotice,
+                taskAgentState = nextTaskState,
+                hasSavedAccountBrowserSession = hasSavedBrowserSessions()
+            )
+        }
+        syncBackgroundKeepAliveService()
+
+        viewModelScope.launch {
+            if (prevHasSession) {
+                taskCheckpointStore.save(prevToSave, prevKey)
+                if (exportedPrevBrowser.hasActiveBrowserSession || exportedPrevBrowser.currentUrl.startsWith("http")) {
+                    taskCheckpointStore.saveBrowserSession(exportedPrevBrowser, prevKey)
+                }
+            } else {
+                taskCheckpointStore.clear(prevKey)
+                taskCheckpointStore.clearBrowserSession(prevKey)
+            }
+
+            if (cachedNext == null) {
+                val diskCheckpoint = taskCheckpointStore.load(nextKey)
+                val diskBrowser = taskCheckpointStore.loadBrowserSession(nextKey)
+                if (diskBrowser != null) {
+                    taskBrowserController.importPersistedSession(nextKey, diskBrowser)
+                }
+                if (currentAccountKey() == nextKey && (diskCheckpoint != null || diskBrowser != null)) {
+                    val curTask = _uiState.value.taskAgentState
+                    if (curTask.phase == TaskAgentPhase.IDLE &&
+                        curTask.goal.isBlank() &&
+                        !curTask.currentUrl.startsWith("http")
+                    ) {
+                        val restoredFromDisk = when {
+                            diskCheckpoint != null && diskCheckpoint.goal.isNotBlank() && diskCheckpoint.isPaused -> {
+                                val resolvedUrl = if (diskCheckpoint.currentUrl.startsWith("http")) {
+                                    diskCheckpoint.currentUrl
+                                } else {
+                                    diskBrowser?.currentUrl ?: diskCheckpoint.currentUrl
+                                }
+                                diskCheckpoint.copy(
+                                    engineProfile = curTask.engineProfile,
+                                    commanderModelId = curTask.commanderModelId,
+                                    commanderThinking = curTask.commanderThinking,
+                                    executorModelId = curTask.executorModelId,
+                                    executorThinking = curTask.executorThinking,
+                                    currentUrl = resolvedUrl,
+                                    pageTitle = diskCheckpoint.pageTitle.ifBlank { diskBrowser?.pageTitle.orEmpty() },
+                                    hasActiveBrowserSession = true,
+                                    isBrowserVisible = false,
+                                    hasResumableCheckpoint = true,
+                                    poolState = taskPoolController.poolState.value
+                                )
+                            }
+                            diskBrowser != null && (diskBrowser.hasActiveBrowserSession || diskBrowser.currentUrl.startsWith("http")) -> {
+                                curTask.copy(
+                                    currentUrl = diskBrowser.currentUrl,
+                                    pageTitle = diskBrowser.pageTitle,
+                                    hasActiveBrowserSession = true,
+                                    isBrowserVisible = false
+                                )
+                            }
+                            else -> null
+                        }
+                        if (restoredFromDisk != null) {
+                            savedAccountTaskStates[nextKey] = restoredFromDisk
+                            _uiState.update { st ->
+                                if (currentAccountKey() == nextKey) {
+                                    st.copy(
+                                        taskAgentState = restoredFromDisk,
+                                        hasSavedAccountBrowserSession = true
+                                    )
+                                } else {
+                                    st
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

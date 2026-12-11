@@ -79,4 +79,20 @@ class TaskLogicUnitTest {
         )
         assertTrue(TaskBrowserController.computeDomDiff(sameUrlUpdated, navigated).isFullSnapshot)
     }
+
+    @Test
+    fun `cookie isolation protects google youtube and arena while extracting third-party origins`() {
+        assertTrue(TaskBrowserController.isProtectedSharedAuthHost("accounts.google.com"))
+        assertTrue(TaskBrowserController.isProtectedSharedAuthHost("aistudio.google.com"))
+        assertTrue(TaskBrowserController.isProtectedSharedAuthHost("www.youtube.com"))
+        assertTrue(TaskBrowserController.isProtectedSharedAuthHost("arena.ai"))
+        assertFalse(TaskBrowserController.isProtectedSharedAuthHost("school.mos.ru"))
+        assertFalse(TaskBrowserController.isProtectedSharedAuthHost("shop.example.org"))
+
+        assertTrue(TaskBrowserController.extractCookieOrigins("https://aistudio.google.com/prompts/new_chat").isEmpty())
+        assertTrue(TaskBrowserController.extractCookieOrigins("https://arena.ai/?mode=direct").isEmpty())
+
+        val thirdPartyOrigins = TaskBrowserController.extractCookieOrigins("https://sub.school.mos.ru/diary")
+        assertTrue(thirdPartyOrigins.contains("https://sub.school.mos.ru/"))
+    }
 }

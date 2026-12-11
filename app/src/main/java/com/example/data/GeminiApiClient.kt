@@ -43,6 +43,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 sealed class GeminiStreamEvent {
     data class Delta(val text: String) : GeminiStreamEvent()
     data class ThoughtDelta(val text: String) : GeminiStreamEvent()
+    data class ImageDelta(
+        val mimeType: String,
+        val base64Data: String,
+        val isThought: Boolean = false
+    ) : GeminiStreamEvent()
     data class StatusNotice(val message: String) : GeminiStreamEvent()
     data class GroundingUpdate(
         val queries: List<String>,
@@ -63,11 +68,18 @@ data class UploadedGeminiFile(
     val isVideo: Boolean
 )
 
+data class ExtractedInlineImage(
+    val mimeType: String,
+    val base64Data: String,
+    val isThought: Boolean = false
+)
+
 data class ParsedSseChunk(
     val textDelta: String? = null,
     val thoughtDelta: String? = null,
     val searchQueries: List<String> = emptyList(),
-    val groundingSources: List<GroundingSource> = emptyList()
+    val groundingSources: List<GroundingSource> = emptyList(),
+    val inlineImages: List<ExtractedInlineImage> = emptyList()
 )
 
 data class GeminiHttpResult(
@@ -314,6 +326,16 @@ object GeminiApiClient {
                         if (!parsed.textDelta.isNullOrEmpty()) {
                             receivedAnyOutput = true
                             emit(GeminiStreamEvent.Delta(parsed.textDelta))
+                        }
+                        parsed.inlineImages.forEach { img ->
+                            receivedAnyOutput = true
+                            emit(
+                                GeminiStreamEvent.ImageDelta(
+                                    mimeType = img.mimeType,
+                                    base64Data = img.base64Data,
+                                    isThought = img.isThought
+                                )
+                            )
                         }
                         if (parsed.searchQueries.isNotEmpty() || parsed.groundingSources.isNotEmpty()) {
                             accumulatedQueries.addAll(parsed.searchQueries)
@@ -947,6 +969,7 @@ object GeminiApiClient {
 
             val textSb = StringBuilder()
             val thoughtSb = StringBuilder()
+            val images = mutableListOf<ExtractedInlineImage>()
 
             if (parts != null) {
                 for (i in 0 until parts.length()) {
@@ -987,6 +1010,19 @@ object GeminiApiClient {
                             textSb.append("\n> **$outcomeLabel:**\n```text\n").append(output).append("\n```\n")
                         } else {
                             textSb.append("\n> **$outcomeLabel**\n")
+                        }
+                    }
+
+                    val inlineObj = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                    if (inlineObj != null) {
+                        val mime = inlineObj.optString("mimeType").ifBlank { inlineObj.optString("mime_type") }.trim()
+                        val b64 = inlineObj.optString("data").trim()
+                        if (mime.startsWith("image/", ignoreCase = true) && b64.isNotEmpty()) {
+                            images += ExtractedInlineImage(
+                                mimeType = mime,
+                                base64Data = b64,
+                                isThought = isThought
+                            )
                         }
                     }
                 }
@@ -1037,14 +1073,15 @@ object GeminiApiClient {
 
             val textOut = textSb.toString().takeIf { it.isNotEmpty() }
             val thoughtOut = thoughtSb.toString().takeIf { it.isNotEmpty() }
-            if (textOut == null && thoughtOut == null && queries.isEmpty() && sources.isEmpty()) {
+            if (textOut == null && thoughtOut == null && queries.isEmpty() && sources.isEmpty() && images.isEmpty()) {
                 null
             } else {
                 ParsedSseChunk(
                     textDelta = textOut,
                     thoughtDelta = thoughtOut,
                     searchQueries = queries,
-                    groundingSources = sources
+                    groundingSources = sources,
+                    inlineImages = images
                 )
             }
         }.getOrNull()
@@ -1247,7 +1284,9 @@ object GeminiApiClient {
                 is GeminiStreamEvent.ThoughtDelta -> thoughtSb.append(event.text)
                 is GeminiStreamEvent.StatusNotice -> onRetryNotice?.invoke(event.message)
                 is GeminiStreamEvent.Error -> errorMsg = event.message
-                is GeminiStreamEvent.GroundingUpdate, GeminiStreamEvent.Completed -> Unit
+                is GeminiStreamEvent.ImageDelta,
+                is GeminiStreamEvent.GroundingUpdate,
+                GeminiStreamEvent.Completed -> Unit
             }
         }
 
@@ -1301,6 +1340,7 @@ object GeminiApiClient {
                 is GeminiStreamEvent.Delta -> textSb.append(event.text)
                 is GeminiStreamEvent.ThoughtDelta -> thoughtSb.append(event.text)
                 is GeminiStreamEvent.Error -> errorMsg = event.message
+                is GeminiStreamEvent.ImageDelta,
                 is GeminiStreamEvent.StatusNotice,
                 is GeminiStreamEvent.GroundingUpdate,
                 GeminiStreamEvent.Completed -> Unit

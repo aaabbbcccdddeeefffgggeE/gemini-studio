@@ -248,8 +248,9 @@ fun StudioApp(
                     )
                 }
 
-                // Dedicated Task Browser WebView (kept off-layer when hidden so viewport & cookies persist)
+                // Dedicated Task Browser WebView (kept off-layer when hidden so viewport & cookies persist per account)
                 if (uiState.taskAgentState.hasActiveBrowserSession ||
+                    uiState.hasSavedAccountBrowserSession ||
                     (uiState.preferences.showTaskModeExperimental && uiState.preferences.taskModeEnabled)
                 ) {
                     TaskBrowserOverlayHost(
@@ -264,7 +265,8 @@ fun StudioApp(
                         onStopAgent = viewModel::stopTaskAgent,
                         onCloseOverlay = viewModel::closeTaskBrowser,
                         onShowMessage = ::showMessage,
-                        keepAliveInBackground = keepAliveInBackground || uiState.taskAgentState.hasActiveBrowserSession
+                        keepAliveInBackground = keepAliveInBackground || uiState.taskAgentState.hasActiveBrowserSession,
+                        activeAccountKey = uiState.preferences.preferredGoogleAuthUser
                     )
                 }
 
