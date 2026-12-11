@@ -2673,9 +2673,14 @@ ${snapshot.visibleText.take(2400)}
                         humanPauseReason = "Arena AI запросила проверку Cloudflare. Откройте вкладку «Arena AI», подтвердите проверку и нажмите «Продолжить»."
                     )
                 }
-                if (sendRes.status == "WRONG_MODEL_SELECTED" && arenaBattleRecoveryRetries < 4) {
+                if (sendRes.status in setOf("WRONG_MODEL_SELECTED", "BATTLE_MODE_STUCK") && arenaBattleRecoveryRetries < 4) {
                     arenaBattleRecoveryRetries++
-                    onStatusNotice("Сбрасываю Arena MAX и выбираю claude-haiku-5.5-high…")
+                    val recoveryMsg = if (sendRes.status == "BATTLE_MODE_STUCK") {
+                        "Arena AI переключилась в Battle — возвращаю Direct Chat с claude-haiku-5.5-high…"
+                    } else {
+                        "Сбрасываю Arena MAX и выбираю claude-haiku-5.5-high…"
+                    }
+                    onStatusNotice(recoveryMsg)
                     ArenaWebBridge.openDirectChat(arenaWebView)
                     delay(600L)
                     ArenaWebBridge.awaitReady(arenaWebView, 15_000L)

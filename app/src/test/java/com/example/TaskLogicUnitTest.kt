@@ -95,4 +95,44 @@ class TaskLogicUnitTest {
         val thirdPartyOrigins = TaskBrowserController.extractCookieOrigins("https://sub.school.mos.ru/diary")
         assertTrue(thirdPartyOrigins.contains("https://sub.school.mos.ru/"))
     }
+
+    @Test
+    fun `arenaWebBridge rejects icon or multi-model pills and validates readiness flags`() {
+        val ready = com.example.ui.webview.ArenaReadiness(
+            status = com.example.ui.webview.ArenaStatus.READY,
+            url = "https://arena.ai/?mode=direct",
+            selectedModel = "claude-haiku-5.5-high",
+            turnCount = 0,
+            isDirectMode = true,
+            hasMultipleModels = false
+        )
+        assertEquals(com.example.ui.webview.ArenaStatus.READY, ready.status)
+        assertTrue(ready.isDirectMode)
+        assertFalse(ready.hasMultipleModels)
+
+        val battleMulti = com.example.ui.webview.ArenaReadiness(
+            status = com.example.ui.webview.ArenaStatus.READY,
+            url = "https://arena.ai/?mode=battle",
+            selectedModel = "MULTI_MODEL (Max, Anthropic)",
+            turnCount = 2,
+            isDirectMode = false,
+            hasMultipleModels = true
+        )
+        assertFalse(battleMulti.isDirectMode)
+        assertTrue(battleMulti.hasMultipleModels)
+
+        assertTrue(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("claude-haiku-5.5-high"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("Max"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("Max, claude-haiku-5.5-high"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("MULTI_MODEL (Max, Anthropic)"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("ICON_SINGLE (Anthropic)"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("2 models"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isHaikuModelLabel("claude-haiku-5.5-high +1"))
+
+        assertTrue(com.example.ui.webview.ArenaWebBridge.isWrongResponderModel("Max"))
+        assertTrue(com.example.ui.webview.ArenaWebBridge.isWrongResponderModel("MULTI_MODEL (Max, Anthropic)"))
+        assertTrue(com.example.ui.webview.ArenaWebBridge.isWrongResponderModel("2 models"))
+        assertTrue(com.example.ui.webview.ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high +1"))
+        assertFalse(com.example.ui.webview.ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high"))
+    }
 }

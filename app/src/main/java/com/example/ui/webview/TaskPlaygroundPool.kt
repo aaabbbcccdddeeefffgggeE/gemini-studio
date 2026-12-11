@@ -199,8 +199,26 @@ class TaskPlaygroundPoolController {
         }
         if (readiness.status == ArenaStatus.READY) {
             ArenaWebBridge.skipRandomBattleIfPresent(webView)
-            if (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel)) {
-                ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
+            if (!readiness.isDirectMode && readiness.turnCount > 0) {
+                _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
+                ArenaWebBridge.openDirectChat(webView)
+                delay(550L)
+                readiness = ArenaWebBridge.awaitReady(webView, timeoutMs)
+            }
+            if (readiness.status == ArenaStatus.READY &&
+                (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel) || !readiness.isDirectMode || readiness.hasMultipleModels)
+            ) {
+                val confirmed = ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
+                val postReadiness = ArenaWebBridge.inspectReadiness(webView)
+                readiness = if (ArenaWebBridge.isHaikuModelLabel(confirmed) &&
+                    postReadiness.selectedModel.startsWith("ICON_SINGLE", ignoreCase = true) &&
+                    postReadiness.isDirectMode &&
+                    !postReadiness.hasMultipleModels
+                ) {
+                    postReadiness.copy(selectedModel = confirmed)
+                } else {
+                    postReadiness
+                }
             }
         }
         _poolState.update {
@@ -301,7 +319,7 @@ class TaskPlaygroundPoolController {
             ?: return ArenaReadiness(status = ArenaStatus.LOADING)
         _poolState.update { it.withSlotStatus(TaskPoolSlot.ARENA, PoolSlotStatus.LOADING) }
         var readiness = ArenaWebBridge.inspectReadiness(webView)
-        if (startFresh || readiness.status == ArenaStatus.WRONG_PAGE) {
+        if (startFresh || readiness.status == ArenaStatus.WRONG_PAGE || (!readiness.isDirectMode && readiness.turnCount > 0)) {
             if (startFresh || readiness.turnCount > 0 || readiness.status == ArenaStatus.WRONG_PAGE) {
                 ArenaWebBridge.openDirectChat(webView)
                 delay(500L)
@@ -312,9 +330,18 @@ class TaskPlaygroundPoolController {
         }
         if (readiness.status == ArenaStatus.READY) {
             ArenaWebBridge.skipRandomBattleIfPresent(webView)
-            if (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel)) {
-                ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
-                readiness = ArenaWebBridge.inspectReadiness(webView)
+            if (!ArenaWebBridge.isHaikuModelLabel(readiness.selectedModel) || !readiness.isDirectMode || readiness.hasMultipleModels) {
+                val confirmed = ArenaWebBridge.ensureDirectClaudeHaikuHigh(webView)
+                val postReadiness = ArenaWebBridge.inspectReadiness(webView)
+                readiness = if (ArenaWebBridge.isHaikuModelLabel(confirmed) &&
+                    postReadiness.selectedModel.startsWith("ICON_SINGLE", ignoreCase = true) &&
+                    postReadiness.isDirectMode &&
+                    !postReadiness.hasMultipleModels
+                ) {
+                    postReadiness.copy(selectedModel = confirmed)
+                } else {
+                    postReadiness
+                }
             }
         }
         val nextStatus = if (readiness.status == ArenaStatus.READY) {

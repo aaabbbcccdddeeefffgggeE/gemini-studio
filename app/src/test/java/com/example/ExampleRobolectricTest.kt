@@ -1783,10 +1783,19 @@ class ExampleRobolectricTest {
     @Test
     fun `arenaWebBridge parses readiness, challenge status, and streamed answers`() {
         val ready = ArenaWebBridge.parseReadinessJson(
-            """{"status":"READY","url":"https://arena.ai/?mode=direct","selectedModel":"claude-haiku-5.5-high","turnCount":0}"""
+            """{"status":"READY","url":"https://arena.ai/?mode=direct","selectedModel":"claude-haiku-5.5-high","turnCount":0,"isDirectMode":true,"hasMultipleModels":false}"""
         )
         assertEquals(ArenaStatus.READY, ready.status)
         assertEquals("claude-haiku-5.5-high", ready.selectedModel)
+        assertTrue(ready.isDirectMode)
+        assertFalse(ready.hasMultipleModels)
+
+        val battleMulti = ArenaWebBridge.parseReadinessJson(
+            """{"status":"READY","url":"https://arena.ai/?mode=battle","selectedModel":"MULTI_MODEL (Max, Anthropic)","turnCount":2,"isDirectMode":false,"hasMultipleModels":true}"""
+        )
+        assertEquals(ArenaStatus.READY, battleMulti.status)
+        assertFalse(battleMulti.isDirectMode)
+        assertTrue(battleMulti.hasMultipleModels)
 
         val challenge = ArenaWebBridge.parseReadinessJson(
             """{"status":"CHALLENGE_REQUIRED","url":"https://arena.ai/","selectedModel":"","turnCount":0}"""
@@ -1817,7 +1826,16 @@ class ExampleRobolectricTest {
         assertTrue(ArenaWebBridge.isHaikuModelLabel("claude-haiku-5.5-high"))
         assertFalse(ArenaWebBridge.isHaikuModelLabel("Max"))
         assertFalse(ArenaWebBridge.isHaikuModelLabel("Max, claude-haiku-5.5-high"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("MULTI_MODEL (Max, Anthropic)"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("ICON_SINGLE (Anthropic)"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("2 models"))
+        assertFalse(ArenaWebBridge.isHaikuModelLabel("claude-haiku-5.5-high +1"))
+
         assertTrue(ArenaWebBridge.isWrongResponderModel("Max"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("MULTI_MODEL (Max, Anthropic)"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("Max, claude-haiku-5.5-high"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("2 models"))
+        assertTrue(ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high +1"))
         assertTrue(ArenaWebBridge.isWrongResponderModel("deepseek-v4.1-flash-high"))
         assertTrue(ArenaWebBridge.isWrongResponderModel("mimo-v2.8-pro"))
         assertFalse(ArenaWebBridge.isWrongResponderModel("claude-haiku-5.5-high"))
@@ -1841,6 +1859,10 @@ class ExampleRobolectricTest {
         assertTrue(pollScript.contains("hasNewTurn"))
         assertTrue(pollScript.contains("if (hasNewTurn && responderModel"))
         assertTrue(pollScript.contains("modelTriggerEl && cardRoot.contains(modelTriggerEl)"))
+        assertTrue(pollScript.contains("isBattleUiVisible"))
+        assertTrue(pollScript.contains("лучше"))
+        assertTrue(pollScript.contains("MULTI_MODEL"))
+        assertTrue(pollScript.contains("ICON_SINGLE"))
         assertTrue(pollScript.contains("\"prev answer\""))
         assertTrue(pollScript.contains("\"Step prompt preview\""))
     }
